@@ -38,6 +38,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 
@@ -70,8 +71,7 @@ type CSQOptions struct {
 	Phase byte
 
 	// NCSQ is upstream's -n/--ncsq cap on per-haplotype consequences.
-	// v1 reports every matching transcript without a cap; the field is
-	// retained for parity.
+	// The default is 15 per haplotype, which fits one FORMAT word.
 	NCSQ int
 	// TrimProteinSeq is upstream's -B/--trim-protein-seq (and the alias
 	// -b/--brief-predictions, which sets it to 1). When >0 each
@@ -451,18 +451,19 @@ type CSQGene struct {
 }
 
 // CSQTranscript is a single transcript's structure: its CDS exons,
-// full exons, derived UTR regions and transcript span. These mirror
+// full exons, explicit UTR regions and transcript span. These mirror
 // upstream csq.c's idx_cds / idx_exon / idx_utr / idx_tscript indexes.
 type CSQTranscript struct {
-	ID       string
-	Gene     string
-	GeneID   string // bare parent gene accession, for --dump-gff Parent=
-	Biotype  string
-	Chrom    string
-	Strand   gff.Strand
-	CDSExons []CSQExon // CDS exons, sorted by genomic Start
-	Exons    []CSQExon // full exons (CDS + UTR), sorted by genomic Start
-	UTRs     []CSQUTR  // 5'/3' UTR regions, sorted by genomic Start
+	registration int // first GFF occurrence as transcript or feature parent
+	ID           string
+	Gene         string
+	GeneID       string // bare parent gene accession, for --dump-gff Parent=
+	Biotype      string
+	Chrom        string
+	Strand       gff.Strand
+	CDSExons     []CSQExon // CDS exons, sorted by genomic Start
+	Exons        []CSQExon // full exons (CDS + UTR), sorted by genomic Start
+	UTRs         []CSQUTR  // 5'/3' UTR regions, sorted by genomic Start
 
 	// Beg and End are the transcript's genomic span (1-based,
 	// inclusive). When no transcript/mRNA feature was seen they are
@@ -476,7 +477,7 @@ type CSQTranscript struct {
 	// function of CDS presence: a transcript may carry CDS exons yet be
 	// non-coding by biotype (skipped by test_cds), and the intron vs
 	// non_coding consequence at the transcript level is chosen from this
-	// flag. CDS-derived processing (phase trim, UTR derivation, 3' trim,
+	// flag. CDS-derived processing (phase trim, 3' trim,
 	// the splice index) instead keys off actual CDS-exon presence.
 	Coding bool
 
@@ -495,6 +496,7 @@ type CSQTranscript struct {
 // csqExonRef is one exon paired with its parent transcript, used to
 // build the flattened idx_exon-ordered splice index (CSQIndex.SpliceExons).
 type csqExonRef struct {
+	order int // registration order in the interval index
 	Start int
 	End   int
 	Tr    *CSQTranscript
@@ -503,6 +505,7 @@ type csqExonRef struct {
 // csqUTRRef is one UTR span paired with its parent transcript, used to
 // build the flattened idx_utr-ordered UTR index (CSQIndex.UTRRegions).
 type csqUTRRef struct {
+	order  int // registration order in the interval index
 	Start  int
 	End    int
 	Prime5 bool
@@ -513,6 +516,7 @@ type csqUTRRef struct {
 // CDS exon Phase holds the GFF3 reading-frame phase; for a full exon
 // Phase is unused.
 type CSQExon struct {
+	order int // registration order in the interval index
 	Start int
 	End   int
 	Phase int
@@ -521,6 +525,7 @@ type CSQExon struct {
 // CSQUTR is one untranslated-region span. Prime5 is true for a
 // 5'-UTR, false for a 3'-UTR.
 type CSQUTR struct {
+	order  int // registration order in the interval index
 	Start  int
 	End    int
 	Prime5 bool
@@ -659,7 +664,22 @@ func loadCSQIndexUnified(fastaPath, gffPath, prefixVCF, prefixGFF, prefixFAI str
 	// recognises mRNA, transcript and the various non-coding RNA
 	// biotypes (lnc_RNA, miRNA, ...). We treat anything that is a
 	// declared Parent of a CDS or exon as a transcript.
-	for _, f := range feats {
+	// gff_id_register assigns sequential transcript IDs on first mention,
+	// including child features that precede the transcript declaration.
+	firstSeen := make(map[string]int)
+	for i, f := range feats {
+		var id string
+		switch f.Type {
+		case "CDS", "exon", "five_prime_UTR", "three_prime_UTR", "5UTR", "3UTR", "five_prime_utr", "three_prime_utr":
+			id = firstParent(f.Parent())
+		default:
+			if isTranscriptType(f.Type) {
+				id = f.ID()
+			}
+		}
+		if _, ok := firstSeen[id]; !ok {
+			firstSeen[id] = i
+		}
 		if !isTranscriptType(f.Type) {
 			continue
 		}
@@ -682,22 +702,27 @@ func loadCSQIndexUnified(fastaPath, gffPath, prefixVCF, prefixGFF, prefixFAI str
 		if biotype == "" {
 			biotype = gi.biotype
 		}
+		// Upstream ignores unsupported transcripts and their child features.
+		if canonical, _ := classifyBiotype(biotype); canonical == "" {
+			continue
+		}
 		idx.Transcripts[tid] = &CSQTranscript{
-			ID:      stripGFFPrefix(tid),
-			Gene:    gi.name,
-			GeneID:  stripGFFPrefix(parent),
-			Biotype: biotype,
-			Chrom:   unifyChrName(f.Seqid, prefixGFF, prefixVCF),
-			Strand:  f.Strand,
-			Beg:     f.Start,
-			End:     f.End,
+			registration: firstSeen[tid],
+			ID:           stripGFFPrefix(tid),
+			Gene:         gi.name,
+			GeneID:       stripGFFPrefix(parent),
+			Biotype:      biotype,
+			Chrom:        unifyChrName(f.Seqid, prefixGFF, prefixVCF),
+			Strand:       f.Strand,
+			Beg:          f.Start,
+			End:          f.End,
 		}
 	}
 
 	// Third pass: collect CDS and full exons under each transcript. A
 	// transcript (and, transitively, its gene) is marked Used the moment
 	// it is linked to a child feature, mirroring upstream gff_parse.
-	for _, f := range feats {
+	for order, f := range feats {
 		switch f.Type {
 		case "CDS":
 			if t := idx.Transcripts[firstParent(f.Parent())]; t != nil {
@@ -706,17 +731,17 @@ func loadCSQIndexUnified(fastaPath, gffPath, prefixVCF, prefixGFF, prefixFAI str
 			}
 		case "exon":
 			if t := idx.Transcripts[firstParent(f.Parent())]; t != nil {
-				t.Exons = append(t.Exons, CSQExon{Start: f.Start, End: f.End})
+				t.Exons = append(t.Exons, CSQExon{order: order, Start: f.Start, End: f.End})
 				t.Used = true
 			}
 		case "five_prime_UTR", "5UTR", "five_prime_utr":
 			if t := idx.Transcripts[firstParent(f.Parent())]; t != nil {
-				t.UTRs = append(t.UTRs, CSQUTR{Start: f.Start, End: f.End, Prime5: true})
+				t.UTRs = append(t.UTRs, CSQUTR{order: order, Start: f.Start, End: f.End, Prime5: true})
 				t.Used = true
 			}
 		case "three_prime_UTR", "3UTR", "three_prime_utr":
 			if t := idx.Transcripts[firstParent(f.Parent())]; t != nil {
-				t.UTRs = append(t.UTRs, CSQUTR{Start: f.Start, End: f.End, Prime5: false})
+				t.UTRs = append(t.UTRs, CSQUTR{order: order, Start: f.Start, End: f.End, Prime5: false})
 				t.Used = true
 			}
 		}
@@ -732,7 +757,7 @@ func loadCSQIndexUnified(fastaPath, gffPath, prefixVCF, prefixGFF, prefixFAI str
 		}
 	}
 
-	// Finalise each transcript: sort exons, derive missing UTRs and
+	// Finalise each transcript: sort exons, derive the
 	// transcript span, set Coding / Trim flags, then index by contig.
 	for _, t := range idx.Transcripts {
 		sort.Slice(t.CDSExons, func(i, j int) bool { return t.CDSExons[i].Start < t.CDSExons[j].Start })
@@ -741,56 +766,60 @@ func loadCSQIndexUnified(fastaPath, gffPath, prefixVCF, prefixGFF, prefixFAI str
 		sort.Slice(t.UTRs, func(i, j int) bool { return t.UTRs[i].Start < t.UTRs[j].Start })
 		idx.ByChrom[t.Chrom] = append(idx.ByChrom[t.Chrom], t)
 	}
-	// Order each contig's transcript list the way htslib's regidx returns
-	// overlaps: by start ascending, then end DESCENDING (longer spans first —
-	// cmp_regs in regidx.c), with a deterministic ID tie-break. csq.c iterates
-	// idx_tscript / idx_cds / idx_utr in this order, and csq_push keeps the
-	// FIRST-staged consequence on a dedup (e.g. an intron shared by two
-	// overlapping genes collapses onto the earlier-starting transcript), so the
-	// scan order decides the winner. Building ByChrom from a Go map left it in
-	// randomised iteration order; matching regidx makes that selection — and the
-	// BCSQ consequence ordering it feeds — deterministic and upstream-faithful.
+	// Reconstruct the regidx input order before sorting. csq_push keeps
+	// the first consequence on deduplication, so even ties affect output.
 	for chrom := range idx.ByChrom {
 		list := idx.ByChrom[chrom]
-		sort.Slice(list, func(i, j int) bool {
-			if list[i].Beg != list[j].Beg {
-				return list[i].Beg < list[j].Beg
-			}
-			if list[i].End != list[j].End {
-				return list[i].End > list[j].End
-			}
-			return list[i].ID < list[j].ID
-		})
+		sortCSQRegions(len(list), func(i, j int) bool { return list[i].registration < list[j].registration }, func(i, j int) bool {
+			return list[i].Beg < list[j].Beg || (list[i].Beg == list[j].Beg && list[i].End > list[j].End)
+		}, func(i, j int) { list[i], list[j] = list[j], list[i] })
 	}
-	// Flatten transcripts-with-CDS exons into the idx_exon-ordered splice index
-	// (start ascending, end descending, transcript-ID tie-break). test_splice
-	// only considers transcripts that have CDS exons (the `!tr->ncds` skip in
-	// csq.c — keyed off actual CDS presence, NOT the biotype coding flag), so
-	// transcripts without any CDS are excluded here.
+	// CDS intervals enter regidx in transcript registration order, then
+	// genomic order within each transcript. Save the final rank for testCDS.
+	for _, list := range idx.ByChrom {
+		var cds []*CSQExon
+		for _, t := range list {
+			for i := range t.CDSExons {
+				e := &t.CDSExons[i]
+				e.order = t.registration
+				cds = append(cds, e)
+			}
+		}
+		sortCSQRegions(len(cds), func(i, j int) bool {
+			if cds[i].order != cds[j].order {
+				return cds[i].order < cds[j].order
+			}
+			return cds[i].Start < cds[j].Start
+		}, func(i, j int) bool {
+			return cds[i].Start < cds[j].Start || (cds[i].Start == cds[j].Start && cds[i].End > cds[j].End)
+		}, func(i, j int) { cds[i], cds[j] = cds[j], cds[i] })
+		for i, exon := range cds {
+			exon.order = i
+		}
+	}
+	// regidx sorts every exon before test_splice skips noncoding transcripts.
 	for chrom, list := range idx.ByChrom {
 		for _, t := range list {
-			if len(t.CDSExons) == 0 {
-				continue
-			}
 			for _, ex := range t.Exons {
-				idx.SpliceExons[chrom] = append(idx.SpliceExons[chrom], csqExonRef{Start: ex.Start, End: ex.End, Tr: t})
+				idx.SpliceExons[chrom] = append(idx.SpliceExons[chrom], csqExonRef{order: ex.order, Start: ex.Start, End: ex.End, Tr: t})
 			}
 		}
 	}
 	for chrom := range idx.SpliceExons {
 		ex := idx.SpliceExons[chrom]
-		sort.Slice(ex, func(i, j int) bool {
-			if ex[i].Start != ex[j].Start {
-				return ex[i].Start < ex[j].Start
+		sortCSQRegions(len(ex), func(i, j int) bool { return ex[i].order < ex[j].order }, func(i, j int) bool {
+			return ex[i].Start < ex[j].Start || (ex[i].Start == ex[j].Start && ex[i].End > ex[j].End)
+		}, func(i, j int) { ex[i], ex[j] = ex[j], ex[i] })
+		coding := ex[:0]
+		for _, x := range ex {
+			if len(x.Tr.CDSExons) > 0 {
+				coding = append(coding, x)
 			}
-			if ex[i].End != ex[j].End {
-				return ex[i].End > ex[j].End
-			}
-			return ex[i].Tr.ID < ex[j].Tr.ID
-		})
+		}
+		idx.SpliceExons[chrom] = coding
 	}
 	// Flatten every transcript's UTRs into the idx_utr-ordered UTR index
-	// (start ascending, end descending, transcript-ID tie-break). test_utr
+	// (start ascending, end descending, GFF row tie-break). test_utr
 	// iterates idx_utr, so overlapping transcripts contribute their UTR
 	// consequences in UTR-position order rather than transcript-start
 	// order — matching htslib regidx cmp_regs (beg asc, end desc) and the
@@ -799,27 +828,15 @@ func loadCSQIndexUnified(fastaPath, gffPath, prefixVCF, prefixGFF, prefixFAI str
 		for _, t := range list {
 			for _, u := range t.UTRs {
 				idx.UTRRegions[chrom] = append(idx.UTRRegions[chrom],
-					csqUTRRef{Start: u.Start, End: u.End, Prime5: u.Prime5, Tr: t})
+					csqUTRRef{order: u.order, Start: u.Start, End: u.End, Prime5: u.Prime5, Tr: t})
 			}
 		}
 	}
 	for chrom := range idx.UTRRegions {
 		ur := idx.UTRRegions[chrom]
-		sort.Slice(ur, func(i, j int) bool {
-			if ur[i].Start != ur[j].Start {
-				return ur[i].Start < ur[j].Start
-			}
-			if ur[i].End != ur[j].End {
-				return ur[i].End > ur[j].End
-			}
-			// Tie-break by transcript ID for a deterministic order. Upstream
-			// returns equal-span UTRs in htslib regidx pointer-address order
-			// (its khash id2tr push order), which is not reproducible without
-			// replicating that hash; the ID tie-break is the closest stable
-			// approximation and matches upstream on the position-ordered
-			// majority.
-			return ur[i].Tr.ID < ur[j].Tr.ID
-		})
+		sortCSQRegions(len(ur), func(i, j int) bool { return ur[i].order < ur[j].order }, func(i, j int) bool {
+			return ur[i].Start < ur[j].Start || (ur[i].Start == ur[j].Start && ur[i].End > ur[j].End)
+		}, func(i, j int) { ur[i], ur[j] = ur[j], ur[i] })
 	}
 	return idx, nil
 }
@@ -878,8 +895,7 @@ func stripGFFPrefix(id string) string {
 // to GF_PROTEIN_CODING); "mRNA"/"MRNA" map case-insensitively to
 // GF_PROTEIN_CODING; the *_pseudogene branches are tested before the
 // bare coding IG_*/TR_* branches. When the biotype is unrecognised the
-// raw string is returned unchanged with coding=false, matching the
-// engine's earlier lenient behaviour for biotypes upstream would ignore.
+// empty canonical name tells the GFF loader to ignore the transcript.
 func classifyBiotype(biotype string) (canonical string, coding bool) {
 	if biotype == "" {
 		return biotype, false
@@ -1098,15 +1114,13 @@ func classifyBiotype(biotype string) (canonical string, coding bool) {
 			return "bidirectional_promoter_lncRNA", false
 		}
 	}
-	return biotype, false
+	return "", false
 }
 
 // finalizeTranscript fills in derived fields after the GFF passes:
-// Coding, the transcript span, the incomplete-CDS trim flags, and any
-// UTR regions not explicitly present in the GFF (derived as the parts
-// of full exons that fall outside the CDS span). The Coding flag is
+// Coding, the transcript span, trim flags, and coding bounds. The Coding flag is
 // derived from the biotype string (upstream GF_is_coding), NOT from CDS
-// presence; the CDS-derived blocks below (phase trim, UTR derivation,
+// presence; the CDS-derived blocks below (phase trim,
 // 3' trim) instead key off the actual presence of CDS exons, matching
 // upstream gff.c which operates on tr->ncds there.
 func finalizeTranscript(t *CSQTranscript, ref []byte) {
@@ -1162,27 +1176,6 @@ func finalizeTranscript(t *CSQTranscript, ref []byte) {
 		}
 	}
 
-	// Derive UTRs from exon minus CDS when none were given explicitly.
-	if len(t.UTRs) == 0 && hasCDS && len(t.Exons) > 0 {
-		cdsBeg, cdsEnd := t.CDSExons[0].Start, t.CDSExons[len(t.CDSExons)-1].End
-		for _, e := range t.Exons {
-			if e.Start < cdsBeg {
-				end := e.End
-				if end >= cdsBeg {
-					end = cdsBeg - 1
-				}
-				t.UTRs = append(t.UTRs, CSQUTR{Start: e.Start, End: end, Prime5: t.Strand != gff.StrandReverse})
-			}
-			if e.End > cdsEnd {
-				start := e.Start
-				if start <= cdsEnd {
-					start = cdsEnd + 1
-				}
-				t.UTRs = append(t.UTRs, CSQUTR{Start: start, End: e.End, Prime5: t.Strand == gff.StrandReverse})
-			}
-		}
-	}
-
 	// Note: upstream's TRIM_5PRIME comes solely from a non-zero GFF3
 	// CDS phase (handled by the phase-trim block above). A first codon
 	// that is not ATG does NOT set TRIM_5PRIME; instead the haplotype
@@ -1190,24 +1183,47 @@ func finalizeTranscript(t *CSQTranscript, ref []byte) {
 	// hapInit's checkStart handling), so no extra flag is needed here.
 	_ = ref
 
-	// Mark an incomplete 3' CDS: a coding transcript whose total
-	// coding length is not a multiple of three. Upstream (gff.c:844
-	// `if (len%3 != 0) tr->trim |= TRIM_3PRIME`) computes len over the
-	// phase-trimmed CDS exons, so the equivalent here is the sum of CDS
-	// exon lengths minus the 5' reading-frame phase. Without this flag
-	// an incomplete-3' transcript still runs the stop check in the
-	// haplotype engine and can emit a spurious stop_lost on its last,
-	// non-stop codon. csq.c:1646-1650 gates check_stop on !TRIM_3PRIME;
-	// the equivalent gate lives in hapInit (csq_engine.go).
-	if hasCDS {
-		codingLen := -transcriptFirstPhase(t)
-		for _, e := range t.CDSExons {
-			codingLen += e.End - e.Start + 1
+	// Upstream trims only after phasing the 5' end. An incomplete
+	// final codon must not enter the CDS index or trigger a stop check.
+	if hasCDS && trimPartialCodon(t.CDSExons, t.Strand) {
+		t.Trim3 = true
+		t.CDSExons = slices.DeleteFunc(t.CDSExons, func(e CSQExon) bool { return e.Start > e.End })
+	}
+}
+
+func trimPartialCodon(out []CSQExon, strand gff.Strand) bool {
+	total := 0
+	for _, e := range out {
+		total += e.End - e.Start + 1
+	}
+	rem := total % 3
+	if rem == 0 {
+		return false
+	}
+	if strand == gff.StrandReverse {
+		// Trim the low-coordinate (3') end forward.
+		for i := 0; i < len(out) && rem > 0; i++ {
+			cdsLen := out[i].End - out[i].Start + 1
+			d := rem
+			if cdsLen < d {
+				d = cdsLen
+			}
+			out[i].Start += d
+			rem -= d
 		}
-		if codingLen%3 != 0 {
-			t.Trim3 = true
+	} else {
+		// Trim the high-coordinate (3') end backward.
+		for i := len(out) - 1; i >= 0 && rem > 0; i-- {
+			cdsLen := out[i].End - out[i].Start + 1
+			d := rem
+			if cdsLen < d {
+				d = cdsLen
+			}
+			out[i].End -= d
+			rem -= d
 		}
 	}
+	return true
 }
 
 // cdsOffset returns the 0-based offset of pos within the transcript's

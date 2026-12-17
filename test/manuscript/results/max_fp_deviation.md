@@ -38,7 +38,7 @@ other cell is byte-exact); all remaining tools are exactly 0.0.
 |---|---|---|---|---|
 | `bcftools` (`call -m`) | ~1e-4 phred | ~7.2e-6 | no | libm last-ULP QUAL residual (tol 2e-5) |
 | `bedgenomecov` (histogram fraction) | 1.0e-6 | 9.7e-6 | no | `%g` round-half last-digit flip (tol 1e-5) |
-| `samtools` (`consensus`, gap5 bayesian `cq`) | ≤4 (cq units); ±1 typical | discrete phred | no† | libm last-ULP; base/seq/qual byte-exact |
+| `samtools` (`consensus`, default Bayesian caller) | 0.0 | 0.0 | **yes** | HG002 chr20 FASTA and pileup, 2026-12-16 |
 | `vcftools` (all stats/PCA/Fst cells) | 0.0 | 0.0 | **yes** | byte-exact |
 | `mosdepth` | 0.0 | 0.0 | **yes** | byte-exact |
 | `samtools` (all other subcommands) | 0.0 | 0.0 | **yes** | byte-exact |
@@ -47,17 +47,13 @@ other cell is byte-exact); all remaining tools are exactly 0.0.
 | `seqtk`, `fastp`, `prinseq`, `sickle`, `skewer` | 0.0 | 0.0 | **yes** | byte-exact |
 | `bgzip`, `tabix`, `htsfile` | 0.0 | 0.0 | **yes** | byte-exact |
 
-† `samtools consensus` in the default gap5 Bayesian mode is byte-exact for the
-base / sequence / quality bytes; only the derived `cq` score column carries the
-residual (it is not a `Similarity` matrix cell — it is validated by the
-`consensus`/roundtrip parity tests, and `--mode simple` is fully byte-exact).
+The chromosome 20 consensus differences came from a deletion cursor
+offset. Correcting it eliminated the differences without changing the
+floating-point calculations. See the [parity roadmap](../../../docs/PARITY_ROADMAP.md).
 
 ## Which tools carry a residual, and why
 
-Three residuals exist, all of the **same class**: Go's `math.Log` / `math.Exp` /
-`math.Pow` (and the C++ `ostream %g` rounding) differ from C glibc `libm` in the
-last ULP, and glibc itself is not bit-stable across versions. These are accepted
-proximity-parity residuals, not bugs:
+Two tools in this table retain numerical differences.
 
 1. **`bcftools call -m` — QUAL.** `QUAL = -4.343·(ref_lk − logsumexp2(...))` is
    an accumulation of `log`/`exp` and a `pl2p` pow table that are not
@@ -76,17 +72,6 @@ proximity-parity residuals, not bugs:
    0.103501). Worst relative deviation **9.7e-6**, worst absolute **1.0e-6**
    (matrix tolerance 1e-5). Source: `pipeline/matrix/bedtools.go` (the
    `base` / `flagmax_5` / `flagstrand_+` genomecov entries).
-
-3. **`samtools consensus` — gap5 Bayesian `cq` score.** Whole-contig-20, ours vs
-   upstream differs at **68 / 10 416 641 positions, in the `cq` column only** —
-   every base, sequence and quality byte is byte-exact. The differences are
-   **bidirectional ±1** (ruling out a fixable rounding-mode bias; up to ±2–4 at a
-   handful of ultra-deep columns), the signature of `log`/`exp` last-ULP noise
-   landing the final phred on the other side of an integer boundary. Same class
-   the project accepts for the `bcftools trio-dnm3` float scores. Closing it
-   would require a bit-for-bit `libm` reimplementation (out of scope); `--mode
-   simple` is byte-exact. Source: `tools/samtools/pkg/samtools/consensus_bayesian.go`
-   (the ACCEPTED RESIDUAL note) and `docs/PARITY_ROADMAP.md`.
 
 **Everything else is byte-exact (max abs = max rel = 0.0).** The float-output
 tools that one might expect to carry residuals — `vcftools` stats/Fst/PCA,
