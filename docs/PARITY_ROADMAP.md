@@ -444,9 +444,7 @@ cells hold O(file) state where upstream streams. These would OOM at WGS scale:
   base-anchored `(readBP-1)+nth`. **Validated byte-exact** against the live
   upstream binary on a crafted `10M2D3I10M` stack and a mixed del/plain-read
   column (`ACACACACACTTTACACACACGT`); pinned by
-  `TestConsensus_FASTA_Insertion_AtDeletionEdge`. The `cq` libm last-ULP
-  residual (below) is unaffected — this fix concerns insertion presence/length,
-  not the quality column.
+  `TestConsensus_FASTA_Insertion_AtDeletionEdge`.
 - **`bcftools norm` buffers the whole VCF — FIXED** (commit `4e53d2f`). Was
   `readVCFAll` + global `sortVariants` → ~9.1 GiB on the HG002 VCF (436×). Now
   streams through a bounded `normWindow` reorder buffer (port of upstream
