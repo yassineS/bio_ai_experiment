@@ -2953,28 +2953,16 @@ Other (per-output column-set gaps, not flag-count gaps):
      produces a sign-bit-set NaN). A golden regenerated on
      musl / macOS libc / MSVC could print `nan` or `NaN`; that is a
      golden-portability caveat, not a parity gap against the target.
-     Note: upstream vcftools does not build on this darwin/arm64 dev
-     host, so these merge-walk expectations are hand-traced from the
-     C++ source (`TestDiffMergeWalk_*`) with byte-exact-vs-upstream
-     deferred to the Linux CI/container; the five golden-backed
-     parity tests still cover the fully-overlapping cases.
-  5. **Deferred (exotic, non-real-data):** two upstream behaviours the
-     merge-walk rewrite intentionally does not yet reproduce, both
-     outside the row-ordering / REF-mismatch scope and effectively
-     absent from real concordance workloads:
-     (a) `.diff.sites_in_files` `O` (overlap) rows for indels at
-     *distinct* positions — upstream emits one `O` row consuming both
-     entries when `POS1 < POS2 < POS1+len(REF1)` (or the symmetric
-     case, `variant_file_diff.cpp:217-248`); the port instead emits
-     separate `1` and `2` rows. Reproducing it faithfully needs a
-     REF-length-aware overlap peek that only affects `.diff.sites_in_files`
-     (not `.diff.sites`), so it is deferred to avoid desyncing the
-     shared single-pass cursor.
-     (b) The hard-error on files whose chromosome sets cannot be
-     ordered against each other (`variant_file_diff.cpp:264-271,502`);
-     the port emits the unorderable file-2 chromosome in sorted order
-     at `close()` instead of aborting. Both are tracked here rather
-     than silently dropped.
+  5. **Contig order.** The merge follows contig runs in record order and
+     rejects incompatible orders with the upstream diagnostic. After one
+     file reaches EOF, remaining contigs follow the other file's record
+     order. The contig and coordinate range filters apply to both files.
+     `TestDiffContigOrderUpstreamParity` checks diagnostics and exact site
+     output against the live upstream binary.
+  6. **Deferred.** For indels at distinct positions, upstream can emit one
+     `O` row consuming both entries when `POS1 < POS2 < POS1+len(REF1)`
+     or the symmetric case. The port emits separate `1` and `2` rows
+     in `.diff.sites_in_files` for this geometry.
 - ~~**`--freq` / `--counts` float formatting**: the `.frq` allele-frequency
   column printed `%.6f` (`0.500000`), but upstream's `output_frequency`
   (`variant_file_output.cpp:131`) writes each freq straight to a default

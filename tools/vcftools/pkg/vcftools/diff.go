@@ -64,6 +64,7 @@ package vcftools
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -84,11 +85,17 @@ type diffRecord struct {
 	genotypes map[string]string
 }
 
+// diffContig holds a contiguous run of records on one chromosome.
+type diffContig struct {
+	chrom     string
+	sites     map[int]*diffRecord
+	positions []int // sorted and filtered for the merge walk
+}
+
 // diffData is the loaded second VCF used by --diff.
 type diffData struct {
 	samples []string
-	// sites[chrom][pos] = record
-	sites map[string]map[int]*diffRecord
+	contigs []diffContig
 }
 
 // loadDiffVCF reads the second VCF file fully into memory.
@@ -122,13 +129,11 @@ func loadDiffBCF(filename string) (*diffData, error) {
 }
 
 // loadDiffFromSource is the shared body of loadDiffVCF / loadDiffBCF:
-// it reads every variant from the source and builds the (CHR,POS)-keyed
-// diffData map plus the genotype lookup per sample. flagLabel is the
+// it reads every variant and indexes positions within each contig run. flagLabel is the
 // user-facing flag name used in error messages.
 func loadDiffFromSource(src variantSource, flagLabel string) (*diffData, error) {
 	d := &diffData{
 		samples: append([]string(nil), src.Header().Samples...),
-		sites:   make(map[string]map[int]*diffRecord),
 	}
 	for {
 		v, err := src.Read()
@@ -137,6 +142,9 @@ func loadDiffFromSource(src variantSource, flagLabel string) (*diffData, error) 
 		}
 		if err != nil {
 			return nil, fmt.Errorf("reading %s file: %w", flagLabel, err)
+		}
+		if n := len(d.contigs); n == 0 || d.contigs[n-1].chrom != v.Chrom {
+			d.contigs = append(d.contigs, diffContig{chrom: v.Chrom, sites: make(map[int]*diffRecord)})
 		}
 		rec := &diffRecord{
 			ref:       v.Ref,
@@ -151,14 +159,8 @@ func loadDiffFromSource(src variantSource, flagLabel string) (*diffData, error) 
 				rec.genotypes[v.Samples[i].Name] = gt
 			}
 		}
-		bucket := d.sites[v.Chrom]
-		if bucket == nil {
-			bucket = make(map[int]*diffRecord)
-			d.sites[v.Chrom] = bucket
-		}
-		// If the same position appears twice in the diff file, the last
-		// one wins — matches upstream's "overwrite" behaviour.
-		bucket[v.Pos] = rec
+		// Keep the last duplicate position within this contig run.
+		d.contigs[len(d.contigs)-1].sites[v.Pos] = rec
 	}
 	return d, nil
 }
@@ -189,24 +191,12 @@ type diffRunner struct {
 	indvMap         map[string]string
 	file2RenamedSet map[string]struct{}
 
-	// Set of (chrom,pos) seen in file-1 for the sites_in_files report's
-	// "B" classification. Once a site is seen on the file-1 side we mark it
-	// here; at close() time we walk file-2's sites and any not in this map
-	// are "2"-only.
-	seenSites map[string]map[int]struct{}
-
-	// Merge-walk cursor over the file-2 sites. Upstream (variant_file_diff.cpp
-	// output_sites_in_files / output_discordance_by_site) performs a
-	// two-pointer merge over both position-sorted streams, so file-2-only
-	// sites are emitted INTERLEAVED with file-1 sites in position order — not
-	// appended after file-1 as an earlier revision did. f2SortedPos holds each
-	// file-2 chromosome's positions in ascending order; f2Cursor is the index
-	// of the next unemitted file-2 site per chromosome; mergeChrom is the
-	// chromosome of the current file-1 run (used to flush a chromosome's
-	// file-2 tail when file-1 moves on).
-	f2SortedPos map[string][]int
-	f2Cursor    map[string]int
-	mergeChrom  string
+	// File 2 follows record contig order. These cursors point to the next
+	// unconsumed contig and position in that contig.
+	nextF2Contig   int
+	nextF2Position int
+	mergeChrom     string
+	seenContigs    map[string]struct{}
 
 	// Per-sample discordance accumulators, keyed by the file-1 (canonical)
 	// sample name.
@@ -302,25 +292,30 @@ func newDiffRunner(params *Params, samples []string) (*diffRunner, error) {
 		samples:         append([]string(nil), samples...),
 		file1SampleSet:  make(map[string]struct{}, len(samples)),
 		file2RenamedSet: make(map[string]struct{}),
-		seenSites:       make(map[string]map[int]struct{}),
+		seenContigs:     make(map[string]struct{}),
 		indvCommon:      make(map[string]int),
 		indvDiscord:     make(map[string]int),
-		f2SortedPos:     make(map[string][]int, len(d.sites)),
-		f2Cursor:        make(map[string]int, len(d.sites)),
 	}
 	for _, s := range samples {
 		r.file1SampleSet[s] = struct{}{}
 	}
 
-	// Pre-sort file-2 positions per chromosome for the interleaved merge walk.
-	for c, bucket := range d.sites {
-		positions := make([]int, 0, len(bucket))
-		for p := range bucket {
-			positions = append(positions, p)
+	// Compact away contigs excluded by the range filter, and sort positions
+	// within each remaining run without changing the input contig order.
+	contigs := d.contigs[:0]
+	for _, contig := range d.contigs {
+		for pos := range contig.sites {
+			if passesPositionRange(contig.chrom, pos, params) {
+				contig.positions = append(contig.positions, pos)
+			}
 		}
-		sort.Ints(positions)
-		r.f2SortedPos[c] = positions
+		if len(contig.positions) > 0 {
+			sort.Ints(contig.positions)
+			contigs = append(contigs, contig)
+		}
 	}
+	clear(d.contigs[len(contigs):])
+	d.contigs = contigs
 
 	// Optional --diff-indv-map: file-2 ID → renamed-to ID. We apply this
 	// before forming the intersection so a mapped pair counts as common.
@@ -430,6 +425,56 @@ func refIsNull(ref string) bool {
 	return ref == "N" || ref == "." || ref == ""
 }
 
+// The individuals-in-files report compares sample names only.
+func (r *diffRunner) comparesSites() bool {
+	return r.params.DiffSite || r.params.DiffSiteDiscordance ||
+		r.params.DiffIndvDiscordance || r.params.DiffDiscordanceMatrix || r.params.DiffSwitchError
+}
+
+func contigOutOfOrder(chrom string, file int) error {
+	return fmt.Errorf("Both files must be sorted in the same chromosomal order.\n%s in file %d appears to be out of order.", chrom, file)
+}
+
+// advanceContig finishes the current contig before comparing the next
+// contig in each stream. Once file 2 reaches EOF, file 1 can have a tail.
+func (r *diffRunner) advanceContig(chrom string) error {
+	if chrom == r.mergeChrom {
+		return nil
+	}
+	if r.nextF2Contig < len(r.data.contigs) && r.data.contigs[r.nextF2Contig].chrom == r.mergeChrom {
+		if err := r.flushFile2Only(0, true); err != nil {
+			return err
+		}
+		r.nextF2Contig++
+		r.nextF2Position = 0
+	}
+	if r.nextF2Contig == len(r.data.contigs) || chrom != r.data.contigs[r.nextF2Contig].chrom {
+		if _, seen := r.seenContigs[chrom]; seen {
+			return contigOutOfOrder(chrom, 1)
+		}
+		if r.nextF2Contig < len(r.data.contigs) {
+			next := r.data.contigs[r.nextF2Contig].chrom
+			if _, seen := r.seenContigs[next]; seen {
+				return contigOutOfOrder(next, 2)
+			}
+			return fmt.Errorf("Cannot determine chromosomal ordering of files, both files must contain the same chromosomes to use the diff functions.\nFound %s in file 1 and %s in file 2.\nUse option --not-chr to filter out chromosomes only found in one file.", chrom, next)
+		}
+	}
+	r.mergeChrom = chrom
+	return nil
+}
+
+// Preserve the partial site and switch reports on an ordering error,
+// as upstream does when it has already emitted rows.
+func (r *diffRunner) abortDiff(err error) error {
+	err = errors.Join(err, r.wSitesInFiles.close(), r.wSites.close())
+	if r.switchRun != nil {
+		out := r.switchRun.out
+		err = errors.Join(err, out.w.Flush(), out.f.Close())
+	}
+	return err
+}
+
 // addVariant is called once per file-1 variant after filtering. It drives the
 // two-pointer merge with the file-2 stream: before emitting the file-1 site it
 // flushes any file-2-only sites that sort before it, reproducing upstream's
@@ -438,37 +483,23 @@ func (r *diffRunner) addVariant(v *vcf.Variant) error {
 	if r == nil {
 		return nil
 	}
-	if _, ok := r.seenSites[v.Chrom]; !ok {
-		r.seenSites[v.Chrom] = make(map[int]struct{})
+	if !r.comparesSites() {
+		return nil
 	}
-	r.seenSites[v.Chrom][v.Pos] = struct{}{}
-
-	// Merge walk: when file-1 advances to a new chromosome, flush the previous
-	// chromosome's remaining file-2-only tail first (upstream reaches these via
-	// its file-1-eof / chromosome-change branches).
-	if r.mergeChrom != "" && r.mergeChrom != v.Chrom {
-		if err := r.flushFile2Only(r.mergeChrom, 0, true); err != nil {
-			return err
-		}
+	if err := r.advanceContig(v.Chrom); err != nil {
+		return r.abortDiff(err)
 	}
-	r.mergeChrom = v.Chrom
-	// Emit any file-2-only sites on this chromosome that precede the current
-	// file-1 position, in ascending order.
-	if err := r.flushFile2Only(v.Chrom, v.Pos, false); err != nil {
-		return err
-	}
+	r.seenContigs[v.Chrom] = struct{}{}
 
 	var rec *diffRecord
-	if bucket, ok := r.data.sites[v.Chrom]; ok {
-		rec = bucket[v.Pos]
-	}
-	// Advance the file-2 cursor past the matched position so it is not later
-	// re-emitted as a file-2-only site.
-	if rec != nil {
-		positions := r.f2SortedPos[v.Chrom]
-		idx := r.f2Cursor[v.Chrom]
-		if idx < len(positions) && positions[idx] == v.Pos {
-			r.f2Cursor[v.Chrom] = idx + 1
+	if r.nextF2Contig < len(r.data.contigs) {
+		contig := &r.data.contigs[r.nextF2Contig]
+		if err := r.flushFile2Only(v.Pos, false); err != nil {
+			return r.abortDiff(err)
+		}
+		if r.nextF2Position < len(contig.positions) && contig.positions[r.nextF2Position] == v.Pos {
+			rec = contig.sites[v.Pos]
+			r.nextF2Position++
 		}
 	}
 
@@ -698,36 +729,19 @@ func (r *diffRunner) emitFile2Only(c string, p int, rec *diffRecord) error {
 	return nil
 }
 
-// flushFile2Only emits file-2-only rows for chromosome c whose position sorts
-// before beforePos (or all remaining positions when all is true), advancing the
-// per-chromosome cursor. Positions already matched on the file-1 side are
-// skipped via seenSites (the cursor may still point at them after a
-// chromosome-tail flush).
-func (r *diffRunner) flushFile2Only(c string, beforePos int, all bool) error {
-	if r.wSitesInFiles == nil && r.wSites == nil {
-		return nil
-	}
-	positions := r.f2SortedPos[c]
-	idx := r.f2Cursor[c]
-	seen := r.seenSites[c]
-	for idx < len(positions) {
-		p := positions[idx]
-		if !all && p >= beforePos {
+// flushFile2Only consumes unmatched sites in the current file-2 contig.
+func (r *diffRunner) flushFile2Only(beforePos int, all bool) error {
+	contig := &r.data.contigs[r.nextF2Contig]
+	for r.nextF2Position < len(contig.positions) {
+		pos := contig.positions[r.nextF2Position]
+		if !all && pos >= beforePos {
 			break
 		}
-		if seen != nil {
-			if _, matched := seen[p]; matched {
-				idx++
-				continue
-			}
-		}
-		if err := r.emitFile2Only(c, p, r.data.sites[c][p]); err != nil {
-			r.f2Cursor[c] = idx
+		if err := r.emitFile2Only(contig.chrom, pos, contig.sites[pos]); err != nil {
 			return err
 		}
-		idx++
+		r.nextF2Position++
 	}
-	r.f2Cursor[c] = idx
 	return nil
 }
 
@@ -737,22 +751,22 @@ func (r *diffRunner) close() error {
 	if r == nil {
 		return nil
 	}
-	// Flush the remaining file-2-only tails. The merge walk in addVariant has
-	// already interleaved every file-2-only site up to the last file-1
-	// position on each visited chromosome; what remains is each chromosome's
-	// trailing file-2 sites plus any chromosome file-1 never reached. We flush
-	// them in sorted chromosome order, and flushFile2Only skips the sites the
-	// walk already emitted via the per-chromosome cursor.
-	if r.wSitesInFiles != nil || r.wSites != nil {
-		chroms := make([]string, 0, len(r.data.sites))
-		for c := range r.data.sites {
-			chroms = append(chroms, c)
-		}
-		sort.Strings(chroms)
-		for _, c := range chroms {
-			if err := r.flushFile2Only(c, 0, true); err != nil {
-				return err
+	// File 1 is at EOF. Emit any file-2-only tail in record contig order.
+	if r.comparesSites() {
+		for r.nextF2Contig < len(r.data.contigs) {
+			chrom := r.data.contigs[r.nextF2Contig].chrom
+			if chrom != r.mergeChrom {
+				if _, seen := r.seenContigs[chrom]; seen {
+					return r.abortDiff(contigOutOfOrder(chrom, 2))
+				}
+				r.seenContigs[chrom] = struct{}{}
+				r.mergeChrom = chrom
 			}
+			if err := r.flushFile2Only(0, true); err != nil {
+				return r.abortDiff(err)
+			}
+			r.nextF2Contig++
+			r.nextF2Position = 0
 		}
 	}
 

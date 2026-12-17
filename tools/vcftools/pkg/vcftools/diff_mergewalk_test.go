@@ -5,14 +5,12 @@ package vcftools
 // upstream two-pointer merge in reference_code/vcftools/src/cpp/
 // variant_file_diff.cpp (output_sites_in_files / output_discordance_by_site).
 //
-// Upstream vcftools does not build on this darwin/arm64 host, so these
-// expectations are hand-traced from the C++ source rather than captured from a
-// live oracle; the byte-exact-vs-upstream gate for these paths runs in the
-// Linux CI/container. Every expectation here is deterministic (ours-before/
-// after stable) and matches the documented upstream algorithm line-for-line.
+// The single-contig expectations are traced from the C++ source. The
+// multi-contig cases also run the upstream binary directly.
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -201,5 +199,76 @@ func TestDiffMergeWalk_File2OnlyTail(t *testing.T) {
 		"chr1\t300\t2\t0\t0\t0\t-nan\n"
 	if sites != wantSites {
 		t.Errorf(".diff.sites tail mismatch:\n--- got ---\n%s\n--- want ---\n%s", sites, wantSites)
+	}
+}
+
+func TestDiffContigOrderUpstreamParity(t *testing.T) {
+	bin := upstreamVcftools(t)
+	const row = "\t5\t.\tA\tC\t30\tPASS\t.\tGT\t0/1\n"
+	const extra = "chr1\t9\t.\tG\tT\t30\tPASS\t.\tGT\t0/1\n"
+	tests := []struct {
+		name, first, second, notChr, diagnostic string
+	}{
+		{"different orders", "chr1 chr2 chr3", "chr1 chr3 chr2", "", "Cannot determine chromosomal ordering of files, both files must contain the same chromosomes to use the diff functions.\nFound chr2 in file 1 and chr3 in file 2.\nUse option --not-chr to filter out chromosomes only found in one file."},
+		{"file one revisits a contig", "chr1 chr2 chr1", "chr1 chr2", "", "Both files must be sorted in the same chromosomal order.\nchr1 in file 1 appears to be out of order."},
+		{"file two revisits a contig", "chr1 chr2", "chr1 chr2 chr1", "", "Both files must be sorted in the same chromosomal order.\nchr1 in file 2 appears to be out of order."},
+		{"shared nonlexical order", "chr1 chr3 chr2", "chr1 chr3 chr2", "", ""},
+		{"file two tail order", "chr1", "chr1 chr3 chr2", "", ""},
+		{"exclude conflicting contig", "chr1 chr2 chr3", "chr1 chr3 chr2", "chr2", ""},
+	}
+	makeVCF := func(order string, addTail bool) string {
+		text := mergeHdr + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\n"
+		for i, chrom := range strings.Fields(order) {
+			if i > 0 && chrom == "chr1" {
+				// A returned contig must not contribute a later record
+				// to the first run's output before the order error.
+				text += strings.Replace(chrom+row, "\t5\t", "\t15\t", 1)
+				continue
+			}
+			text += chrom + row
+			if i == 0 && addTail {
+				text += extra
+			}
+		}
+		return text
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			first, second := filepath.Join(dir, "first.vcf"), filepath.Join(dir, "second.vcf")
+			f1, f2 := makeVCF(tc.first, false), makeVCF(tc.second, true)
+			for path, body := range map[string]string{first: f1, second: f2} {
+				if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			upstream, port := filepath.Join(dir, "upstream"), filepath.Join(dir, "port")
+			args := []string{"--vcf", first, "--diff", second, "--diff-site", "--out", upstream}
+			if tc.notChr != "" {
+				args = append(args, "--not-chr", tc.notChr)
+			}
+			log, upErr := exec.Command(bin, args...).CombinedOutput()
+			err := Run(strings.NewReader(f1), &Params{OutPrefix: port, Diff: second, DiffSite: true, NotChr: tc.notChr})
+			if tc.diagnostic != "" {
+				if upErr == nil || !strings.Contains(string(log), "Error: "+tc.diagnostic+"\n") {
+					t.Fatalf("upstream error = %v, log = %s", upErr, log)
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.diagnostic) {
+					t.Fatalf("port error = %v, want upstream diagnostic %q", err, tc.diagnostic)
+				}
+			} else if upErr != nil || err != nil {
+				t.Fatalf("upstream error = %v, port error = %v\n%s", upErr, err, log)
+			}
+			read := func(prefix string) string {
+				data, err := os.ReadFile(prefix + ".diff.sites_in_files")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(data)
+			}
+			if got, want := read(port), read(upstream); got != want {
+				t.Errorf("site output differs from upstream\n got:\n%swant:\n%s", got, want)
+			}
+		})
 	}
 }

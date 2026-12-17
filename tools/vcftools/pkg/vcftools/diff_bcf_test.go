@@ -190,10 +190,13 @@ func TestLoadDiffBCF_OpensAndReads(t *testing.T) {
 	if got, want := d.samples, []string{"s1", "s2"}; !equalSS(got, want) {
 		t.Errorf("samples: %v, want %v", got, want)
 	}
-	if _, ok := d.sites["chr1"][100]; !ok {
+	if len(d.contigs) != 1 || d.contigs[0].chrom != "chr1" {
+		t.Fatalf("unexpected contigs: %+v", d.contigs)
+	}
+	if _, ok := d.contigs[0].sites[100]; !ok {
 		t.Errorf("missing chr1:100 in sites map")
 	}
-	if _, ok := d.sites["chr1"][200]; !ok {
+	if _, ok := d.contigs[0].sites[200]; !ok {
 		t.Errorf("missing chr1:200 in sites map")
 	}
 }
