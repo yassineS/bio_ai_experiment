@@ -117,23 +117,8 @@ func TestConsensus_Bayesian_MDIsland_CallsEdgeBase(t *testing.T) {
 	}
 }
 
-// TestConsensus_SimpleMode_Deterministic locks in the byte-exact guarantee the
-// project DOES have for `samtools consensus`: the frequency-counting
-// `--mode simple` caller is fully deterministic (and, on the full chr20 GIAB
-// stream, md5-identical to upstream htslib — 64279379 == 64279379). This test
-// pins simple-mode stability across repeated runs on a small crafted fixture
-// spanning matches, a low-coverage tail, and a mismatch, so a future
-// refactor that introduces map-iteration order or other nondeterminism into
-// the simple path is caught here rather than only on the 240 MB real BAM.
-//
-// It also records — via t.Log — the accepted residual for the DEFAULT gap5
-// Bayesian caller: it differs from upstream at ~46 ultra-low-coverage (depth
-// 1-5) homopolymer/STR loci (13 net bases over 64.27 Mb) because Go's
-// math.Log/Exp/Pow diverge from C glibc libm in the last ULP, flipping
-// borderline depth-1 insertion calls. That is the same transcendental
-// last-ULP residual class already accepted for the consensus `cq` score
-// (docs/PARITY_ROADMAP.md #67/#69); it is deliberately NOT asserted here
-// because it depends on the host libm and would be flaky.
+// TestConsensus_SimpleMode_Deterministic checks repeated calls on a small
+// fixture with a low-coverage tail and a mismatch.
 func TestConsensus_SimpleMode_Deterministic(t *testing.T) {
 	// A small, self-contained fixture: three reads fully covering chr1:1-5,
 	// one shorter read that drops coverage on the tail, and one read carrying
@@ -170,11 +155,25 @@ func TestConsensus_SimpleMode_Deterministic(t *testing.T) {
 			}
 		})
 	}
+}
 
-	t.Log("ACCEPTED RESIDUAL: `consensus --mode simple` is byte-exact vs " +
-		"htslib (chr20 md5 64279379==64279379). The DEFAULT gap5 Bayesian " +
-		"mode differs at ~46 depth-1 STR/homopolymer indel-call loci (13 net " +
-		"bases over 64.27 Mb) — a Go-vs-glibc-libm last-ULP transcendental " +
-		"residual, same class as the consensus cq residual (PARITY_ROADMAP " +
-		"#67/#69); accepted as proximity parity, not asserted here.")
+// A synthetic homopolymer with a one-base deletion in the second read.
+// Looking up the mismatch penalty one base too far right drops position
+// 21 from both formats. The expected outputs come from upstream samtools.
+func TestConsensusDeletionContext(t *testing.T) {
+	const input = `@HD	VN:1.6	SO:coordinate
+@SQ	SN:ref	LN:51
+120	0	ref	1	56	51M	*	0	0	ACGTCACGTCACGTCACGTCAAAAAAAAAAAAAAAAAGTCGACTTCGTACC	+J;,94(5-31??.J4I3E/->B<'DE)581FD*:+6G9.H):+/F.1'H&	MD:Z:51
+121	0	ref	1	18	20M1D30M	*	0	0	ACGTCACGTCACGTCACGTCAAAAAAAAAAAAAAAAGTCGACTTCGTACC	*H=D)GH*CCJ'7<B+<*11J&J?2J4/E-<GE,H1F9,9+-J:HBJ8B8	MD:Z:20^A30
+`
+	opts := ConsensusOptions{Mode: ConsensusModeBayesian, Format: ConsensusPileup}
+	out := runConsensusOnSAM(t, input, opts)
+	if !strings.Contains(out, "\nref\t21\t0\t2\tA\t3\tA*\t-1\n") {
+		t.Errorf("wrong deletion context:\n%s", out)
+	}
+	opts.Format = ConsensusFASTA
+	want := ">ref\nACGTCACGTCACGTCACGTC" + strings.Repeat("A", 17) + "GTCGACTTCGTACC\n"
+	if got := runConsensusOnSAM(t, input, opts); got != want {
+		t.Errorf("FASTA = %q, want %q", got, want)
+	}
 }

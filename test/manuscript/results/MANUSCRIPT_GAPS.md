@@ -6,23 +6,32 @@ Cross-reference [`../01_CLAIMS_AND_EXPERIMENTS.md`](../01_CLAIMS_AND_EXPERIMENTS
 — several of its `NEED` markers are now **stale** (the experiment has since been
 built); this page reconciles them.
 
-## chr20 realbench headline (real GIAB HG002/GRCh38, cloud tier)
+## Chromosome 20 validation update (2026-12-16)
 
-The real-data `realbench` sweep on the GIAB HG002/GRCh38 **chr20** tier
-(`pipeline/realbench`, via the `test/nextflow/` Seqera pipeline on AWS Batch)
-scored **PASS = 129, DIFF = 2, ERROR = 0, SKIP = 1** across the samtools /
-bcftools / bedtools / seqtk cell matrix. The two DIFFs are the **accepted
-`consensus` libm last-ULP** residuals (documented in
-[`max_fp_deviation.md`](max_fp_deviation.md) — base/seq/qual bytes are
-byte-exact, only the derived `cq` score column differs); the single SKIP is
-`bcftools csq` (an ours-only feature with no upstream oracle cell). Zero
-byte-exact ERRORs. This drove ~10 real-data bug fixes this campaign (see the
-[bug corpus](../bug_corpus.md) and the "Closed this campaign" list below).
+The July 6 AWS run recorded 129 passes, two differences, one skip and zero
+errors. The two differences were in the default Bayesian `samtools consensus`
+FASTA and pileup outputs. The skipped comparison was `bcftools csq`.
 
-The **exome + wgs 60× tiers** (whole-genome, the heavy tier) are **in progress**
-(Seqera run `mS3IH42QfGTWO`, `realbench-exome-wgs-60x`); their PASS/DIFF/ERROR/SKIP
-will be folded into these tables by a follow-up once the run SUCCEEDs. They do
-not block the chr20 headline above.
+Correcting the deletion cursor brought the full HG002 chromosome 20 FASTA
+and pileup into byte-for-byte agreement with upstream. A shared normalised
+GFF now allows a direct `bcftools csq` comparison. The complete VCF matched
+on both Linux and macOS against the respective platform's upstream binary,
+including the sample bitmasks. See the
+[parity roadmap](../../../docs/PARITY_ROADMAP.md) for the regression tests.
+
+The local Linux matrix had **125 passes, 3 differences, 4 errors and 0
+skips** in one run. All seven exceptions matched on targeted retries.
+The GFF converter needed the `gene_name` to `Name` mapping for `csq`.
+The `faidx` retry used a writable copy. Both `vcftools` checks used
+matched amd64 binaries with Go garbage collection disabled under emulation.
+The three `mosdepth` summaries matched when the Go tool ran natively on
+macOS outside the VM. These checks establish parity across runs. A single
+clean 132-case run on native Linux is still outstanding. Emulated timings
+are excluded from performance claims.
+
+The separate Seqera run `mS3IH42QfGTWO` was cancelled on 6 July. Exome
+and whole-genome preparation completed, but both comparison matrices
+were aborted. No full-scale verdict was obtained from that run.
 
 ## Closed this campaign
 

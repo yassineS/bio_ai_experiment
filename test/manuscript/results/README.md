@@ -21,10 +21,10 @@ handed off to a local box via [`HEAVY_TIER_RUNBOOK.md`](HEAVY_TIER_RUNBOOK.md).
 | [`flag_compat.md`](flag_compat.md) | C4/C1 | Flag-compatibility **83.6%** weighted (2197/2628 upstream flag slots), per-tool with denominators. Backed by `pipeline/cmd/flagcompat`. |
 | [`transpiler_baseline.md`](transpiler_baseline.md) | C5 ★★ | The counterfactual: a rule-based C→Go transpiler (c2go) cannot reach the bar — panics on trivial C, emits non-idiomatic `unsafe` + libc-shim code, and cannot ingest C++/Perl at all. (`../../../scripts/transpiler/`.) |
 | [`branch_coverage.md`](branch_coverage.md) | C2 (G1) | Go **statement coverage of the parity-exercised code = 64.25 %**, per-tool breakdown — the sharpest answer to "which input regions are untested". |
-| [`max_fp_deviation.md`](max_fp_deviation.md) | C2 (G2) | Per-tool **max abs/rel FP deviation**: byte-exact **0.0** for the vast majority; three documented last-ULP residuals (`bcftools call -m` QUAL, `bedgenomecov` fraction, `samtools consensus` `cq`). |
+| [`max_fp_deviation.md`](max_fp_deviation.md) | C2 (G2) | Per-tool **max abs/rel FP deviation**: byte-exact **0.0** for the vast majority; two documented numerical residuals (`bcftools call -m` QUAL and `bedgenomecov` fraction). |
 | [`view_speed.md`](view_speed.md) | C3 (G4) | `samtools view` region/BED→SAM: the historical ~12× is already ~2.5×; this pass cut hot-loop allocations 23–37× and peak RSS ~15 %; residual is the documented pure-Go inflate floor. |
 | [`nfcore_dropin/`](nfcore_dropin/README.md) | C4 ★ (G3) | Our `samtools`/`flagstat` swapped **unchanged** into a real nf-core-style Nextflow module, run end-to-end — concrete drop-in usability evidence. |
-| chr20 realbench | C2/C3 | Real GIAB HG002/GRCh38 chr20 all-tool sweep: **PASS = 129, DIFF = 2, ERROR = 0, SKIP = 1** (2 DIFF = accepted `consensus` libm `cq` residual; 1 SKIP = ours-only `bcftools csq`). Drove ~10 real-data bug fixes (bug corpus A26–A35). Exome + wgs 60× tiers **in progress** (Seqera run `mS3IH42QfGTWO`). |
+| chr20 realbench | C2/C3 | The July 6 run recorded 129 passes, two differences and one skip. The [validation update](MANUSCRIPT_GAPS.md) covers the subsequent consensus and csq fixes. |
 
 ### Supporting code added for these results
 

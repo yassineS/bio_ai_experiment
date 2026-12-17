@@ -18,6 +18,7 @@
 package bcftools
 
 import (
+	"container/heap"
 	"strconv"
 	"strings"
 
@@ -357,8 +358,8 @@ type hapEngine struct {
 	vcfBuf   []*vbuf       // round buffer of buffered VCF lines, ordered by pos
 	pos2vbuf map[int]*vbuf // position -> vbuf
 	hapTr    map[string]*hapTranscript
-	activeTr []*hapTranscript // transcripts still receiving variants
-	rid      string           // current contig
+	activeTr transcriptHeap // transcripts still receiving variants
+	rid      string         // current contig
 
 	out []*vcf.Variant // finalised, ready-to-write records in order
 
@@ -408,7 +409,7 @@ func newHapEngine(idx *CSQIndex, opts CSQOptions, hdr *vcf.Header) *hapEngine {
 	// consequence cap. slice 4: consumed by FORMAT/BCSQ emission.
 	e.ncsq2 = opts.NCSQ
 	if e.ncsq2 <= 0 {
-		e.ncsq2 = 16 // upstream default --ncsq
+		e.ncsq2 = 15 // upstream default --ncsq
 	}
 	e.ncsq2 *= 2
 	e.nfmtBcsq = ncsq2ToNfmt(e.ncsq2)
@@ -522,7 +523,7 @@ func (e *hapEngine) getTranscript(t *CSQTranscript) *hapTranscript {
 	ht.hap = make([]*hapNode, nhap)
 	ht.root.nend = nhap
 	e.hapTr[t.ID] = ht
-	e.activeTr = append(e.activeTr, ht)
+	heap.Push(&e.activeTr, ht)
 	return ht
 }
 
@@ -565,4 +566,20 @@ func (ht *hapTranscript) cdsPos(icds int) int {
 		pos += ht.tr.CDSExons[i].End - ht.tr.CDSExons[i].Start + 1
 	}
 	return pos
+}
+
+// Upstream kheap compares end coordinates strictly. Equal ends therefore
+// flush in heap order, which determines BCSQ term and genotype bit order.
+type transcriptHeap []*hapTranscript
+
+func (h transcriptHeap) Len() int           { return len(h) }
+func (h transcriptHeap) Less(i, j int) bool { return h[i].end0 < h[j].end0 }
+func (h transcriptHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *transcriptHeap) Push(x any)        { *h = append(*h, x.(*hapTranscript)) }
+func (h *transcriptHeap) Pop() any {
+	n := len(*h) - 1
+	x := (*h)[n]
+	(*h)[n] = nil
+	*h = (*h)[:n]
+	return x
 }

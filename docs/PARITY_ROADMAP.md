@@ -103,6 +103,37 @@ gaps were closed and parity-validated against the vendored upstream binaries:
   header without `-names` and now reproduces upstream's per-chromosome/per-UCSC-bin
   record ordering (the `getBin` function was ported); `-names` is variadic and
   the header pads the `#` with `bedType-1` tabs.
+- **bedtools family — split/cluster tie order & jaccard float/nan
+  (2026-07-09).** Triage of three pipeline-flagged `bedtools` items resolved
+  them as follows:
+  - **`bedsplit -a size` per-file assignment & `bedcluster -s` intra-cluster
+    order** are governed by the C++ standard library's `std::sort` **tie order
+    for equal-key elements** (equal-length records in split; equal-start records
+    in cluster). This is *stdlib-defined*, not tool-defined: our `pkg/cppsort`
+    is a libstdc++ introsort port, so it reproduces the **libstdc++** upstream
+    (the CI/container oracle) **byte-for-byte**. A **libc++** oracle (e.g. the
+    local arm64-macOS `bedtools`) may order equal-key records differently,
+    changing only which shard/row a tied record lands in — never the bp totals,
+    record counts, clustering, or any coordinate-defined result. This is **not a
+    port bug**; swapping `pkg/cppsort` for a libc++ introsort variant is a
+    deferred, **owner-gated** item (it would flip parity from the CI oracle to
+    the local one). New live-oracle tests assert the order-**independent**
+    invariants that must hold on *any* conforming oracle — split: per-file bp
+    totals + counts (byte-exact) and the record partition; cluster: cluster IDs
+    and the set of records per cluster — so they are meaningful on both the
+    libstdc++ CI oracle and the local libc++ binary without falsely failing
+    (`tools/bedsplit/.../live_parity_test.go`,
+    `tools/bedcluster/.../live_parity_test.go`).
+  - **`bedjaccard -s` "false not sorted"** is **NOT a bug.** Upstream `jaccard`
+    also requires globally `(chrom, start)`-sorted input under `-s` (it does not
+    sort per-strand); a globally-sorted mixed-strand input is accepted without
+    error, locked by `TestMixedStrandSortedInputAccepted`.
+  - **`bedjaccard` ratio formatting — FIXED.** The ratio now renders with C++
+    ostream default precision (6 significant digits, `%g`-style trimming) so
+    e.g. `19/49` prints `0.387755` (not `0.389831…`), and an **empty union**
+    (`0/0`) now emits the lowercase `nan` token, both matching upstream's
+    `cout << jaccard` byte-for-byte (validated vs the local upstream binary on
+    crafted ratios and real chr20 self-jaccard).
 - **bcftools.** `view -s` recomputes INFO/AC/AN (`-I` to suppress); `view -v/-V`
   type selectors; `query` position tokens (`%POS0/%END/%END0/%FIRST_ALT/%IS_TS`);
   three **BCF writer** encoding fixes (missing-value sentinels, GT-missing,
@@ -245,15 +276,17 @@ BAM / plain-VCF placeholder to operations that need more.
   a 10-column BEDPE, and a plain FASTQ from the real inputs at run start, and
   wired `bedsplit`'s `WorkDirOut`. `bedmap`/`bedexpand`/`bedoverlap` now compare
   byte-exact; the four ours-only cells run clean.
-- **`bcftools csq` — HARNESS / OURS (fix-on-port robustness win).** Added `-p a`:
-  the GIAB VCF is single-sample **unphased**, and both upstream and our port
-  hard-error on unphased hets without `--phase`. Separately, on the **real
-  GENCODE chr20 GFF3** upstream csq **exits 255** ("No usable transcripts found")
-  because it cannot parse bare Ensembl IDs — it requires `transcript:`/`gene:`
-  type-prefixes (via `misc/gff2gff`). Our csq parses the bare-ID GENCODE GFF3
-  directly and emits 48091 correct BCSQ annotations, so there is no comparable
-  upstream output; the realbench `bcftools_csq` cell is therefore **ours-only**
-  (`Post: PostOursOnly`) rather than a stdout parity comparison.
+- **`bcftools csq` — fixed on chromosome 20 (2026-12-16).** Both binaries
+  receive the same GFF with `biotype` annotations and use `-p a` for the
+  unphased HG002 input. The port filters unsupported transcript biotypes,
+  trims incomplete terminal codons and restricts splice sequence comparisons
+  to the coding path. The interval indexes and transcript heap now reproduce
+  upstream tie ordering. Linux and macOS have different sort behaviour for
+  identical intervals, so each build was compared with its own upstream.
+  `TestCSQ_RealChr20_UpstreamParity` compares the entire VCF with
+  `--no-version`, including the ordered INFO terms and FORMAT bitmasks.
+  All 85,951 records matched on the local fixture. The previous test sorted
+  terms and permitted up to 40 records to differ.
 - **`bcftools gtcheck` — OURS.** A single-sample cross-check now emits the
   upstream-identical DCv2 header + INFO block + empty table (exit 0) instead of
   erroring; the error path is preserved for explicit `-p/-P/-g` that resolve to
@@ -356,40 +389,19 @@ Correctness (byte-exact now) — DIFF cells closed by the same wave:
 - **`seqtk cutN` — FIXED.** Emit FASTQ for FASTQ input; add the `-p` penalty
   flag; fix the `-g` gap output format.
 
-**Accepted residual (NOT claimed fixed):** the DEFAULT (gap5 Bayesian)
-`samtools consensus` base call still differs from upstream at a handful of
-depth-1..5 STR/homopolymer loci (Go vs glibc libm last-ULP); `--mode simple`
-is byte-exact. Full characterisation in the consensus base-call residual note
-below. Re-measured on the real chr20 GIAB fixture (2026-07-08, `-f pileup`,
-aligned by (POS, insertion-index) so indel emission differences do not cascade
-into positional shear):
+**Default Bayesian `samtools consensus` — fixed on chromosome 20 (2026-12-16).**
+The July 8 measurements included quality, base and emission differences.
+The cause was a one-base error in the context used at CIGAR deletions.
+For a deletion, `readBP` points to the next query base (one-based), while
+the consensus cursor stays on the preceding base (zero-based). Passing
+`readBP - 2` to the Bayesian caller restores the correct context when
+it looks ahead by one. No floating-point changes were needed.
 
-- **1530 quality-only differences** (col6 `cq`, all |dq| = 1) over 61.2M rows.
-  These are the `fast_exp`/`consensus_init` transcendental last-ULP residual:
-  the gap5 posterior in `calculate_consensus_gap5` normalises via
-  `fast_exp(S[j])`, which upstream implements as a lookup into `e_tab2[i] =
-  exp(i/10.)` and `e_tab[i] = exp(i)` — precomputed with glibc `exp` — and the
-  `consensus_init` probability tables are built with glibc `log`/`pow`/`exp`.
-  Go's `math.Exp`/`math.Log`/`math.Pow` disagree with glibc in the last ULP, so
-  the per-column `cq` truncates one Phred unit either side of upstream. The
-  `ph_log`/het-logodd paths use the libm-free `fast_log2` Taylor polynomial and
-  are already bit-exact, so the residual is confined to the exp-fed `cq` value.
-- **10 base flips** (col5), each an `A`/`C`/`G` at `cq == 10` upstream vs an
-  `N`/`cq=0` in ours (or the reverse). These are NOT an independent defect: they
-  are the same ±1 `cq` residual landing exactly on the `--consensus-cutoff`
-  (default 10) boundary in `bayesCallToBase` (`cq < consCutoff → N`). E.g.
-  chr20:17481389 (depth 2, one A@Q37 + one deletion): upstream `A cq=10`, ours
-  `N cq=0`. Closing them requires reproducing glibc `exp`/`log`/`pow`
-  bit-for-bit, which is out of scope; documented as proximity parity.
-- **~36 emission-boundary rows** (26 upstream-only + 10 ours-only) and a net
-  **−16 base FASTA length** delta arise at ~25 scattered deletion / coverage-
-  island boundaries (e.g. chr20:3780419, chr20:5679624). Verified that the base
-  pileup columns around these loci are byte-identical when queried with an
-  explicit `-r` window — the divergence is a ±1-position off-by-one in the
-  whole-contig pileup engine's column-visit at deletion edges, NOT the base
-  calls. Not attempted here: the windowed path is correct and any change to the
-  whole-contig visit logic risks regressing the 61.2M rows that already match.
-  Tracked as an open deletion-boundary emission gap.
+The complete local HG002 chromosome 20 FASTA and all 61,239,535 pileup
+rows matched upstream byte for byte. Their MD5 digests were
+`841f5e7d9ce489fc744053dcdee031b7` and `9c4cf669e1ee3136461dd3f0bc819c68`,
+respectively. `TestConsensusDeletionContext` checks both output formats
+on two synthetic reads where the previous code omitted a base.
 
 ### Performance & memory scalability follow-ups (2026-06-25, from the real-data + large-tier perf)
 
@@ -426,6 +438,25 @@ cells hold O(file) state where upstream streams. These would OOM at WGS scale:
   trim boundaries are known) and was deferred as parity-risky. New
   `TestConsensusFileGCNeutral` pins that the GC change is output-neutral and
   restores the caller's GC target on return.
+- **`samtools consensus -f fasta` deletion-edge insertion — FIXED.** An
+  insertion immediately following a deletion (a `…M D I M…` CIGAR, common in
+  CA-microsatellite loci such as ~chr20:3.72 Mb) was dropped entirely: the
+  insertion is anchored to a **deletion** pileup column (a `pileupEventDel`
+  carries the `insAfter`), but `buildInsertionColumnCells` only counted and
+  emitted `insAfter` on base columns, so `maxIns` stayed 0 and the inserted
+  bases vanished — an insertion-length divergence vs upstream while every base
+  column was byte-identical under `-r`. Upstream's `consensus_pileup.c`
+  (`:118-121,162-163,266-270`) takes the insertion length from the CINS op that
+  follows the CDEL without advancing `seq_offset` over the D op, so the
+  insertion is emitted at the last-deleted reference column regardless of the
+  preceding op. Fixed in `consensus.go` by (1) counting `insAfter` on any
+  non-dropped, non-ref-skip event, (2) emitting the inserted base for deletion
+  columns as well as base columns, and (3) using the deletion-anchored query
+  offset `(readBP-2)+nth` (a D anchor consumes no query base) instead of the
+  base-anchored `(readBP-1)+nth`. **Validated byte-exact** against the live
+  upstream binary on a crafted `10M2D3I10M` stack and a mixed del/plain-read
+  column (`ACACACACACTTTACACACACGT`); pinned by
+  `TestConsensus_FASTA_Insertion_AtDeletionEdge`.
 - **`bcftools norm` buffers the whole VCF — FIXED** (commit `4e53d2f`). Was
   `readVCFAll` + global `sortVariants` → ~9.1 GiB on the HG002 VCF (436×). Now
   streams through a bounded `normWindow` reorder buffer (port of upstream
@@ -832,75 +863,13 @@ cells hold O(file) state where upstream streams. These would OOM at WGS scale:
     (merged a626cf5) applied upstream's insertion-pad running-min `MIN(p->qual,
     b_qual[seq_offset+1])` to the bayesian insertion pad (the analogue of #57's
     deletion running-min), taking the insertion-column cq diffs 37 → 1 (total
-    pure cq diffs 105 → 69, 0 base-call diffs, byte-exact). **Task #67 —
-    the remaining cq residual characterised as a libm last-ULP artefact (not a
-    fixable rounding), accepted as proximity-parity.** Whole-contig-20 bayesian
-    `-f pileup` ours vs upstream now differs at **68 of 10,416,641 positions, in
-    the `cq` column ONLY** — every base, seq and qual byte is identical. The
-    differences are **bidirectional ±1** (ours is sometimes higher, sometimes
-    lower: 30 vs 29, 88 vs 89, 147 vs 148, …), which rules out a fixable
-    rounding-mode difference (that would bias one way) and is the signature of
-    **Go `math.Log`/`math.Exp` vs C libm last-ULP** divergence in the bayesian
-    posterior — the `cq` is derived from an accumulation of `log`/`exp`
-    probabilities (`consensus_bayesian.go`), so a last-bit difference lands the
-    final phred on the other side of an integer boundary. At a few very deep
-    columns (e.g. 20:238436–238440, depth 128 with many deletions) the per-read
-    last-ULP errors compound to a ±2–4 `cq` difference, still the same cause.
-    This is the **same class the project already accepts as "proximity parity"**
-    for the float-heavy paths (the bcftools `trio-dnm3` DMM/ALM/DNG models): the
-    string/base output is byte-exact and the derived score is within libm
-    last-ULP. Making it byte-exact would require a bit-for-bit libm `exp`/`log`
-    reimplementation, which is out of scope; the consensus base calls are
-    byte-exact and the `cq` divergence is ≤1 at all but a handful of ultra-deep
-    columns and mostly masked by the `MIN(cq,93)` cap. **Closed as an accepted
-    libm-precision residual.** (A separate 1-base seq tandem-repeat off-by-one in
-    the homopolymer/repeat family remains tracked under the #55/#56 base-call
-    family.)
-  - **Task #69 — float-order audit of the bayesian `cq` (merged `81f87cc`):
-    structurally faithful, provably INERT on the cq diffs; one latent mixed-mode
-    bug fixed in passing.** Applying the phase-style float-order audit, the `qual2`
-    MAX-then-truncate ordering was matched to htslib `bam_consensus.c:1423` (a dead
-    `>100` clamp removed), the spurious `q2pTab` / post-`MQUAL` clamps were
-    removed, a real MIXED-mode het-logodd **integer-vs-double division** bug was
-    fixed (`bam_consensus.c:1847`), and lock-in comments were added to prevent
-    re-parenthesisation. MEASURED: the cq-only diffs are **UNCHANGED at 68 of
-    10,416,641** (was 73; the 68 is the same set as the `#67` "69" — re-counted on
-    this branch) — confirming by direct measurement that the residual is the
-    IRREDUCIBLE Go-math vs glibc-libm last-ULP core in the `consensus_init` `cp[]`
-    `log`/`pow` seeding (bidirectional ±1, ±2–4 at ultra-deep columns); base+seq
-    bytes identical. The order fix is the correct, faithful structure and fixes a
-    latent mixed-mode bug, but is **provably inert on the cq diffs** (Illumina
-    Q ≤ 40). The libm-last-ULP `cq` residual stays ACCEPTED as proximity-parity
-    (same class as bcftools `trio-dnm3` and task #67).
-  - **Pre-existing `-f fasta`/`-f fastq` base-call-family residual — LOCALIZED
-    under #55/#56 (NOT fixed; surfaced during the #69 verification, present on
-    `main`).** Separate from the `cq` libm residual above, the linear FASTA/FASTQ
-    streams differ from upstream by **1–2 bytes** in the homopolymer/deletion call
-    family the docs already track under #55/#56: ours omits upstream's
-    deletion-spanning `cq=0` rows at `contig20:26173891` (`A***AA`) and
-    `26173892` (`G***GG`), and emits an extra low-depth `N` row at `20:29612498`.
-    This is the same homopolymer/deletion class as the lone `(AGAAAAG)n`
-    tandem-repeat off-by-one tracked under #56 — now precisely localized to these
-    coordinates. It is **not claimed as fixed**; tracked here for a future
-    deletion-row / low-depth-`N` pass.
-  - **`consensus --mode simple` byte-exact; default gap5 Bayesian base-call
-    residual re-characterised as libm last-ULP — ACCEPTED.** With the #55/#56/#58
-    fixes in place, a whole-chr20 re-measurement pins the current state:
-    `consensus --mode simple` (all formats) is **byte-identical to htslib** on the
-    full contig-20 GIAB stream (md5 `64279379` == `64279379`) — the guarantee is
-    now locked in by `TestConsensus_SimpleMode_Deterministic` in
-    `consensus_bayesian_test.go`. The DEFAULT gap5 Bayesian caller
-    (`--mode simple` NOT set) differs from upstream at only **~46 ultra-low-coverage
-    (depth 1-5) homopolymer/STR loci — 13 net differing bases over the 64.27 Mb
-    contig**. Like the `cq` residual (#67/#69), these are **Go `math.Log`/`math.Exp`/
-    `math.Pow` vs glibc libm last-ULP** divergences: the sub-ULP double noise lands
-    the borderline depth-1 insertion posterior on the other side of a call at these
-    STR/homopolymer sites, flipping the indel call. This is the **same
-    transcendental last-ULP class the project already accepts as proximity parity**
-    (consensus `cq` #67/#69, bcftools `trio-dnm3`); closing it would require a
-    bit-for-bit libm `exp`/`log`/`pow` reimplementation, which is out of scope.
-    **Accepted.** Documented at the `calculateConsensusGap5`/`fastExp` header in
-    `consensus_bayesian.go`.
+    pure cq diffs 105 → 69, 0 base-call diffs, byte-exact).
+  - **Follow-up to #67 and #69 (2026-12-16).** The mixed-mode arithmetic
+    correction from #69 remains in place. The previous attribution of the
+    remaining chromosome 20 differences to libm was incorrect. Correcting
+    the deletion cursor resolved both FASTA and pileup differences, as
+    described above.
+
 - **`samtools sort` wall — FIXED (task #39 then #42, now ≈ parity).** `sort -@4`
   was ~3x upstream at matched memory. Profiling showed `sort.SliceStable`/heap/
   comparator are negligible (<4%); the costs were excessive spilling (57 vs 4
@@ -1221,7 +1190,22 @@ subcommand (verified against `reference_code/seqtk/seqtk.c` v1.5: the only
 Option-tail gaps (per existing subcommand):
 
 - `comp` — missing `-r REGION` to restrict to a BED region.
-- `seq` — missing `-A` (force ASCII output), `-C` (mask sequence with N), `-M FILE` (mask regions), the `-T int` trim option.
+- `seq` — full upstream flag surface implemented (byte-for-byte parity with
+  `reference_code/seqtk` v1.5). The full `stk_seq` option tail is ported:
+  `-q`, `-X`, `-n`, `-l`, `-Q`, `-M`, `-L`, `-c`, `-r`, `-A`/`-a`, `-C`, `-N`,
+  `-V`, `-U` plus the eight flags closed this iteration — `-1`/`-2`
+  (output odd/even records, using an `n_seqs` counter incremented for every
+  input record before the `-L`/`-f` drops), `-s`/`-f` (seeded fractional
+  sampler reusing the krand MT19937-64 port so kept-sets match upstream
+  exactly), `-S` (squeeze whitespace out of the sequence and sync quality
+  positions — including upstream's no-wrap `fputs`-to-null over-read quirk),
+  `-x` (map lowercase bases to the `-n` mask char, in the `else` of `-U`),
+  `-F` (fake/fill quality with a CHAR, suppressed by `-A`), and `-R` (emit
+  both a `name+` forward and a `name-` reverse-complement copy). Per-record
+  operation order is matched to `stk_seq` exactly. Verified against
+  `reference_code/seqtk` v1.5 on crafted FASTA/FASTQ and real GIAB chr20
+  reads; see `tools/seqtk/pkg/seqtk/seq_flags_test.go`. There is no `-T`
+  option upstream (the earlier note was a misreading).
 - `sample` — full upstream surface ported byte-for-byte (`-s SEED`, `-2`
   two-pass, fraction and fixed-number modes; see the option-tail closure
   below). The byte-parity test is no longer skipped.
@@ -5610,10 +5594,38 @@ SO-term precedence ordering.
   consequences (`103G>A+108T>A`), the `@pos` reference pointers, the
   `*`-upstream-stop prefix, and the true frameshift / inframe /
   elongation / truncation / start_retained / stop_retained calls from
-  the translated `dlen`. The GFF3 CDS reading-frame phase is now
-  trimmed off the 5' CDS exon at index-build time (mirroring `gff.c`),
-  so the spliced CDS is frame-aligned for both the engine and the
-  per-record classifier. *Passes byte-for-byte:* `csq.1.out`,
+  the translated `dlen`. The GFF3 CDS reading-frame **phase-for-frame**
+  handling is byte-exact with upstream: the leading phase is trimmed off
+  the 5' CDS exon at index-build time (mirroring `gff.c`
+  `tscript_init_cds`), so the spliced CDS is frame-aligned for both the
+  engine and the per-record classifier — verified with **0 phase diffs**
+  on the real GENCODE chr20 GFF3. Two upstream robustness behaviours in
+  `tscript_init_cds` are now also matched:
+  - **Per-exon phase-consistency validation.** When a CDS exon's stored
+    phase disagrees with the frame implied by the cumulative CDS length
+    (`phase != len%3`), the default (no `--force`) hard-errors with the
+    byte-exact `Error: GFF3 assumption failed for transcript … CDS=…:
+    phase!=len%3 …` message; `--force` downgrades this to the byte-exact
+    `Warning: The GFF has inconsistent phase column …, skipping` and
+    drops the transcript's CDS so overlapping variants degrade to an
+    intron consequence — matching upstream. `-v/--verbose` only gates
+    the warning text; it does **not** downgrade the error (only `--force`
+    does). See `csq_phase_test.go`.
+  - **Multi-exon 5' phase walk-back.** A reverse-strand 5' incomplete
+    CDS whose leading phase exceeds the 5' exon length is now trimmed
+    back across **multiple** exons (upstream's `STRAND_REV` `while` loop),
+    not just the single 5' exon. The final trim subtracts the residual
+    exon's own GFF phase (gff.c:780), matching upstream on the crafted
+    reverse-strand walk-back fixtures tested (`csq_phase_test.go` includes
+    a non-masking case where the residual exon's phase differs from the
+    loop residual). GENCODE chr20 never triggers
+    it (no phase-consistent transcript needs the walk-back), so real
+    chr20 output is unchanged. A minor stderr-only residual remains: the
+    verbose `Note: truncated transcript … with incomplete CDS` line is
+    not emitted (it does not affect VCF output).
+
+  The full chromosome 20 VCF matches upstream, including consequence
+  ordering and sample bitmasks (see #490). *Passes byte-for-byte:* `csq.1.out`,
   `csq.oob-codon.out`, `csq.splice.issue-2543.1.out` — see
   `csq_golden_test.go::TestCSQGoldenINFO`.
 - **Slice 4 — GFF/output tail. DONE.** The

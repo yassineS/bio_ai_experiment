@@ -13,21 +13,6 @@ import (
 // is the upstream default and the mode the bare `samtools consensus`
 // invocation runs.
 
-// ACCEPTED RESIDUAL (default gap5 Bayesian mode, libm last-ULP class).
-// `samtools consensus --mode simple` is byte-exact vs htslib (verified
-// md5-identical on the full chr20 GIAB stream: 64279379 == 64279379). The
-// DEFAULT gap5 Bayesian caller below (calculateConsensusGap5 / fastExp /
-// calculateConsensusGap5m) differs from upstream at ~46 ultra-low-coverage
-// (depth 1-5) homopolymer/STR loci — 13 net differing bases over the 64.27 Mb
-// contig — because Go's math.Log/math.Exp/math.Pow disagree with C glibc libm
-// in the last ULP. That sub-ULP double noise lands the depth-1 insertion
-// posterior on the other side of a borderline call at these STR/homopolymer
-// sites, flipping the indel call. This is the SAME transcendental last-ULP
-// residual class already documented and accepted for the consensus `cq` score
-// (see docs/PARITY_ROADMAP.md tasks #67/#69) and the bcftools trio-dnm3 models;
-// it cannot be closed without reproducing glibc libm bit-for-bit, which is out
-// of scope. Accepted as proximity parity.
-//
 // bayesianMode enumerates the upstream MODE_* constants for the bayesian
 // caller. MODE_SIMPLE (0) is handled by the frequency-counting path and is
 // not represented here.
