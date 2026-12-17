@@ -1693,6 +1693,24 @@ func splitCSV(s string) []string {
 func beagleGLMode() beagleMode { return beagleGL }
 func beaglePLMode() beagleMode { return beaglePL }
 
+// passesPositionRange applies the contig selection and coordinate range
+// shared by both inputs of a diff.
+func passesPositionRange(chrom string, pos int, params *Params) bool {
+	if params.Chr != "" && chrom != params.Chr {
+		return false
+	}
+	if params.NotChr != "" && chrom == params.NotChr {
+		return false
+	}
+	if params.FromBp > 0 && pos < params.FromBp {
+		return false
+	}
+	if params.ToBp > 0 && pos > params.ToBp {
+		return false
+	}
+	return true
+}
+
 // passFilters checks if a variant passes all filters
 func passFilters(v *vcf.Variant, params *Params, includePos, excludePos, includePosOverlap, excludePosOverlap positionSet, includeSNPs, excludeSNPs map[string]bool, includeBed, excludeBed *bedRegions) bool {
 	// SNP ID filters
@@ -1707,17 +1725,7 @@ func passFilters(v *vcf.Variant, params *Params, includePos, excludePos, include
 		}
 	}
 
-	// Position filters
-	if params.Chr != "" && v.Chrom != params.Chr {
-		return false
-	}
-	if params.NotChr != "" && v.Chrom == params.NotChr {
-		return false
-	}
-	if params.FromBp > 0 && v.Pos < params.FromBp {
-		return false
-	}
-	if params.ToBp > 0 && v.Pos > params.ToBp {
+	if !passesPositionRange(v.Chrom, v.Pos, params) {
 		return false
 	}
 

@@ -24,33 +24,22 @@ import (
 // stages it. It returns true when at least one coding transcript
 // overlapped the record (mirroring upstream's ret).
 func (e *hapEngine) testCDSLocal(rec *hapRecord) bool {
-	hit := false
-	for _, t := range e.idx.ByChrom[rec.v.Chrom] {
-		if !t.Coding {
+	hits := e.codingOverlaps(rec)
+	for _, h := range hits {
+		t, icds := h.t, h.icds
+		ht := e.getTranscript(t)
+		if ht == nil {
 			continue
 		}
-		for icds, cds := range t.CDSExons {
-			if !overlapsPad(rec.pos, rec.rlen, cds.Start-1, cds.End-1) {
+		for ial := 1; ial < len(rec.alt); ial++ {
+			if rec.alt[ial] == "" || rec.alt[ial][0] == '<' || rec.alt[ial] == "*" {
 				continue
 			}
-			// Upstream sets ret=1 the moment a coding CDS overlaps, before
-			// the transcript reference is built (csq.c:2966), so a record
-			// over a coding region never falls through to test_tscript even
-			// if the reference is unavailable. Mirror that ordering here.
-			hit = true
-			ht := e.getTranscriptForSplice(t)
-			if ht == nil {
-				continue
-			}
-			for ial := 1; ial < len(rec.alt); ial++ {
-				if rec.alt[ial] == "" || rec.alt[ial][0] == '<' || rec.alt[ial] == "*" {
-					continue
-				}
-				e.cdsLocalAllele(ht, icds, rec, ial)
-			}
+			e.cdsLocalAllele(ht, icds, rec, ial)
 		}
 	}
-	return hit
+	// Upstream counts a CDS overlap even if the reference is unavailable.
+	return len(hits) > 0
 }
 
 // cdsLocalAllele applies one ALT allele to one CDS exon of a transcript
