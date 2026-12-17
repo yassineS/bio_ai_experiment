@@ -64,11 +64,13 @@ package vcftools
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/iohelper"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/vcf"
@@ -83,11 +85,17 @@ type diffRecord struct {
 	genotypes map[string]string
 }
 
+// diffContig holds a contiguous run of records on one chromosome.
+type diffContig struct {
+	chrom     string
+	sites     map[int]*diffRecord
+	positions []int // sorted and filtered for the merge walk
+}
+
 // diffData is the loaded second VCF used by --diff.
 type diffData struct {
 	samples []string
-	// sites[chrom][pos] = record
-	sites map[string]map[int]*diffRecord
+	contigs []diffContig
 }
 
 // loadDiffVCF reads the second VCF file fully into memory.
@@ -121,13 +129,11 @@ func loadDiffBCF(filename string) (*diffData, error) {
 }
 
 // loadDiffFromSource is the shared body of loadDiffVCF / loadDiffBCF:
-// it reads every variant from the source and builds the (CHR,POS)-keyed
-// diffData map plus the genotype lookup per sample. flagLabel is the
+// it reads every variant and indexes positions within each contig run. flagLabel is the
 // user-facing flag name used in error messages.
 func loadDiffFromSource(src variantSource, flagLabel string) (*diffData, error) {
 	d := &diffData{
 		samples: append([]string(nil), src.Header().Samples...),
-		sites:   make(map[string]map[int]*diffRecord),
 	}
 	for {
 		v, err := src.Read()
@@ -136,6 +142,9 @@ func loadDiffFromSource(src variantSource, flagLabel string) (*diffData, error) 
 		}
 		if err != nil {
 			return nil, fmt.Errorf("reading %s file: %w", flagLabel, err)
+		}
+		if n := len(d.contigs); n == 0 || d.contigs[n-1].chrom != v.Chrom {
+			d.contigs = append(d.contigs, diffContig{chrom: v.Chrom, sites: make(map[int]*diffRecord)})
 		}
 		rec := &diffRecord{
 			ref:       v.Ref,
@@ -150,14 +159,8 @@ func loadDiffFromSource(src variantSource, flagLabel string) (*diffData, error) 
 				rec.genotypes[v.Samples[i].Name] = gt
 			}
 		}
-		bucket := d.sites[v.Chrom]
-		if bucket == nil {
-			bucket = make(map[int]*diffRecord)
-			d.sites[v.Chrom] = bucket
-		}
-		// If the same position appears twice in the diff file, the last
-		// one wins — matches upstream's "overwrite" behaviour.
-		bucket[v.Pos] = rec
+		// Keep the last duplicate position within this contig run.
+		d.contigs[len(d.contigs)-1].sites[v.Pos] = rec
 	}
 	return d, nil
 }
@@ -188,11 +191,12 @@ type diffRunner struct {
 	indvMap         map[string]string
 	file2RenamedSet map[string]struct{}
 
-	// Set of (chrom,pos) seen in file-1 for the sites_in_files report's
-	// "B" classification. Once a site is seen on the file-1 side we mark it
-	// here; at close() time we walk file-2's sites and any not in this map
-	// are "2"-only.
-	seenSites map[string]map[int]struct{}
+	// File 2 follows record contig order. These cursors point to the next
+	// unconsumed contig and position in that contig.
+	nextF2Contig   int
+	nextF2Position int
+	mergeChrom     string
+	seenContigs    map[string]struct{}
 
 	// Per-sample discordance accumulators, keyed by the file-1 (canonical)
 	// sample name.
@@ -288,13 +292,30 @@ func newDiffRunner(params *Params, samples []string) (*diffRunner, error) {
 		samples:         append([]string(nil), samples...),
 		file1SampleSet:  make(map[string]struct{}, len(samples)),
 		file2RenamedSet: make(map[string]struct{}),
-		seenSites:       make(map[string]map[int]struct{}),
+		seenContigs:     make(map[string]struct{}),
 		indvCommon:      make(map[string]int),
 		indvDiscord:     make(map[string]int),
 	}
 	for _, s := range samples {
 		r.file1SampleSet[s] = struct{}{}
 	}
+
+	// Compact away contigs excluded by the range filter, and sort positions
+	// within each remaining run without changing the input contig order.
+	contigs := d.contigs[:0]
+	for _, contig := range d.contigs {
+		for pos := range contig.sites {
+			if passesPositionRange(contig.chrom, pos, params) {
+				contig.positions = append(contig.positions, pos)
+			}
+		}
+		if len(contig.positions) > 0 {
+			sort.Ints(contig.positions)
+			contigs = append(contigs, contig)
+		}
+	}
+	clear(d.contigs[len(contigs):])
+	d.contigs = contigs
 
 	// Optional --diff-indv-map: file-2 ID → renamed-to ID. We apply this
 	// before forming the intersection so a mapped pair counts as common.
@@ -396,23 +417,113 @@ func loadDiffIndvMap(path string) (map[string]string, error) {
 	return m, nil
 }
 
-// addVariant is called once per file-1 variant after filtering.
+// refIsNull reports whether a REF allele should be treated as "unknown" for
+// the purpose of upstream's POS-equal REF normalisation — an "N", "." or empty
+// REF is replaced by the other file's REF before the match test
+// (variant_file_diff.cpp:199-202, 780-783).
+func refIsNull(ref string) bool {
+	return ref == "N" || ref == "." || ref == ""
+}
+
+// The individuals-in-files report compares sample names only.
+func (r *diffRunner) comparesSites() bool {
+	return r.params.DiffSite || r.params.DiffSiteDiscordance ||
+		r.params.DiffIndvDiscordance || r.params.DiffDiscordanceMatrix || r.params.DiffSwitchError
+}
+
+func contigOutOfOrder(chrom string, file int) error {
+	return fmt.Errorf("Both files must be sorted in the same chromosomal order.\n%s in file %d appears to be out of order.", chrom, file)
+}
+
+// advanceContig finishes the current contig before comparing the next
+// contig in each stream. Once file 2 reaches EOF, file 1 can have a tail.
+func (r *diffRunner) advanceContig(chrom string) error {
+	if chrom == r.mergeChrom {
+		return nil
+	}
+	if r.nextF2Contig < len(r.data.contigs) && r.data.contigs[r.nextF2Contig].chrom == r.mergeChrom {
+		if err := r.flushFile2Only(0, true); err != nil {
+			return err
+		}
+		r.nextF2Contig++
+		r.nextF2Position = 0
+	}
+	if r.nextF2Contig == len(r.data.contigs) || chrom != r.data.contigs[r.nextF2Contig].chrom {
+		if _, seen := r.seenContigs[chrom]; seen {
+			return contigOutOfOrder(chrom, 1)
+		}
+		if r.nextF2Contig < len(r.data.contigs) {
+			next := r.data.contigs[r.nextF2Contig].chrom
+			if _, seen := r.seenContigs[next]; seen {
+				return contigOutOfOrder(next, 2)
+			}
+			return fmt.Errorf("Cannot determine chromosomal ordering of files, both files must contain the same chromosomes to use the diff functions.\nFound %s in file 1 and %s in file 2.\nUse option --not-chr to filter out chromosomes only found in one file.", chrom, next)
+		}
+	}
+	r.mergeChrom = chrom
+	return nil
+}
+
+// Preserve the partial site and switch reports on an ordering error,
+// as upstream does when it has already emitted rows.
+func (r *diffRunner) abortDiff(err error) error {
+	err = errors.Join(err, r.wSitesInFiles.close(), r.wSites.close())
+	if r.switchRun != nil {
+		out := r.switchRun.out
+		err = errors.Join(err, out.w.Flush(), out.f.Close())
+	}
+	return err
+}
+
+// addVariant is called once per file-1 variant after filtering. It drives the
+// two-pointer merge with the file-2 stream: before emitting the file-1 site it
+// flushes any file-2-only sites that sort before it, reproducing upstream's
+// interleaved output ordering.
 func (r *diffRunner) addVariant(v *vcf.Variant) error {
 	if r == nil {
 		return nil
 	}
-	if _, ok := r.seenSites[v.Chrom]; !ok {
-		r.seenSites[v.Chrom] = make(map[int]struct{})
+	if !r.comparesSites() {
+		return nil
 	}
-	r.seenSites[v.Chrom][v.Pos] = struct{}{}
+	if err := r.advanceContig(v.Chrom); err != nil {
+		return r.abortDiff(err)
+	}
+	r.seenContigs[v.Chrom] = struct{}{}
 
 	var rec *diffRecord
-	if bucket, ok := r.data.sites[v.Chrom]; ok {
-		rec = bucket[v.Pos]
+	if r.nextF2Contig < len(r.data.contigs) {
+		contig := &r.data.contigs[r.nextF2Contig]
+		if err := r.flushFile2Only(v.Pos, false); err != nil {
+			return r.abortDiff(err)
+		}
+		if r.nextF2Position < len(contig.positions) && contig.positions[r.nextF2Position] == v.Pos {
+			rec = contig.sites[v.Pos]
+			r.nextF2Position++
+		}
+	}
+
+	// Upstream normalises an "N"/"."/"" REF on either side to the other file's
+	// REF at a POS-equal site before deciding whether the site is a matching
+	// "B" row or a non-matching overlap. refMismatch captures the post-
+	// normalisation "REFs still differ and both are real" case that upstream
+	// treats specially: the .diff.sites row is skipped entirely while
+	// .diff.sites_in_files emits an "O" (overlap) row.
+	ref1, ref2 := "", ""
+	refMismatch := false
+	if rec != nil {
+		ref1, ref2 = v.Ref, rec.ref
+		if refIsNull(ref1) {
+			ref1 = ref2
+		}
+		if refIsNull(ref2) {
+			ref2 = ref1
+		}
+		refMismatch = ref1 != ref2 && !refIsNull(ref1) && !refIsNull(ref2)
 	}
 
 	if r.wSitesInFiles != nil {
-		if err := r.emitSitesInFilesRow(v, rec); err != nil {
+		if err := r.emitSitesInFilesRow(v, rec, ref1, ref2, refMismatch); err != nil {
 			return err
 		}
 	}
@@ -422,23 +533,50 @@ func (r *diffRunner) addVariant(v *vcf.Variant) error {
 	if rec == nil {
 		// File-1-only site. .diff.sites still gets a zero row with
 		// FILES=1, MATCHING_ALLELES=0, all counts 0, discordance -nan
-		// (variant_file_diff.cpp:801-803 emits the row prefix; the
-		// "0" MATCHING_ALLELES literal is line 929 + counts at line 933).
+		// (variant_file_diff.cpp:797-799 emits the row prefix; the
+		// "0" MATCHING_ALLELES literal is line 930 + counts at line 933).
 		if r.wSites != nil {
 			fmt.Fprintf(r.wSites.w, "%s\t%d\t1\t0\t0\t0\t-nan\n", v.Chrom, v.Pos)
 		}
 		return nil
 	}
 
-	// Both files have the site → compute per-site and per-individual
-	// discordance, but only over samples present in both files.
+	if refMismatch {
+		// POS-equal but non-matching REF: upstream logs a one-off warning and
+		// skips the site for .diff.sites and the per-indv / matrix
+		// accumulators (variant_file_diff.cpp:787-791). The .diff.sites_in_files
+		// "O" row was already emitted above.
+		nonMatchingRefWarn()
+		return nil
+	}
+
+	// Both files have the site with matching REF → compute per-site and
+	// per-individual discordance, but only over samples present in both files.
 	siteCommon, siteDiscord := 0, 0
 	// --diff-discordance-matrix counts biallelic loci with matching ALT
-	// alleles only (upstream variant_file_diff.cpp:1122-1129). We pre-
-	// compute the eligibility flag once per site.
+	// alleles only (upstream variant_file_diff.cpp:1122-1129). Its REF skip
+	// (variant_file_diff.cpp:1079) is the SAME as the .diff.sites row's
+	// (refMismatch), so past the refMismatch early-return the matrix is
+	// eligible on REF grounds. We pre-compute the ALT/biallelic flag once.
 	matrixEligible := r.params.DiffDiscordanceMatrix &&
 		isBiallelic(v.Ref, v.Alt) && isBiallelic(rec.ref, rec.rawALTs) &&
 		altsMatchFirst(v.Alt, rec.rawALTs)
+	// The per-individual output (.diff.indv, output_discordance_by_indv) uses a
+	// STRICTER REF skip than the .diff.sites row: it normalises only "N" (not
+	// "."/"") and also skips on a REF-length mismatch
+	// (variant_file_diff.cpp:508-517). So a POS-equal "."-vs-REF (or empty-vs-
+	// REF, or N-normalised length-mismatch) site that .diff.sites counts as a
+	// B row must be excluded from the per-sample totals. by_site-skip already
+	// implies by_indv-skip, so we only need this extra gate here.
+	indvRef1, indvRef2 := v.Ref, rec.ref
+	if indvRef1 == "N" {
+		indvRef1 = indvRef2
+	}
+	if indvRef2 == "N" {
+		indvRef2 = indvRef1
+	}
+	indvSkip := len(indvRef1) != len(indvRef2) ||
+		(indvRef1 != indvRef2 && indvRef1 != "N" && indvRef2 != "N")
 	for _, pair := range r.commonPairs {
 		gt1, ok1 := findSampleGT(v, pair.f1Name)
 		gt2, ok2 := rec.genotypes[pair.f2Name]
@@ -456,19 +594,29 @@ func (r *diffRunner) addVariant(v *vcf.Variant) error {
 			continue
 		}
 		siteCommon++
-		r.indvCommon[pair.f1Name]++
-		if a1 != a2 || b1 != b2 {
+		discord := a1 != a2 || b1 != b2
+		if discord {
 			siteDiscord++
-			r.indvDiscord[pair.f1Name]++
+		}
+		// Per-individual totals honour the stricter by_indv REF skip.
+		if !indvSkip {
+			r.indvCommon[pair.f1Name]++
+			if discord {
+				r.indvDiscord[pair.f1Name]++
+			}
 		}
 	}
 	if r.wSites != nil {
 		// MATCHING_ALLELES is upstream's `alleles_match = (ALT1 == ALT2)
-		// && (REF1 == REF2)` (variant_file_diff.cpp:844). For multi-ALT
-		// sites we compare the joined ALT strings, which matches the
-		// upstream `ALT1 == ALT2` string comparison over the whole list.
+		// && (REF1 == REF2)` (variant_file_diff.cpp:845), evaluated on the
+		// NORMALISED REFs (an "N"/"."/"" REF having been replaced by the
+		// other file's REF). Since this branch is only reached when the
+		// normalised REFs already match, the REF term is always true here;
+		// we keep it explicit to mirror upstream. For multi-ALT sites we
+		// compare the joined ALT strings, matching the upstream `ALT1 ==
+		// ALT2` string comparison over the whole list.
 		matching := 0
-		if v.Ref == rec.ref && strings.Join(v.Alt, ",") == strings.Join(rec.rawALTs, ",") {
+		if ref1 == ref2 && strings.Join(v.Alt, ",") == strings.Join(rec.rawALTs, ",") {
 			matching = 1
 		}
 		fmt.Fprintf(r.wSites.w, "%s\t%d\tB\t%d\t%d\t%d\t%s\n",
@@ -527,26 +675,74 @@ func altsMatchFirst(a, b []string) bool {
 }
 
 // emitSitesInFilesRow writes one row of .diff.sites_in_files for a file-1
-// variant. rec is the matching file-2 record (or nil if file-1-only).
-func (r *diffRunner) emitSitesInFilesRow(v *vcf.Variant, rec *diffRecord) error {
+// variant. rec is the matching file-2 record (or nil if file-1-only). ref1/ref2
+// are the POS-equal REFs after upstream's "N"/"."/"" normalisation, and
+// refMismatch is true when those normalised REFs still differ (both real) —
+// upstream then emits an "O" (overlap) row rather than a "B" row
+// (variant_file_diff.cpp:199-215).
+func (r *diffRunner) emitSitesInFilesRow(v *vcf.Variant, rec *diffRecord, ref1, ref2 string, refMismatch bool) error {
 	pos1 := fmt.Sprintf("%d", v.Pos)
-	ref1 := v.Ref
 	alt1 := "."
 	if len(v.Alt) > 0 {
 		alt1 = strings.Join(v.Alt, ",")
 	}
 	if rec == nil {
 		_, err := fmt.Fprintf(r.wSitesInFiles.w, "%s\t%s\t.\t1\t%s\t.\t%s\t.\n",
-			v.Chrom, pos1, ref1, alt1)
+			v.Chrom, pos1, v.Ref, alt1)
 		return err
 	}
 	alt2 := "."
 	if len(rec.rawALTs) > 0 {
 		alt2 = strings.Join(rec.rawALTs, ",")
 	}
-	_, err := fmt.Fprintf(r.wSitesInFiles.w, "%s\t%s\t%s\tB\t%s\t%s\t%s\t%s\n",
-		v.Chrom, pos1, pos1, ref1, rec.ref, alt1, alt2)
+	inFile := "B"
+	if refMismatch {
+		inFile = "O"
+	}
+	_, err := fmt.Fprintf(r.wSitesInFiles.w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		v.Chrom, pos1, pos1, inFile, ref1, ref2, alt1, alt2)
 	return err
+}
+
+// emitFile2Only writes the file-2-only rows for chromosome c at position p to
+// whichever diff outputs are active. It mirrors the "2"-classified rows in
+// both output_sites_in_files and output_discordance_by_site.
+func (r *diffRunner) emitFile2Only(c string, p int, rec *diffRecord) error {
+	if r.wSitesInFiles != nil {
+		alt2 := "."
+		if len(rec.rawALTs) > 0 {
+			alt2 = strings.Join(rec.rawALTs, ",")
+		}
+		if _, err := fmt.Fprintf(r.wSitesInFiles.w, "%s\t.\t%d\t2\t.\t%s\t.\t%s\n",
+			c, p, rec.ref, alt2); err != nil {
+			return err
+		}
+	}
+	if r.wSites != nil {
+		// File-2-only zero row. Upstream prints "0" for MATCHING_ALLELES on
+		// non-B rows and -nan for the 0/0 discordance
+		// (variant_file_diff.cpp:930-933).
+		if _, err := fmt.Fprintf(r.wSites.w, "%s\t%d\t2\t0\t0\t0\t-nan\n", c, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// flushFile2Only consumes unmatched sites in the current file-2 contig.
+func (r *diffRunner) flushFile2Only(beforePos int, all bool) error {
+	contig := &r.data.contigs[r.nextF2Contig]
+	for r.nextF2Position < len(contig.positions) {
+		pos := contig.positions[r.nextF2Position]
+		if !all && pos >= beforePos {
+			break
+		}
+		if err := r.emitFile2Only(contig.chrom, pos, contig.sites[pos]); err != nil {
+			return err
+		}
+		r.nextF2Position++
+	}
+	return nil
 }
 
 // close flushes per-site outputs, walks file-2 to emit file-2-only rows for
@@ -555,47 +751,22 @@ func (r *diffRunner) close() error {
 	if r == nil {
 		return nil
 	}
-	// File-2-only sites for sites_in_files and .diff.sites. Both outputs
-	// walk the same residual set so we compute it once.
-	if r.wSitesInFiles != nil || r.wSites != nil {
-		chroms := make([]string, 0, len(r.data.sites))
-		for c := range r.data.sites {
-			chroms = append(chroms, c)
-		}
-		sort.Strings(chroms)
-		for _, c := range chroms {
-			bucket := r.data.sites[c]
-			seen := r.seenSites[c]
-			positions := make([]int, 0, len(bucket))
-			for p := range bucket {
-				if _, ok := seen[p]; ok {
-					continue
+	// File 1 is at EOF. Emit any file-2-only tail in record contig order.
+	if r.comparesSites() {
+		for r.nextF2Contig < len(r.data.contigs) {
+			chrom := r.data.contigs[r.nextF2Contig].chrom
+			if chrom != r.mergeChrom {
+				if _, seen := r.seenContigs[chrom]; seen {
+					return r.abortDiff(contigOutOfOrder(chrom, 2))
 				}
-				positions = append(positions, p)
+				r.seenContigs[chrom] = struct{}{}
+				r.mergeChrom = chrom
 			}
-			sort.Ints(positions)
-			for _, p := range positions {
-				rec := bucket[p]
-				if r.wSitesInFiles != nil {
-					alt2 := "."
-					if len(rec.rawALTs) > 0 {
-						alt2 = strings.Join(rec.rawALTs, ",")
-					}
-					if _, err := fmt.Fprintf(r.wSitesInFiles.w, "%s\t.\t%d\t2\t.\t%s\t.\t%s\n",
-						c, p, rec.ref, alt2); err != nil {
-						return err
-					}
-				}
-				if r.wSites != nil {
-					// File-2-only zero row. Upstream prints "0" for
-					// MATCHING_ALLELES on non-B rows and -nan for the
-					// 0/0 discordance (variant_file_diff.cpp:929-933).
-					if _, err := fmt.Fprintf(r.wSites.w, "%s\t%d\t2\t0\t0\t0\t-nan\n",
-						c, p); err != nil {
-						return err
-					}
-				}
+			if err := r.flushFile2Only(0, true); err != nil {
+				return r.abortDiff(err)
 			}
+			r.nextF2Contig++
+			r.nextF2Position = 0
 		}
 	}
 
@@ -818,6 +989,20 @@ func canonicalBiallelicGT(gt string) (a, b int, missing bool) {
 		a, b = b, a
 	}
 	return a, b, false
+}
+
+// nonMatchingRefOnce guards the one-off "Non-matching REF" warning so it is
+// emitted at most once per process, mirroring upstream's
+// LOG.one_off_warning (variant_file_diff.cpp:789).
+var nonMatchingRefOnce sync.Once
+
+// nonMatchingRefWarn emits upstream's one-off warning that POS-equal sites with
+// differing REF alleles are being skipped in the .diff.sites / .diff.indv
+// discordance outputs.
+func nonMatchingRefWarn() {
+	nonMatchingRefOnce.Do(func() {
+		fmt.Fprintln(os.Stderr, "Non-matching REF. Skipping all such sites.")
+	})
 }
 
 // envDiffWarn writes a one-time stderr warning that the diff file lacks
