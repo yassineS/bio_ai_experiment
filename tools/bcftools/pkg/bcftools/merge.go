@@ -815,9 +815,8 @@ func agrSlots(hdr *vcf.Header, tag string, nAlt int) int {
 // the output slots, remapping each source allele index through alleleMap and
 // overwriting with the last non-missing value seen per slot. Float values are
 // re-normalised (e.g. 0.50 -> 0.5) to match upstream, which stores AGR values
-// numerically and re-renders them. G-typed tags are copied positionally
-// (genotype remapping across differing ALT sets is not attempted; this matches
-// the common single-ALT case byte-exactly).
+// numerically and re-renders them. For Number=G, remap both alleles of
+// each diploid genotype before computing its destination slot.
 func remapAGRInto(slots []string, val, number, typ string, alleleMap map[int]int) {
 	parts := strings.Split(val, ",")
 	norm := func(p string) string {
@@ -858,12 +857,27 @@ func remapAGRInto(slots []string, val, number, typ string, alleleMap map[int]int
 				slots[dst] = norm(p)
 			}
 		}
-	default: // "G" — positional copy.
-		for j, p := range parts {
-			if p == "." || p == "" || j >= len(slots) {
-				continue
+	case "G":
+		for a := 0; a < len(alleleMap); a++ {
+			for b := 0; b <= a; b++ {
+				src := gtIndex(a, b)
+				if src >= len(parts) {
+					return
+				}
+				p := parts[src]
+				if p == "." || p == "" {
+					continue
+				}
+				mappedA, okA := alleleMap[a]
+				mappedB, okB := alleleMap[b]
+				if !okA || !okB {
+					continue
+				}
+				dst := gtIndex(mappedA, mappedB)
+				if dst >= 0 && dst < len(slots) {
+					slots[dst] = norm(p)
+				}
 			}
-			slots[j] = norm(p)
 		}
 	}
 }
@@ -1094,11 +1108,18 @@ func applyInfoRule(bk []variantRef, tag string, r infoRule, nAlt int, number, ty
 		// the allele map; for fixed-Number tags use the values positionally.
 		var slots []string
 		if isAGR {
-			slots = make([]string, agrSlotsN(number, nAlt))
+			// A Number=G vector with one value per source allele is
+			// haploid in upstream's numeric INFO rules. Its slots use
+			// the same allele mapping as Number=R.
+			slotNumber := number
+			if number == "G" && len(parts) == len(perSrc[bi]) {
+				slotNumber = "R"
+			}
+			slots = make([]string, agrSlotsN(slotNumber, nAlt))
 			for i := range slots {
 				slots[i] = "."
 			}
-			remapAGRInto(slots, v, number, "", perSrc[bi])
+			remapAGRInto(slots, v, slotNumber, "", perSrc[bi])
 		} else {
 			if blockSize < 0 {
 				blockSize = len(parts)

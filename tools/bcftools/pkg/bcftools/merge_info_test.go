@@ -3,6 +3,7 @@ package bcftools
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -222,5 +223,54 @@ func TestMergeInfoRuleValidation(t *testing.T) {
 		t.Errorf("NOPE:sum should error (undeclared tag)")
 	} else if !strings.Contains(err.Error(), "not defined in the header") {
 		t.Errorf("unexpected error for NOPE:sum: %v", err)
+	}
+}
+
+// Separate ALT sets must occupy separate genotype slots in the merged VCF.
+// Reversing the source ALT order also reverses the heterozygous and homozygous
+// slots associated with each ALT, while preserving the compound genotype.
+func TestMergeInfoNumberGUpstreamParity(t *testing.T) {
+	bin := upstreamBcftools(t)
+	tests := []struct {
+		name, rule, alt1, alt2, values1, values2, want string
+	}{
+		{"diploid sum", "IG:sum", "C", "G", "1,10,100", "2,20,200", "IG=3,10,100,20,0,200"},
+		{"diploid without rule", "-", "C", "G", "1,10,100", "2,20,200", "IG=2,10,100,20,.,200"},
+		{"reordered alleles", "IG:sum", "C,G", "G,C", "1,2,3,4,5,6", "10,20,30,40,50,60", "IG=11,42,63,24,55,36"},
+		{"haploid sum", "IG:sum", "C", "G", "1,10", "2,20", "IG=3,10,20"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var paths []string
+			for i, in := range [][2]string{{tc.alt1, tc.values1}, {tc.alt2, tc.values2}} {
+				sample := string(rune('A' + i))
+				src := filepath.Join(dir, sample+".vcf")
+				vcf := mergeInfoVCF(sample, "chr1\t100\t.\tA\t"+in[0]+"\t50\tPASS\tIG="+in[1]+"\tGT\t0/1")
+				vcf = strings.Replace(vcf, "##FORMAT=", "##INFO=<ID=IG,Number=G,Type=Integer,Description=\"genotype values\">\n##FORMAT=", 1)
+				if err := os.WriteFile(src, []byte(vcf), 0600); err != nil {
+					t.Fatal(err)
+				}
+				paths = append(paths, bgzipAndIndex(t, bin, src, src+".gz"))
+			}
+			cmd := exec.Command(bin, append([]string{"merge", "--no-version", "-Ov", "-i", tc.rule}, paths...)...)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			upstream, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("upstream merge: %v\n%s", err, stderr.String())
+			}
+			want := mergeInfoField(t, string(upstream))
+			if want != tc.want {
+				t.Fatalf("upstream fixture got %q, want %q", want, tc.want)
+			}
+			var out bytes.Buffer
+			if _, err := MergeFiles(paths, &out, MergeOptions{InfoRules: tc.rule}); err != nil {
+				t.Fatal(err)
+			}
+			if got := mergeInfoField(t, out.String()); got != want {
+				t.Fatalf("merged INFO got %q, upstream %q", got, want)
+			}
+		})
 	}
 }
