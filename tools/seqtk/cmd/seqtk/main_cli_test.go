@@ -99,3 +99,31 @@ func TestSeqBundledParsesAndEquivalent(t *testing.T) {
 		t.Errorf("bundled -rAl5 vs canonical differ:\nbundled:   %q\ncanonical: %q", bundled, canonical)
 	}
 }
+
+func TestSeqFractionOmittedAndExplicitZero(t *testing.T) {
+	bin := buildSeqtk(t)
+	const fasta = ">first\nACGT\n>second\nTTAA\n"
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		want  string
+	}{
+		{"omitted", nil, fasta},
+		{"short zero", []string{"-f", "0"}, ""},
+		{"long zero", []string{"--frac", "0"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"seq"}, tc.flags...)
+			args = append(args, "-")
+			cmd := exec.Command(bin, args...)
+			cmd.Stdin = bytes.NewBufferString(fasta)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("seqtk %v: %v\n%s", args, err, out)
+			}
+			if string(out) != tc.want {
+				t.Fatalf("seqtk %v produced %q, want %q", args, out, tc.want)
+			}
+		})
+	}
+}
