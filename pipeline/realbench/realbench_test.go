@@ -972,3 +972,24 @@ func TestPrinseqCellArgWiring(t *testing.T) {
 		t.Errorf("prinseq_stats must request the deterministic stats subset, got %v", stats.OurArgs)
 	}
 }
+
+func TestNormaliseGFFForCsqGeneName(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "in.gff"), filepath.Join(dir, "out.gff")
+	input := "chr1\tsrc\tgene\t1\t10\t.\t+\t.\tID=g1;gene_type=protein_coding;gene_name=A\n" +
+		"chr1\tsrc\tgene\t11\t20\t.\t+\t.\tID=g2;biotype=lncRNA;gene_name=B;Name=existing\n"
+	if err := os.WriteFile(src, []byte(input), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := normaliseGFFForCsq(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Replace(input, "gene_name=A", "gene_name=A;biotype=protein_coding;Name=A", 1)
+	if string(got) != want {
+		t.Fatalf("GFF = %q, want %q", got, want)
+	}
+}

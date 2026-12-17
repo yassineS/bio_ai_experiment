@@ -29,6 +29,7 @@ type hapSplice struct {
 	recV *vcf.Variant
 	ial  int
 
+	setRefAlt     bool // only hap_init compares splice haplotypes for synonymy
 	checkAcceptor bool
 	checkDonor    bool
 	checkStart    bool
@@ -72,6 +73,9 @@ func (s *hapSplice) refSlice(pos, length int) []byte {
 // kref / kalt alleles aligned to the spliced reference around the
 // splice region.
 func (s *hapSplice) spliceBuildHap(beg, length int) {
+	if !s.setRefAlt {
+		return
+	}
 	var rlen, alen, rbeg, abeg int
 	if length < 0 {
 		rlen, alen = -length, -length

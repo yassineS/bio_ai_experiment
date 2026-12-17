@@ -157,10 +157,9 @@ func decompressFastq(src, dst string) error {
 // features that lack it, mirroring reference_code/bcftools/misc/gff2gff. This is
 // the fix upstream `bcftools csq` requires to parse a bare GENCODE GFF3 (it
 // derives the transcript biotype from `transcript_type`, falling back to the
-// parent gene's `gene_type`; genes fall back to `gene_type`). Only the
-// `biotype=` injection is reproduced — the ID/Parent/Name back-fill in gff2gff
-// is unnecessary for GENCODE, which already carries those. `bcftools csq`
-// accepts a plain (uncompressed) GFF, so no bgzip/tabix step is needed.
+// parent gene's `gene_type`; genes fall back to `gene_type`). GENCODE already
+// supplies ID and Parent. Copy gene_name into Name when missing so both
+// readers emit the gene symbol. A plain GFF needs no bgzip/tabix step.
 func normaliseGFFForCsq(src, dst string) error {
 	r, err := iohelper.OpenReader(src)
 	if err != nil {
@@ -223,6 +222,9 @@ func normaliseGFFForCsq(src, dst string) error {
 			}
 			if gffAttr(attrs, "biotype") == "" && bt != "" {
 				attrs += ";biotype=" + bt
+			}
+			if name := gffAttr(attrs, "gene_name"); name != "" && gffAttr(attrs, "Name") == "" {
+				attrs += ";Name=" + name
 			}
 		} else { // transcript
 			bt := gffAttr(attrs, "biotype")
