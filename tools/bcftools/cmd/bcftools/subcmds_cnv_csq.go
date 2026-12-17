@@ -274,7 +274,7 @@ CSQ-specific options:
   -C, --genetic-code INT|l       NCBI translation table (0,1,2,3,5; "l" lists them).
   -c, --custom-tag STRING        INFO tag name (default BCSQ).
   -l, --local-csq                Local (non-haplotype-aware) calling.
-  -n, --ncsq INT                 Maximum per-haplotype consequences per site [16].
+  -n, --ncsq INT                 Maximum per-haplotype consequences per site [15].
   -p, --phase a|m|r|R|s          Accepted; v1 SNP classifier ignores phasing.
       --dump-gff FILE            Dump the parsed GFF (for debugging).
       --force                    Accepted; v1 has no sanity checks to skip.

@@ -6,6 +6,7 @@
 package bcftools
 
 import (
+	"container/heap"
 	"fmt"
 	"sort"
 	"strconv"
@@ -141,16 +142,8 @@ func (e *hapEngine) vbufPush(rec *hapRecord) *vbuf {
 // hapFlush finalises transcripts whose end has been passed, running the
 // haplotype tree and staging compound consequences. Ports hap_flush.
 func (e *hapEngine) hapFlush(pos int) {
-	var remaining []*hapTranscript
-	// Sort active transcripts by end so the smallest end flushes first.
-	sort.SliceStable(e.activeTr, func(i, j int) bool {
-		return e.activeTr[i].end0 < e.activeTr[j].end0
-	})
-	for _, ht := range e.activeTr {
-		if ht.end0 > pos {
-			remaining = append(remaining, ht)
-			continue
-		}
+	for len(e.activeTr) > 0 && e.activeTr[0].end0 <= pos {
+		ht := heap.Pop(&e.activeTr).(*hapTranscript)
 		if ht.root != nil && len(ht.root.child) > 0 {
 			e.hapFinalize(ht)
 			if e.textMode {
@@ -176,7 +169,6 @@ func (e *hapEngine) hapFlush(pos int) {
 			}
 		}
 	}
-	e.activeTr = remaining
 }
 
 // hapStageText walks a leaf hapNode's csqList and stages each consequence
@@ -511,10 +503,16 @@ func (e *hapEngine) stageSimpleFmtBits(entry *csqEntry, rec *vcf.Variant) {
 	}
 }
 
-// testCDS applies coding variants to the haplotype trees of overlapping
-// transcripts. Ports test_cds.
-func (e *hapEngine) testCDS(rec *hapRecord, vb *vbuf) (bool, error) {
-	hit := false
+// A variant can overlap more than one CDS. Visit them in regidx order
+// for both local annotation and the haplotype tree.
+type cdsHit struct {
+	t     *CSQTranscript
+	icds  int
+	order int
+}
+
+func (e *hapEngine) codingOverlaps(rec *hapRecord) []cdsHit {
+	var hits []cdsHit
 	for _, t := range e.idx.ByChrom[rec.v.Chrom] {
 		if !t.Coding {
 			continue
@@ -523,19 +521,36 @@ func (e *hapEngine) testCDS(rec *hapRecord, vb *vbuf) (bool, error) {
 			if !overlapsPad(rec.pos, rec.rlen, cds.Start-1, cds.End-1) {
 				continue
 			}
-			ht := e.getTranscript(t)
-			if ht == nil {
-				continue
-			}
-			if ht.end0+1 > vb.keepUntil {
-				vb.keepUntil = ht.end0 + 1
-			}
-			hit = true
-			if e.phase == phaseDropGT {
-				e.applyCDS(ht, icds, rec)
-			} else if err := e.applyCDSSamples(ht, icds, rec); err != nil {
-				return hit, err
-			}
+			hits = append(hits, cdsHit{t, icds, cds.order})
+		}
+	}
+	// Match idx_cds registration before inserting transcripts into the heap.
+	if len(hits) > 1 {
+		sort.SliceStable(hits, func(i, j int) bool {
+			return hits[i].order < hits[j].order
+		})
+	}
+	return hits
+}
+
+// testCDS applies coding variants to the haplotype trees of overlapping
+// transcripts. Ports test_cds.
+func (e *hapEngine) testCDS(rec *hapRecord, vb *vbuf) (bool, error) {
+	hit := false
+	for _, h := range e.codingOverlaps(rec) {
+		t, icds := h.t, h.icds
+		ht := e.getTranscript(t)
+		if ht == nil {
+			continue
+		}
+		if ht.end0+1 > vb.keepUntil {
+			vb.keepUntil = ht.end0 + 1
+		}
+		hit = true
+		if e.phase == phaseDropGT {
+			e.applyCDS(ht, icds, rec)
+		} else if err := e.applyCDSSamples(ht, icds, rec); err != nil {
+			return hit, err
 		}
 	}
 	return hit, nil
@@ -772,20 +787,10 @@ func (e *hapEngine) testTscript(rec *hapRecord) bool {
 	return hit
 }
 
-// getTranscriptForSplice returns a hapTranscript for the splice/utr/
-// intron tests, building it (and its reference) on demand. Unlike the
-// CDS path it does not register the transcript as active, since splice
-// consequences are staged immediately and never need the tree.
+// getTranscriptForSplice only needs coordinates. Registering a non-CDS
+// hit in the active heap would change the flush order of tied transcripts.
 func (e *hapEngine) getTranscriptForSplice(t *CSQTranscript) *hapTranscript {
-	if ht, ok := e.hapTr[t.ID]; ok && ht != nil {
-		return ht
-	}
-	refSeq := e.idx.Refs[t.Chrom]
-	if len(refSeq) == 0 {
-		return nil
-	}
-	ht := e.getTranscript(t)
-	return ht
+	return &hapTranscript{tr: t, beg0: t.Beg - 1, end0: t.End - 1}
 }
 
 // newHapSplice builds a hapSplice context for the given allele, wired

@@ -6,11 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/iohelper"
-	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/vcf"
 )
 
 // TestCSQ_RealChr20_UpstreamParity is a real-data parity test: it runs the Go
@@ -23,19 +21,8 @@ import (
 // reference_code/bcftools/misc/gff2gff — the same normaliser the realbench
 // harness reproduces in Go. The SAME normalised GFF feeds both sides.
 //
-// The comparison sorts the comma-separated consequences within each BCSQ tag
-// (sortCSQField, as the existing csq parity tests do) so the small residual set
-// of equal-span transcript/UTR ordering ties — which upstream resolves via
-// htslib regidx's non-reproducible khash pointer order — do not count as
-// mismatches. After sorting, the only remaining differences are a handful of
-// records hit by two PRE-EXISTING, unrelated bugs (splice-indel synonymous
-// over-emission; TEC / unrecognised-biotype transcripts upstream drops), well
-// under maxKnownMismatch. The biotype-derived coding classification and the
-// NMD_transcript labelling — the subject of this fix — match upstream exactly.
-//
-// The test skips (never fails) when the real chr20 fixtures, the perl
-// interpreter, gff2gff, or the upstream binary are unavailable, so it is a
-// no-op in environments without the large fixtures checked out.
+// Disable the command/version header and compare the entire VCF, including
+// consequence order and the corresponding per-sample FORMAT bitmasks.
 func TestCSQ_RealChr20_UpstreamParity(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping real-data upstream parity test in -short mode")
@@ -65,126 +52,40 @@ func TestCSQ_RealChr20_UpstreamParity(t *testing.T) {
 	// is needed.
 	normGFF := filepath.Join(t.TempDir(), "chr20.norm.gff")
 	if err := normaliseGFFViaGff2gff(perl, gff2gff, gffPath, normGFF); err != nil {
-		t.Skipf("gff2gff normalisation failed: %v", err)
+		t.Fatalf("gff2gff normalisation failed: %v", err)
 	}
 
 	bin := upstreamBcftools(t)
 
 	// Upstream: bcftools csq -p a -f ref -g norm.gff -Ov vcf.
-	upCmd := exec.Command(bin, "csq", "-p", "a", "-f", refPath, "-g", normGFF, "-O", "v", vcfPath)
+	upCmd := exec.Command(bin, "csq", "--no-version", "-p", "a", "-f", refPath, "-g", normGFF, "-O", "v", vcfPath)
 	var upOut, upErr bytes.Buffer
 	upCmd.Stdout = &upOut
 	upCmd.Stderr = &upErr
 	if err := upCmd.Run(); err != nil {
 		t.Fatalf("upstream bcftools csq on real chr20: %v\n%s", err, upErr.String())
 	}
-	want := bcsqSortedMapFromVCF(t, bytes.NewReader(upOut.Bytes()))
-	if len(want) == 0 {
-		t.Fatal("upstream produced no records; cannot parity-check")
+	if !bytes.Contains(upOut.Bytes(), []byte("&NMD_transcript|")) {
+		t.Fatal("upstream fixture did not exercise NMD annotation")
 	}
-
 	// Ours: run the Go engine in-process with the same normalised GFF.
 	var ourOut bytes.Buffer
 	if _, err := CSQFile(vcfPath, &ourOut, CSQOptions{
-		FastaRef: refPath,
-		GFFAnnot: normGFF,
-		Phase:    'a',
+		FastaRef:  refPath,
+		GFFAnnot:  normGFF,
+		Phase:     'a',
+		NoVersion: true,
 	}); err != nil {
 		t.Fatalf("CSQFile on real chr20: %v", err)
 	}
-	got := bcsqSortedMapFromVCF(t, bytes.NewReader(ourOut.Bytes()))
-
-	// maxKnownMismatch bounds the records hit by the documented pre-existing
-	// bugs (unrelated to the biotype-coding fix): splice-indel synonymous
-	// over-emission, and TEC / unrecognised-biotype transcripts that upstream
-	// drops but ours keeps as non_coding. It is a loose upper bound — the
-	// current count is 29. If a future change pushes it past this, the
-	// biotype-coding parity has regressed and must be investigated.
-	const maxKnownMismatch = 40
-
-	// A small record-count difference is expected: ours emits a non_coding
-	// consequence for a handful of TEC / unrecognised-biotype transcripts that
-	// upstream drops entirely. Bound it rather than requiring exact equality.
-	if diff := len(got) - len(want); diff < -maxKnownMismatch || diff > maxKnownMismatch {
-		t.Errorf("record count diverged beyond bound: got %d, want %d (diff %d, bound %d)",
-			len(got), len(want), diff, maxKnownMismatch)
-	}
-
-	mismatches := 0
-	var sample []string
-	for key, wantBCSQ := range want {
-		gotBCSQ, ok := got[key]
-		if !ok || gotBCSQ != wantBCSQ {
-			mismatches++
-			if len(sample) < 8 {
-				sample = append(sample, "@"+key+"\n  got:  "+gotBCSQ+"\n  want: "+wantBCSQ)
-			}
-			continue
+	got, want := ourOut.Bytes(), upOut.Bytes()
+	if !bytes.Equal(got, want) {
+		i := 0
+		for i < len(got) && i < len(want) && got[i] == want[i] {
+			i++
 		}
+		t.Fatalf("chr20 VCF differs at line %d, byte %d: got %q, want %q", 1+bytes.Count(got[:i], []byte("\n")), i, got[i:min(i+100, len(got))], want[i:min(i+100, len(want))])
 	}
-	for key := range got {
-		if _, ok := want[key]; !ok {
-			mismatches++
-		}
-	}
-	if mismatches > maxKnownMismatch {
-		t.Errorf("real chr20 BCSQ parity regressed: %d records differ (bound %d)\n%s",
-			mismatches, maxKnownMismatch, strings.Join(sample, "\n"))
-	}
-	t.Logf("real chr20 csq: %d records, %d differ after sortCSQField (all in the documented pre-existing bug set; biotype-coding + NMD_transcript match upstream)",
-		len(want), mismatches)
-
-	// Positive assertion for the fix itself: on every record upstream labels
-	// with NMD_transcript, ours must label the SAME set of transcripts with
-	// NMD_transcript. Comparing the transcript-ID set (rather than the whole
-	// BCSQ string) isolates the biotype-coding/NMD fix from the two unrelated
-	// pre-existing bugs, which perturb the surrounding consequence terms but
-	// not the NMD_transcript labelling.
-	nmdChecked := 0
-	for key, wantBCSQ := range want {
-		if !strings.Contains(wantBCSQ, "NMD_transcript") {
-			continue
-		}
-		nmdChecked++
-		wantIDs := nmdTranscriptIDs(wantBCSQ)
-		gotIDs := nmdTranscriptIDs(got[key])
-		if !stringSetEqual(wantIDs, gotIDs) {
-			t.Errorf("NMD_transcript transcript-set differs at %s:\n got:  %v\n want: %v\n got BCSQ:  %s\n want BCSQ: %s",
-				key, gotIDs, wantIDs, got[key], wantBCSQ)
-		}
-	}
-	if nmdChecked == 0 {
-		t.Error("no NMD_transcript records seen upstream; the fix's positive assertion did not run")
-	}
-}
-
-// nmdTranscriptIDs returns the set of transcript IDs (field 3 of a BCSQ term)
-// on consequence terms carrying the NMD_transcript flag.
-func nmdTranscriptIDs(bcsq string) map[string]bool {
-	ids := map[string]bool{}
-	for _, term := range strings.Split(bcsq, ",") {
-		if !strings.Contains(term, "NMD_transcript") {
-			continue
-		}
-		fields := strings.Split(term, "|")
-		if len(fields) >= 3 {
-			ids[fields[2]] = true
-		}
-	}
-	return ids
-}
-
-// stringSetEqual reports whether two string sets are equal.
-func stringSetEqual(a, b map[string]bool) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k := range a {
-		if !b[k] {
-			return false
-		}
-	}
-	return true
 }
 
 // TestClassifyBiotype locks in the biotype -> (canonical string, coding)
@@ -227,8 +128,8 @@ func TestClassifyBiotype(t *testing.T) {
 		{"retained_intron", "retained_intron", false},
 		{"Mt_tRNA", "MT_tRNA", false},
 		{"Mt_rRNA", "MT_rRNA", false},
-		// Unrecognised -> passthrough, non-coding.
-		{"TEC", "TEC", false},
+		// Unrecognised biotypes are ignored.
+		{"TEC", "", false},
 		{"", "", false},
 	}
 	for _, tc := range cases {
@@ -265,28 +166,4 @@ func normaliseGFFViaGff2gff(perl, gff2gff, src, dst string) error {
 		return errf("gff2gff: %v: %s", err, errBuf.String())
 	}
 	return bw.Flush()
-}
-
-// bcsqSortedMapFromVCF parses a VCF stream and returns the sorted BCSQ INFO tag
-// keyed by POS\tREF\tALT (records without a BCSQ tag are omitted).
-func bcsqSortedMapFromVCF(t *testing.T, r *bytes.Reader) map[string]string {
-	t.Helper()
-	vr := vcf.NewReader(r)
-	if _, err := vr.ReadHeader(); err != nil {
-		t.Fatalf("read header: %v", err)
-	}
-	m := make(map[string]string)
-	for {
-		v, err := vr.Read()
-		if err != nil {
-			break
-		}
-		bcsq, ok := v.Info["BCSQ"]
-		if !ok {
-			continue
-		}
-		key := itoa(v.Pos) + "\t" + v.Ref + "\t" + strings.Join(v.Alt, ",")
-		m[key] = sortCSQField(bcsq)
-	}
-	return m
 }

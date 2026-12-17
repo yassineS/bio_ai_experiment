@@ -1923,7 +1923,9 @@ func callConsensusBayesian(evs []pileupEvent, recs []*sam.Record,
 			} else {
 				bp.qual = e.qual
 			}
-			bp.seqOff = int(e.readBP) - 1
+			// readBP points to the next query base for D. The consensus cursor
+			// stays on the preceding base until a query base is consumed.
+			bp.seqOff = int(e.readBP) - 2
 			// A deletion ('*') position directly abutting a ref-skip run
 			// also carries upstream's p->ref_skip flag (consensus_pileup.c:
 			// 240 tests `p->base != '.'`, which a deletion satisfies), so
