@@ -147,46 +147,14 @@ func DumpGFF(w io.Writer, idx *CSQIndex) error {
 // trims the surplus 1-2 bases off the 3' end: the last exon (highest
 // coord) on the forward strand, the first exon (lowest coord) on the
 // reverse strand, spilling into adjacent exons if a CDS exon is shorter
-// than the surplus. The engine keeps the untrimmed coordinates and
-// gates on t.Trim3 instead, so this trim is reproduced here only for the
-// dump's coordinate columns.
+// than the surplus. Also used for hand-built indexes passed to DumpGFF.
 func dumpCDSExons(t *CSQTranscript) []CSQExon {
 	out := make([]CSQExon, len(t.CDSExons))
 	copy(out, t.CDSExons)
 	if !t.Coding {
 		return out
 	}
-	total := 0
-	for _, e := range out {
-		total += e.End - e.Start + 1
-	}
-	rem := total % 3
-	if rem == 0 {
-		return out
-	}
-	if t.Strand == gff.StrandReverse {
-		// Trim the low-coordinate (3') end forward.
-		for i := 0; i < len(out) && rem > 0; i++ {
-			cdsLen := out[i].End - out[i].Start + 1
-			d := rem
-			if cdsLen < d {
-				d = cdsLen
-			}
-			out[i].Start += d
-			rem -= d
-		}
-	} else {
-		// Trim the high-coordinate (3') end backward.
-		for i := len(out) - 1; i >= 0 && rem > 0; i-- {
-			cdsLen := out[i].End - out[i].Start + 1
-			d := rem
-			if cdsLen < d {
-				d = cdsLen
-			}
-			out[i].End -= d
-			rem -= d
-		}
-	}
+	trimPartialCodon(out, t.Strand)
 	return out
 }
 
