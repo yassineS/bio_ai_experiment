@@ -225,11 +225,7 @@ func seqCommand() {
 	cliflag.IntVar(fs, &maxQual, "X", "max-qual", 255, "Mask bases with quality higher than INT")
 	cliflag.IntVar(fs, &qualShift, "Q", "qual-shift", 33, "Quality shift: ASCII-INT gives base quality")
 	cliflag.Int64Var(fs, &seed, "s", "seed", 11, "Random seed (effective with -f) [11]")
-	// -f default is a negative "unset" sentinel so SeqRun can distinguish an
-	// explicit `-f 0` (drop all) from -f being absent (keep all). SeqRun resets a
-	// negative Frac to 1.0; an explicit 0 reaches the sampler and drops every
-	// record, matching upstream (`frac < 1 && kr_drand() >= 0` is always true).
-	cliflag.Float64Var(fs, &frac, "f", "frac", -1.0, "Sample FLOAT fraction of sequences [1]")
+	cliflag.Float64Var(fs, &frac, "f", "frac", 1, "Sample FLOAT fraction of sequences [1]")
 	cliflag.StringVar(fs, &maskCharStr, "n", "mask-char", "", "Masked bases converted to CHAR (default: lowercase)")
 	cliflag.StringVar(fs, &fakeQualStr, "F", "fake-qual", "", "Fake FASTQ quality with CHAR")
 	cliflag.StringVar(fs, &maskFile, "M", "mask-file", "", "Mask regions in a BED or name-list FILE")
@@ -329,6 +325,11 @@ Examples:
 	opts.MaskFile = maskFile
 	opts.Seed = seed
 	opts.Frac = frac
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "f" || f.Name == "frac" {
+			opts.FracSet = true
+		}
+	})
 	if maskCharStr != "" {
 		opts.MaskChar = maskCharStr[0]
 	}

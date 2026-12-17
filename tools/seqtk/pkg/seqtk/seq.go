@@ -85,7 +85,8 @@ type SeqOptions struct {
 	DropAmbig    bool    // -N: drop sequences containing ambiguous bases
 	MaskComplent bool    // -c: mask the complement of -M regions
 	MaskFile     string  // -M: path to a BED or name-list mask file ("" => none)
-	Frac         float64 // -f: keep each record with this probability (default 1.0; negative => unset/keep-all sentinel)
+	Frac         float64 // -f: probability of keeping each record
+	FracSet      bool    // Set with Frac=0 to drop all records. An unset zero keeps all.
 	Seed         int64   // -s: seed for the -f sampler (default 11)
 	FakeQual     int     // -F: fake/fill quality with this CHAR (-1 => disabled)
 }
@@ -145,14 +146,9 @@ func SeqRun(in io.Reader, w io.Writer, opts SeqOptions) error {
 	if opts.QualShift == 0 {
 		opts.QualShift = 33
 	}
-	// A negative Frac is the "unset" sentinel (the CLI passes it when -f was not
-	// given); it means keep-all. An explicit Frac of 0 must NOT be rewritten:
-	// upstream's `-f 0` sets frac=0, and `frac < 1 && kr_drand() >= 0` is always
-	// true, so every record is dropped. Only the negative sentinel resets to 1.0;
-	// this preserves keep-all for zero-value library callers that route through
-	// DefaultSeqOptions (Frac == 1.0) while letting an explicit -f 0 drop all.
-	if opts.Frac < 0 {
-		opts.Frac = 1.0
+	// A zero fraction can be an explicit filter or the zero-value default.
+	if opts.Frac < 0 || (opts.Frac == 0 && !opts.FracSet) {
+		opts.Frac = 1
 	}
 
 	var maskRegions *regHash

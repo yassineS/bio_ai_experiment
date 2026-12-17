@@ -188,6 +188,7 @@ func TestSeqFracZeroDropsAll(t *testing.T) {
 	// -f 0 => drop all: zero bytes of output regardless of seed.
 	opts := DefaultSeqOptions()
 	opts.Frac = 0
+	opts.FracSet = true
 	opts.Seed = 7
 	if got := runSeq(t, craftedFASTQ, opts); len(got) != 0 {
 		t.Fatalf("-f 0 should drop all records, got %d bytes: %q", len(got), got)
@@ -207,8 +208,7 @@ func TestSeqFracZeroDropsAll(t *testing.T) {
 		t.Fatalf("unset -f should keep all records\n got: %q\nwant: %q", got, craftedFASTQ)
 	}
 
-	// The negative "unset" sentinel the CLI passes when -f is absent must also
-	// keep all (SeqRun resets Frac < 0 to 1.0).
+	// Negative library fractions retain their keep-all behavior.
 	opts = DefaultSeqOptions()
 	opts.Frac = -1.0
 	if got := string(runSeq(t, craftedFASTQ, opts)); got != craftedFASTQ {
@@ -251,6 +251,7 @@ func TestSeqFracZeroUpstreamParity(t *testing.T) {
 
 			opts := DefaultSeqOptions()
 			opts.Frac = tc.frac
+			opts.FracSet = true
 			opts.Seed = 7
 			var got bytes.Buffer
 			if err := SeqRun(strings.NewReader(craftedFASTQ), &got, opts); err != nil {
@@ -360,4 +361,17 @@ func findUpstreamSeqtk(t *testing.T) string {
 		return p
 	}
 	return ""
+}
+
+func TestSeqZeroValueOptionsKeepsRecords(t *testing.T) {
+	for _, tc := range []struct{ name, input string }{
+		{"FASTA", ">first\nacgt\n>second\nTTAA\n"},
+		{"FASTQ", craftedFASTQ},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := string(runSeq(t, tc.input, SeqOptions{})); got != tc.input {
+				t.Fatalf("SeqRun with zero-value options produced %q, want %q", got, tc.input)
+			}
+		})
+	}
 }
