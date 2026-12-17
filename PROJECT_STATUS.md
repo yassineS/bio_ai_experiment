@@ -1,6 +1,14 @@
 # Project status
 
-**Last refreshed:** 2026-06-14 (post the parity-completion wave: a shared
+**Chromosome 20 validation update (2026-12-16).** The default Bayesian
+`samtools consensus` now matches upstream byte for byte in FASTA and pileup
+on the local GIAB HG002 chromosome 20 fixture. The deletion cursor was one
+query base ahead. The earlier floating-point diagnosis was incorrect.
+The full `bcftools csq -p a` VCF also matches upstream with a shared
+normalised GFF and provenance disabled. See the
+[parity roadmap](docs/PARITY_ROADMAP.md) for scope and regression tests.
+
+**Earlier status (2026-06-14)** (post the parity-completion wave: a shared
 `pkg/htsgo/alnbed` BAM/SAM→BED12 layer brought **BAM/SAM input** to
 `bedgenomecov` (`-ibam`, plus `-pc`/`-fs`), `bedjaccard`, `bedcoverage`,
 `bedspacing`, and `bedgroupby`; **`--split`** (BED12 block-aware) to
@@ -53,9 +61,8 @@ the test now oracle-checks the deterministic columns while pinning our correct
 switch counts. A triage against the live oracle also found several **"standing"
 gaps already closed** — `mosdepth --by` region means, the three `bedtools`
 edges (`bedcluster`/`bedjaccard`/`bedsplit`), and `bcftools merge` INFO/DP — so
-the per-tool "~98/99%, small edge bugs" notes below understate reality. Two
-genuine residuals remain and are tracked as accepted, not gaps. (1) The
-CRAM-decode RSS `≤2×` target: a bounded, byte-exact set of decode-allocation
+the per-tool "~98/99%, small edge bugs" notes below understate reality. The
+CRAM-decode RSS target remains `≤2×`. For this target, a bounded, byte-exact set of decode-allocation
 cuts (packed-SEQ passthrough, name-token pooling, a per-slice record arena reused
 across slices, tunable `BIOAI_CRAM_MEMLIMIT_MIB` default 48 → 36 MiB) brought
 `view -b -T <ref> <cram>` to **chr20 1.85× (AT ≤2×, wall-neutral)** and
@@ -64,17 +71,6 @@ a repo-wide packed `sam.Record` migration" theory: the live Go heap is only
 ~20 MB — leaner than upstream's whole 24–31 MB RSS — so up_small's residual is a
 fixed Go-vs-C *runtime* floor (heap arenas/stacks/faidx + BGZF buffers) the
 migration could not move, and it was correctly not pursued (see the roadmap).
-(2) The DEFAULT (gap5 Bayesian) `samtools consensus` libm last-ULP residual,
-proximity-parity class — two facets of the same irreducible Go-math vs
-glibc-libm last-ULP core in the `cp[]` `log`/`pow` seeding. The `cq` quality
-column differs at `68/10.4M` contig-20 positions (`cq` only; every base/seq/qual
-byte otherwise identical), and the base call itself flips at only **~46
-ultra-low-coverage (depth 1-5) homopolymer/STR loci** (13 net differing bases
-over the 64.27 Mb contig). Both are bidirectional ±1 sub-ULP effects, not fixable
-rounding; `consensus --mode simple` is **byte-exact** (md5-locked by
-`TestConsensus_SimpleMode_Deterministic`). The float-order audit (matched to
-`bam_consensus.c`, fixing a latent mixed-mode het-div bug) is structurally
-faithful but provably inert on these diffs.
 
 Previous wave (2026-06-11, ~70 PRs): `call` modes, `convert` GEN/HAP/TSV,
 `annotate`, `consensus` chain, `mendelian2`, `csq` slices 1–4, mpileup

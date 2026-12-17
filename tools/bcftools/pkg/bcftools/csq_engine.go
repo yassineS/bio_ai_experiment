@@ -24,6 +24,7 @@ func (e *hapEngine) hapInit(ht *hapTranscript, parent, child *hapNode, icds int,
 	child.vcfIal = ial
 
 	s := &hapSplice{
+		setRefAlt:     true,
 		ht:            ht,
 		pos:           rec.pos,
 		ref:           rec.ref,
