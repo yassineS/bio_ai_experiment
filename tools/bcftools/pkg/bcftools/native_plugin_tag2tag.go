@@ -79,10 +79,8 @@ func (p *tag2tagPlugin) Parallel() bool { return true }
 
 // Init parses the --SRC-to-DST selector and -r/-t/-s/-d options.
 func (p *tag2tagPlugin) Init(args []string, hdr *vcf.Header) (*vcf.Header, error) {
-	// Upstream tag2tag.c leaves gp_th calloc'd to 0 by default (unlike the
-	// usage text's "[0.1]"), so the GP->GT hard call requires GP==1 unless -t
-	// is given explicitly.
-	p.gpThresh = 0
+	// Upstream 1.25 allows a default hard-call error of ten percent.
+	p.gpThresh = 0.1
 	// Defaults for --LXX-to-XX cells, mirroring args->dflt_AD/dflt_PL =
 	// bcf_int32_missing (rendered "." in the VCF text model).
 	p.dfltAD = "."
@@ -638,12 +636,12 @@ func glToGT(gl []float64, nals int, gpThresh float64) string {
 
 	// Haploid genotype: number of GP values == number of alleles.
 	if n1 == nals {
-		if gp[jmax] < 1-gpThresh {
+		if float32(gp[jmax]) < 1-float32(gpThresh) {
 			return "."
 		}
 		return strconv.Itoa(jmax)
 	}
-	if gp[jmax] < 1-gpThresh {
+	if float32(gp[jmax]) < 1-float32(gpThresh) {
 		return "./."
 	}
 	if jmax == 0 {

@@ -14,12 +14,22 @@ import (
 // EXTERNAL-for-bytes-only). These tests prove our v4 decode reproduces
 // `samtools view` byte-for-byte.
 //
-// The fixtures are produced at test time by the vendored upstream samtools
-// (`samtools view -C --output-fmt-option version=4.0`). The upstream in
-// this tree CAN write CRAM 4.0 (it prints a "still a draft" warning but
-// emits a valid file), so the oracle is live, not canned. As with the
-// other parity tests, a missing/un-buildable upstream is a hard failure,
-// never a skip.
+// HTSlib removed draft CRAM 4 support. These tests need the prior live
+// oracle even when the other tests use the current stable release.
+func cram4Oracle(t *testing.T) string {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping CRAM 4 upstream parity in short mode")
+	}
+	bin := os.Getenv("CRAM4_SAMTOOLS")
+	if bin == "" {
+		bin = filepath.Join("..", "..", "..", "bin", "cram4", "samtools")
+		if _, err := os.Stat(bin); err != nil {
+			t.Fatalf("build the CRAM 4 oracle with test/scripts/build-cram4-oracle.sh or set CRAM4_SAMTOOLS: %v", err)
+		}
+	}
+	return bin
+}
 
 // writeV4CRAM runs `samtools view -C --output-fmt-option version=4.0` to
 // produce a CRAM v4.0 file at dst from src, optionally with an external
@@ -49,12 +59,9 @@ func writeV4CRAM(t *testing.T, samtools, src, dst, refFA string) {
 	}
 }
 
-// TestV4UpstreamWritesV4 documents and locks in that the vendored upstream
-// samtools+htslib can write CRAM v4.0, which the rest of the v4 parity
-// suite depends on. If a future submodule bump drops v4 write support this
-// fails loudly here rather than mysteriously elsewhere.
+// TestV4UpstreamWritesV4 verifies that the separate oracle emits draft CRAM 4.
 func TestV4UpstreamWritesV4(t *testing.T) {
-	samtools := upstreamSamtoolsCram(t)
+	samtools := cram4Oracle(t)
 	srcSAM := filepath.Join(samtoolsTestDir, "dat/test_input_1_a.sam")
 	cramPath := filepath.Join(t.TempDir(), "probe.v4.cram")
 	writeV4CRAM(t, samtools, srcSAM, cramPath, "")
@@ -78,7 +85,7 @@ func TestV4UpstreamWritesV4(t *testing.T) {
 // headers, the VARINT/CONST codecs, the v4 RG* tag-dictionary placeholder,
 // the v4 read-name dedup, and the QO quality-orientation flag.
 func TestV4EmbeddedReferenceParity(t *testing.T) {
-	samtools := upstreamSamtoolsCram(t)
+	samtools := cram4Oracle(t)
 	srcSAM := filepath.Join(samtoolsTestDir, "dat/test_input_1_a.sam")
 	if _, err := os.Stat(srcSAM); err != nil {
 		t.Skipf("source SAM fixture missing: %v", err)
@@ -104,7 +111,7 @@ func TestV4EmbeddedReferenceParity(t *testing.T) {
 // parity above exercises the new decode paths rather than passing on a
 // file that happened to avoid them.
 func TestV4UsesV4Codecs(t *testing.T) {
-	samtools := upstreamSamtoolsCram(t)
+	samtools := cram4Oracle(t)
 	srcSAM := filepath.Join(samtoolsTestDir, "dat/test_input_1_a.sam")
 	cramPath := filepath.Join(t.TempDir(), "codecs.v4.cram")
 	writeV4CRAM(t, samtools, srcSAM, cramPath, "")
@@ -154,7 +161,7 @@ func TestV4UsesV4Codecs(t *testing.T) {
 // Asserting v4==v3 here would be wrong — it contradicts upstream — so each
 // version is compared against its own `samtools view` decode instead.
 func TestV4ExternalReferenceParity(t *testing.T) {
-	samtools := upstreamSamtoolsCram(t)
+	samtools := cram4Oracle(t)
 	dir := t.TempDir()
 
 	faPath := filepath.Join(dir, "ref.fa")

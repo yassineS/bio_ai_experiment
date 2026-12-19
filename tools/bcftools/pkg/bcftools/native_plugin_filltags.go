@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/fasta"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/vcf"
 )
 
@@ -49,6 +50,8 @@ const (
 	setType
 	setVAF
 	setVAF1
+	setCTX
+	setCpG
 )
 
 // errFillTagsListed is the sentinel returned after -l/--list-tags has printed
@@ -72,6 +75,9 @@ INFO/AC_Het    Number:A  Type:Integer  ..  Allele counts in heterozygous genotyp
 INFO/AC_Hemi   Number:A  Type:Integer  ..  Allele counts in hemizygous genotypes
 INFO/AF        Number:A  Type:Float    ..  Allele frequency from FMT/GT or AC,AN if FMT/GT is not present
 INFO/AN        Number:1  Type:Integer  ..  Total number of alleles in called genotypes
+INFO/CpG       Number:1  Type:String   ..  CpG change relative to REF considering all ALTs:
+                                               C=created, D=destroyed, B=both, N=CpG present and unchanged; requires --fasta-ref
+INFO/CTX       Number:1  Type:String   ..  N-nt reference context centered at POS; requires --fasta-ref, see also --ctx-len
 INFO/ExcHet    Number:A  Type:Float    ..  Test excess heterozygosity; 1=good, 0=bad
 INFO/END       Number:1  Type:Integer  ..  End position of the variant
 INFO/F_MISSING Number:1  Type:Float    ..  Fraction of missing genotypes, synonymous with 'F_MISSING=F_PASS(GT="mis")'
@@ -113,6 +119,8 @@ type alleleCounts struct {
 
 // fillTagsPlugin implements fill-tags / fill-AN-AC.
 type fillTagsPlugin struct {
+	reference   *fasta.RandomAccess
+	contextLen  int
 	anacOnly    bool // true for the fill-AN-AC entry point
 	tags        int
 	dropMissing bool
@@ -148,7 +156,8 @@ func (p *fillTagsPlugin) SetStderr(w io.Writer) { p.stderr = w }
 // header lines in upstream's fixed order.
 func (p *fillTagsPlugin) Init(args []string, hdr *vcf.Header) (*vcf.Header, error) {
 	tagsStr := "all"
-	var samplesFile string
+	var samplesFile, reference string
+	p.contextLen = 3
 	if !p.anacOnly {
 		for i := 0; i < len(args); i++ {
 			a := args[i]
@@ -163,6 +172,20 @@ func (p *fillTagsPlugin) Init(args []string, hdr *vcf.Header) (*vcf.Header, erro
 				}
 				i++
 				tagsStr = args[i]
+			case "-f", "--fasta-ref", "--ctx-len":
+				i++
+				if i >= len(args) {
+					return nil, fmt.Errorf("fill-tags: %s requires an argument", a)
+				}
+				if a == "--ctx-len" {
+					n, err := strconv.Atoi(args[i])
+					if err != nil || n <= 0 || n%2 == 0 {
+						return nil, fmt.Errorf("fill-tags: --ctx-len requires a positive odd integer")
+					}
+					p.contextLen = n
+				} else {
+					reference = args[i]
+				}
 			case "-S", "--samples-file":
 				if i+1 >= len(args) {
 					return nil, fmt.Errorf("fill-tags: -S requires an argument")
@@ -296,6 +319,21 @@ func (p *fillTagsPlugin) Init(args []string, hdr *vcf.Header) (*vcf.Header, erro
 	if p.tags&setVAF1 != 0 {
 		add(`##FORMAT=<ID=VAF1,Number=1,Type=Float,Description="The fraction of reads with alternate alleles (nSumALT/nSumAll)">`)
 	}
+	if p.tags&(setCTX|setCpG) != 0 {
+		if reference == "" {
+			return nil, fmt.Errorf("fill-tags: CTX and CpG require --fasta-ref")
+		}
+		p.reference, err = fasta.OpenRandomAccess(reference)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if p.tags&setCTX != 0 {
+		add(fmt.Sprintf(`##INFO=<ID=CTX,Number=1,Type=String,Description="%d-base reference context centered at POS">`, p.contextLen))
+	}
+	if p.tags&setCpG != 0 {
+		add(`##INFO=<ID=CpG,Number=1,Type=String,Description="CpG change relative to REF considering all ALTs: C=created, D=destroyed, B=both; N=CpG present and unchanged">`)
+	}
 	return out, nil
 }
 
@@ -333,6 +371,10 @@ func (p *fillTagsPlugin) classifyTag(t string, hdr, out *vcf.Header) (bit int, i
 	switch strings.ToLower(norm) {
 	case "all":
 		return setAN | setAC | setACHom | setACHet | setACHemi | setAF | setNS | setMAF | setHWE | setExcHet | setVAF | setVAF1, false, p.addExpr("F_MISSING:1=F_MISSING", "F_MISSING", hdr, out)
+	case "ctx":
+		return setCTX, false, nil
+	case "cpg":
+		return setCpG, false, nil
 	case "an":
 		return setAN, false, nil
 	case "ac":
@@ -463,6 +505,11 @@ func (p *fillTagsPlugin) addExpr(tagExpr, expr string, hdr, out *vcf.Header) err
 
 // Process recomputes the requested annotations for a single record.
 func (p *fillTagsPlugin) Process(v *vcf.Variant) ([]*vcf.Variant, error) {
+	if p.reference != nil {
+		if err := p.fillContext(v); err != nil {
+			return nil, err
+		}
+	}
 	nals := 1 + len(v.Alt)
 	hasGT := formatHasTag(v, "GT")
 
@@ -546,8 +593,13 @@ func (p *fillTagsPlugin) Process(v *vcf.Variant) ([]*vcf.Variant, error) {
 	return []*vcf.Variant{v}, nil
 }
 
-// Destroy releases resources (none held).
-func (p *fillTagsPlugin) Destroy() error { return nil }
+// Destroy closes the optional reference.
+func (p *fillTagsPlugin) Destroy() error {
+	if p.reference != nil {
+		return p.reference.Close()
+	}
+	return nil
+}
 
 // popCounts returns the per-allele counts and the NS (samples-with-data) count
 // for one population. Mirrors process_fmt's BRANCH_INT counting restricted to
@@ -1028,4 +1080,82 @@ func headerKind(line string) string {
 		return line[:i]
 	}
 	return line
+}
+
+// fillContext pads the window at contig boundaries with N.
+func (p *fillTagsPlugin) fillContext(v *vcf.Variant) error {
+	n := p.reference.Length(v.Chrom)
+	pos := int64(v.Pos - 1)
+	if pos < 0 || pos >= n {
+		return fmt.Errorf("fill-tags: locus outside reference: %s:%d", v.Chrom, v.Pos)
+	}
+	half := 0
+	if p.tags&setCTX != 0 {
+		half = p.contextLen / 2
+	}
+	flank := half
+	if p.tags&setCpG != 0 {
+		flank = max(flank, 1)
+	}
+	start := pos - int64(flank)
+	seq, err := p.reference.Fetch(v.Chrom, max(0, start), min(n, pos+int64(flank)+1))
+	if err != nil {
+		return err
+	}
+	window := []byte(strings.Repeat("N", 2*flank+1))
+	copy(window[max(0, -start):], seq)
+	if p.tags&setCTX != 0 {
+		setInfo(v, "CTX", string(window[flank-half:flank+half+1]))
+	}
+	if p.tags&setCpG != 0 {
+		change := cpgChange(v, window[flank-1], window[flank], window[flank+1])
+		if change == "" {
+			deleteInfo(v, "CpG")
+		} else {
+			setInfo(v, "CpG", change)
+		}
+	}
+	return nil
+}
+
+// cpgChange compares both dinucleotides intersecting a single-base variant.
+func cpgChange(v *vcf.Variant, left, ref, right byte) string {
+	if len(v.Ref) != 1 || strings.ToUpper(v.Ref)[0] != ref || !strings.ContainsRune("ACGT", rune(ref)) {
+		return ""
+	}
+	mask := func(b byte) int {
+		m := 0
+		if left == 'C' && b == 'G' {
+			m |= 1
+		}
+		if b == 'C' && right == 'G' {
+			m |= 2
+		}
+		return m
+	}
+	before := mask(ref)
+	var created, destroyed int
+	for _, a := range v.Alt {
+		if a == "." {
+			continue
+		}
+		a = strings.ToUpper(a)
+		if len(a) != 1 || !strings.Contains("ACGT", a) {
+			return ""
+		}
+		after := mask(a[0])
+		created |= after &^ before
+		destroyed |= before &^ after
+	}
+	switch {
+	case created != 0 && destroyed != 0:
+		return "B"
+	case created != 0:
+		return "C"
+	case destroyed != 0:
+		return "D"
+	case before != 0:
+		return "N"
+	}
+	return ""
 }

@@ -185,8 +185,8 @@ COPY --from=upstream  /opt/upstream          /opt/upstream
 # from source). Baking it into /opt/upstream lets the mosdepth realbench cells
 # run a real ours-vs-upstream comparison instead of SKIPping. Version pinned to
 # match the harness's expected oracle (pipeline/internal/upstream MOSDEPTH cache
-# name mosdepth_v0.3.14).
-ARG MOSDEPTH_VERSION=v0.3.14
+# name mosdepth_v0.3.15).
+ARG MOSDEPTH_VERSION=v0.3.15
 RUN curl -fsSL -o /opt/upstream/mosdepth \
         "https://github.com/brentp/mosdepth/releases/download/${MOSDEPTH_VERSION}/mosdepth" \
     && chmod +x /opt/upstream/mosdepth \

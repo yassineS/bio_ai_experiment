@@ -78,6 +78,7 @@ jobs:
           (cd reference_code/htslib && autoreconf -i && ./configure && make -j"$(nproc)")
           (cd reference_code/bcftools && make -j"$(nproc)")
           (cd reference_code/samtools && make -j"$(nproc)")
+          test/scripts/build-cram4-oracle.sh
           (cd reference_code/bedtools && make -j"$(nproc)")
       - name: go test
         run: go test -coverprofile=coverage.txt -covermode=atomic -timeout 35m ./...
@@ -119,6 +120,7 @@ jobs:
           (cd reference_code/htslib && autoreconf -i && ./configure && make -j"$(nproc)")
           (cd reference_code/bcftools && make -j"$(nproc)")
           (cd reference_code/samtools && make -j"$(nproc)")
+          test/scripts/build-cram4-oracle.sh
       - name: go test -race
         run: go test -race -timeout 20m ./pkg/...
 
@@ -213,6 +215,7 @@ jobs:
           (cd reference_code/htslib && autoreconf -i && ./configure && make -j"$(nproc)")
           (cd reference_code/bcftools && make -j"$(nproc)")
           (cd reference_code/samtools && make -j"$(nproc)")
+          test/scripts/build-cram4-oracle.sh
       # Run the *Upstream* parity tests for the tools backed by the built
       # binaries (samtools, bcftools, the htslib utils) plus the shared htsgo
       # packages. Other tools' live-parity tests build their own upstream binary

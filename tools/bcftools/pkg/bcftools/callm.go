@@ -1449,11 +1449,11 @@ func mcallEmit(v *vcf.Variant, in *mcallTin, opts CallOptions, alsMap []int, nal
 		}
 		setInfo(&out, "DP4", strings.Join(dp4, ","))
 		dp4sum := int(i16[0]) + int(i16[1]) + int(i16[2]) + int(i16[3])
-		mq := 0
+		mq := 0.0
 		if dp4sum > 0 {
-			mq = (int(i16[8]) + int(i16[10])) / dp4sum
+			mq = (i16[8] + i16[10]) / float64(dp4sum)
 		}
-		setInfo(&out, "MQ", strconv.Itoa(mq))
+		setInfo(&out, "MQ", formatFloat32G(mq))
 	}
 
 	return &out

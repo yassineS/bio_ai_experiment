@@ -1311,7 +1311,7 @@ func writePackedShard(dir, prefix string, idx int, hdr *sam.Header, recs []packe
 // stamping the header's @HD SO field on the way.
 func writeOutput(out io.Writer, hdr *sam.Header, it recordIter, opts SortOptions) error {
 	// Stamp SO in @HD according to the chosen sort order.
-	stampSortOrder(hdr, opts.Order)
+	stampSortOrder(hdr, opts)
 
 	var w sam.Writer
 	if opts.OutputSAM {
@@ -1361,7 +1361,7 @@ func writeOutput(out io.Writer, hdr *sam.Header, it recordIter, opts SortOptions
 // it decodes each raw body to a *sam.Record and writes it through the SAM
 // writer, exactly as the decode path's writeOutput does.
 func writePackedOutput(out io.Writer, hdr *sam.Header, it packedIter, opts SortOptions) error {
-	stampSortOrder(hdr, opts.Order)
+	stampSortOrder(hdr, opts)
 
 	if opts.OutputSAM {
 		w := sam.NewSAMWriter(out)
@@ -1428,9 +1428,9 @@ func writePackedOutput(out io.Writer, hdr *sam.Header, it packedIter, opts SortO
 // (sub-sort) tag is what upstream samtools writes for queryname order —
 // "queryname:natural" for the default name-sort, or
 // "queryname:lexicographical" for the -N variant.
-func stampSortOrder(hdr *sam.Header, order SortOrder) {
+func stampSortOrder(hdr *sam.Header, opts SortOptions) {
 	var so, ss string
-	switch order {
+	switch opts.Order {
 	case SortByName:
 		so = "queryname"
 		ss = "queryname:lexicographical"
@@ -1438,7 +1438,8 @@ func stampSortOrder(hdr *sam.Header, order SortOrder) {
 		so = "queryname"
 		ss = "queryname:natural"
 	case SortByTag:
-		so = "unknown" // SAM spec does not define a tag-sort SO value.
+		so = "unsorted"
+		ss = "unsorted:" + opts.Tag + ":coordinate"
 	default:
 		so = "coordinate"
 	}

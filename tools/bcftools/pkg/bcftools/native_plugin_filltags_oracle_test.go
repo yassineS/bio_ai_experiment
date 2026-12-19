@@ -115,3 +115,21 @@ func TestNativePluginFillTagsListTags(t *testing.T) {
 		t.Fatalf("-l: our stderr does not start with the upstream table\nupstream:\n%s\nours:\n%s", upErr, ourErr)
 	}
 }
+
+func TestFillTagsContextUpstream(t *testing.T) {
+	bin, err := buildBcftools()
+	if err != nil {
+		t.Skip(err)
+	}
+	dir := t.TempDir()
+	ref, sites := dir+"/ref.fa", dir+"/sites.vcf"
+	for path, data := range map[string]string{
+		ref: ">chr20\nCCGTA\n", ref + ".fai": "chr20\t5\t7\t5\t6\n",
+		sites: "##fileformat=VCFv4.2\n##contig=<ID=chr20,length=5>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr20\t1\t.\tC\tG\t.\t.\t.\nchr20\t2\t.\tC\tG,T\t.\t.\t.\nchr20\t3\t.\tG\tA\t.\t.\t.\nchr20\t5\t.\tA\tAG\t.\t.\t.\n",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertPluginParity(t, bin, sites, "fill-tags", "-t", "CTX,CpG", "--ctx-len", "5", "-f", ref)
+}

@@ -296,7 +296,7 @@ func v40CrossCheckRecords() []*sam.Record {
 // CORE block htslib requires) — so the v4 path is the first writer output
 // this tree proves against the live upstream decoder.
 func TestWriteCRAMV40SamtoolsCrossCheck(t *testing.T) {
-	samtools := upstreamSamtoolsCram(t)
+	samtools := cram4Oracle(t)
 	h := writerTestHeader()
 	records := v40CrossCheckRecords()
 	dir := t.TempDir()

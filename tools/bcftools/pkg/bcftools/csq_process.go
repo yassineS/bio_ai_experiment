@@ -772,15 +772,8 @@ func (e *hapEngine) testTscript(rec *hapRecord) bool {
 			if t.Coding {
 				typ = csqIntron
 			}
-			// Upstream test_tscript leaves csq.type.vcf_ial = 0 for
-			// intron / non_coding consequences (it never assigns the
-			// allele index to the staged csq). That zero matters for -O t
-			// text output: csq_stage's per-sample loop skips entries
-			// whose vcf_ial does not match the carried allele, so these
-			// tscript-level consequences are pushed to INFO/BCSQ but
-			// never staged as a per-sample text line. Pass ial=0 to
-			// reproduce that.
-			e.stageOneCsq(rec, typ, t, 0)
+			// Match the carrier allele for intronic and non-coding FORMAT/BCSQ bits.
+			e.stageOneCsq(rec, typ, t, ial)
 			hit = true
 		}
 	}

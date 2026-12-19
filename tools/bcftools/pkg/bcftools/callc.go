@@ -1012,7 +1012,7 @@ func ccallSite(v *vcf.Variant, opts CallOptions, samplePloidy []int) (*vcf.Varia
 		strconv.Itoa(dp4[0]), strconv.Itoa(dp4[1]),
 		strconv.Itoa(dp4[2]), strconv.Itoa(dp4[3]),
 	}, ","))
-	setInfo(&out, "MQ", strconv.Itoa(mq))
+	setInfo(&out, "MQ", formatFloat32G(mq))
 	fq := 0.0
 	if pr.pRefFolded < 0.5 {
 		fq = -4.343 * math.Log(pr.pRefFolded)
@@ -1141,7 +1141,7 @@ func parseI16(v *vcf.Variant) [16]float64 {
 	return out
 }
 
-func test16(anno [16]float64) (hasI16 bool, mq, depth int, isTested bool, dp4 [4]int, p [4]float64) {
+func test16(anno [16]float64) (hasI16 bool, mq float64, depth int, isTested bool, dp4 [4]int, p [4]float64) {
 	p[0], p[1], p[2], p[3] = 1, 1, 1, 1
 	for i := 0; i < 4; i++ {
 		dp4[i] = int(anno[i])
@@ -1154,7 +1154,7 @@ func test16(anno [16]float64) (hasI16 bool, mq, depth int, isTested bool, dp4 [4
 		return
 	}
 	hasI16 = true
-	mq = int(math.Sqrt((anno[9]+anno[11])/depthF) + 0.499)
+	mq = math.Sqrt((anno[9]+anno[11])/depthF) + 0.499
 	_, _, two := mpileupFisherExact(int64(anno[0]), int64(anno[1]), int64(anno[2]), int64(anno[3]))
 	p[0] = two
 	n1 := int(anno[0] + anno[1])
@@ -1284,7 +1284,7 @@ func augmentCallHeaderConsensus(hdr *vcf.Header) *vcf.Header {
 		{`##INFO=<ID=AF1,`, `##INFO=<ID=AF1,Number=1,Type=Float,Description="Max-likelihood estimate of the first ALT allele frequency (assuming HWE)">`},
 		{`##INFO=<ID=AF2,`, `##INFO=<ID=AF2,Number=1,Type=Float,Description="Max-likelihood estimate of the first and second group ALT allele frequency (assuming HWE)">`},
 		{`##INFO=<ID=AC1,`, `##INFO=<ID=AC1,Number=1,Type=Float,Description="Max-likelihood estimate of the first ALT allele count (no HWE assumption)">`},
-		{`##INFO=<ID=MQ,`, `##INFO=<ID=MQ,Number=1,Type=Integer,Description="Root-mean-square mapping quality of covering reads">`},
+		{`##INFO=<ID=MQ,`, `##INFO=<ID=MQ,Number=1,Type=Float,Description="Root-mean-square mapping quality of covering reads">`},
 		{`##INFO=<ID=FQ,`, `##INFO=<ID=FQ,Number=1,Type=Float,Description="Phred probability of all samples being the same">`},
 		{`##INFO=<ID=PV4,`, `##INFO=<ID=PV4,Number=4,Type=Float,Description="P-values for strand bias, baseQ bias, mapQ bias and tail distance bias">`},
 		{`##INFO=<ID=G3,`, `##INFO=<ID=G3,Number=3,Type=Float,Description="ML estimate of genotype frequencies">`},

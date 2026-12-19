@@ -796,7 +796,7 @@ func augmentCallHeader(hdr *vcf.Header, model CallModel) *vcf.Header {
 		{`##INFO=<ID=AC,`, `##INFO=<ID=AC,Number=A,Type=Integer,Description="Allele count in genotypes for each ALT allele, in the same order as listed">`},
 		{`##INFO=<ID=AN,`, `##INFO=<ID=AN,Number=1,Type=Integer,Description="Total number of alleles in called genotypes">`},
 		{`##INFO=<ID=DP4,`, `##INFO=<ID=DP4,Number=4,Type=Integer,Description="Number of high-quality ref-forward , ref-reverse, alt-forward and alt-reverse bases">`},
-		{`##INFO=<ID=MQ,`, `##INFO=<ID=MQ,Number=1,Type=Integer,Description="Average mapping quality">`},
+		{`##INFO=<ID=MQ,`, `##INFO=<ID=MQ,Number=1,Type=Float,Description="Average mapping quality">`},
 	}
 	for _, d := range declarations {
 		// DP4/MQ are only emitted by the multiallelic path.

@@ -404,12 +404,12 @@ func TestNormJoinMultiallelicSNPs(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("join n=%d, want 1", n)
 	}
-	// Should have a single multiallelic with ALT=G,C and AC=2,1
+	// Joining two heterozygous records yields one copy of each ALT.
 	if !strings.Contains(out, "\tA\tG,C\t") {
 		t.Fatalf("expected joined ALT 'G,C':\n%s", out)
 	}
-	if !strings.Contains(out, "AC=2,1") {
-		t.Errorf("expected AC=2,1:\n%s", out)
+	if !strings.Contains(out, "AC=1,1;AN=2") {
+		t.Errorf("expected AC=1,1;AN=2:\n%s", out)
 	}
 	// GT for the donor records: 0/1 (A>G) + 0/1 (A>C). Upstream's
 	// merge_format_genotype keeps the first record's non-ref allele (the G at

@@ -156,11 +156,8 @@ func (p *splitVepPlugin) worstTranscript(transcripts [][]string) int {
 }
 
 // csqRewriteWorst returns the single most-severe term of a '&'-joined
-// consequence string, porting csq_rewrite_worst. The per-term severity is an
-// EXACT lookup into csq2severity (no substring fallback and no lazy insertion,
-// unlike csqToSeverity); a term absent from the scale therefore scores -1, and on
-// a tie the first term wins. When the string has only one term it is returned
-// unchanged.
+// consequence string. Use the same severity scale as transcript selection,
+// including case folding and substring matches. Ties retain the first term.
 func (p *splitVepPlugin) csqRewriteWorst(s string) string {
 	terms := strings.Split(s, "&")
 	if len(terms) <= 1 {
@@ -168,10 +165,7 @@ func (p *splitVepPlugin) csqRewriteWorst(s string) string {
 	}
 	imax, smax := 0, -1
 	for i, t := range terms {
-		sev := -1
-		if v, ok := p.csq2sev[t]; ok {
-			sev = v
-		}
+		_, sev := p.csqToSeverity(t, -1)
 		if smax < sev {
 			smax = sev
 			imax = i

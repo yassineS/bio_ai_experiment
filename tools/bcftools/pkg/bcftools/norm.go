@@ -1139,6 +1139,24 @@ func mergeBiallelicsToMultiallelic(records []*vcf.Variant, m MultiallelicMode, n
 	// FORMAT/GT: combine genotypes via the upstream algorithm.
 	if len(dst.Samples) > 0 && hasGT(dst.Format) {
 		mergeFormatGenotype(dst, records, maps)
+		// Joining can change the called allele counts. Refresh only tags
+		// present on the joined record, keeping AF and INFO order intact.
+		_, hasAC := dst.Info["AC"]
+		_, hasAN := dst.Info["AN"]
+		if hasAC || hasAN {
+			if ac, an, ok := acanFromGT(dst); ok {
+				if hasAC {
+					parts := make([]string, len(ac))
+					for i, n := range ac {
+						parts[i] = strconv.Itoa(n)
+					}
+					setInfo(dst, "AC", strings.Join(parts, ","))
+				}
+				if hasAN {
+					setInfo(dst, "AN", strconv.Itoa(an))
+				}
+			}
+		}
 	}
 	return dst
 }

@@ -2,7 +2,12 @@
 
 **Total submodules**: 11 (the upstream source of every tool this project ports;
 the unported phase-1 survey tools were removed — see `README.md`).
-Pinned versions/SHAs: `SUBMODULES.csv`.
+See `SUBMODULES.csv` for pinned versions and commits.
+
+HTSlib 1.25 dropped support for draft CRAM 4. Before running the live CRAM 4 tests,
+run `test/scripts/build-cram4-oracle.sh` once or set `CRAM4_SAMTOOLS` to a compatible
+binary. The script builds the previous pins in a temporary directory and installs
+only `bin/cram4/samtools`. The other parity tests use the current submodules.
 
 | Tool | Language | Provides (our port) | Path |
 |------|----------|---------------------|------|

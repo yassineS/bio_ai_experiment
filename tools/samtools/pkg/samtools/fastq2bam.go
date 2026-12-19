@@ -601,20 +601,19 @@ func buildReverseComment(opts FastqImportOptions) string {
 		parts = append(parts, "-2 R2.fastq")
 	}
 	if opts.SinglePath != "" && opts.Read1Path == "" && opts.Read2Path == "" && opts.UnpairedPath == "" {
-		parts = append(parts, "-N -o paired.fastq")
+		parts = append(parts, "-n -o paired.fastq")
 	}
 	if len(opts.Positional) == 2 && opts.Read1Path == "" && opts.Read2Path == "" {
 		parts = []string{"-1 R1.fastq", "-2 R2.fastq"}
 	}
 	if len(opts.Positional) == 1 && opts.SinglePath == "" && opts.Read1Path == "" && opts.UnpairedPath == "" {
-		parts = []string{"-N -o paired.fastq"}
+		parts = []string{"-n -o paired.fastq"}
 	}
 	if len(parts) == 0 {
 		return ""
 	}
-	// Upstream emits a trailing space before "\n"; preserve the quirk so
-	// expected.sam fixtures diff byte-for-byte.
-	return "Reverse with: samtools fastq " + strings.Join(parts, " ") + " "
+	return "Reverse with: samtools fastq " + strings.Join(parts, " ")
+
 }
 
 // resolveRG handles the upstream -R / -r flag pair. -R is a bare ID;

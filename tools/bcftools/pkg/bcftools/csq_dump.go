@@ -32,7 +32,7 @@ func dumpCSQGFFToFile(path string, idx *CSQIndex) error {
 // formats:
 //
 //	SEQ \t . \t gene             \t BEG \t END \t . \t STRAND \t . \t ID=GID;Name=NAME;used=N
-//	SEQ \t . \t TYPE             \t BEG \t END \t . \t STRAND \t . \t ID=TID;Parent=GID;biotype=BIO;used=N
+//	SEQ \t . \t TYPE             \t BEG \t END \t . \t STRAND \t . \t ID=TID;Parent=GID;biotype=BIO;nexons=0;ncds=N
 //	SEQ \t . \t CDS              \t BEG \t END \t . \t STRAND \t PHASE \t Parent=TID
 //	SEQ \t . \t {five,three}_prime_UTR \t BEG \t END \t . \t STRAND \t . \t Parent=TID
 //	SEQ \t . \t exon             \t BEG \t END \t . \t STRAND \t . \t Parent=TID
@@ -60,16 +60,16 @@ func DumpGFF(w io.Writer, idx *CSQIndex) error {
 			g.Chrom, g.Beg, g.End, strandChar(g.Strand), g.ID, g.Name, b2i(g.Used))
 	}
 
-	// Section 2: transcripts.
+	// Default csq does not link exons unless extended exon fields are requested.
 	trs := make([]*CSQTranscript, 0, len(idx.Transcripts))
 	for _, t := range idx.Transcripts {
 		trs = append(trs, t)
 	}
 	sort.SliceStable(trs, func(i, j int) bool { return tscriptLess(trs[i], trs[j]) })
 	for _, t := range trs {
-		fmt.Fprintf(&sb, "%s\t.\t%s\t%d\t%d\t.\t%c\t.\tID=%s;Parent=%s;biotype=%s;used=%d\n",
+		fmt.Fprintf(&sb, "%s\t.\t%s\t%d\t%d\t.\t%c\t.\tID=%s;Parent=%s;biotype=%s;nexons=0;ncds=%d\n",
 			t.Chrom, dumpTranscriptType(t), t.Beg, t.End, strandChar(t.Strand),
-			t.ID, t.GeneID, t.Biotype, b2i(t.Used))
+			t.ID, t.GeneID, t.Biotype, len(t.CDSExons))
 	}
 
 	// Section 3: CDS.

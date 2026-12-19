@@ -105,8 +105,8 @@ func TestDumpGFFSectionsAndFormat(t *testing.T) {
 	wantLines := []string{
 		"1\t.\tgene\t90\t200\t.\t+\t.\tID=G1;Name=XYZ;used=1",
 		"3\t.\tgene\t20\t50\t.\t-\t.\tID=G0;Name=nc;used=0",
-		"1\t.\tmRNA\t90\t200\t.\t+\t.\tID=T1;Parent=G1;biotype=protein_coding;used=1",
-		"3\t.\tlincRNA\t20\t50\t.\t-\t.\tID=T0;Parent=G0;biotype=lincRNA;used=0",
+		"1\t.\tmRNA\t90\t200\t.\t+\t.\tID=T1;Parent=G1;biotype=protein_coding;nexons=0;ncds=2",
+		"3\t.\tlincRNA\t20\t50\t.\t-\t.\tID=T0;Parent=G0;biotype=lincRNA;nexons=0;ncds=0",
 		"1\t.\tCDS\t100\t110\t.\t+\t0\tParent=T1",
 		"1\t.\tCDS\t160\t169\t.\t+\t0\tParent=T1", // 11+12=23, 23%3=2 -> trim 2 off 3'
 		"1\t.\tfive_prime_UTR\t90\t98\t.\t+\t.\tParent=T1",

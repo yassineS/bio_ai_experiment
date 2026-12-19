@@ -2,7 +2,7 @@ package bcftools
 
 import (
 	"container/heap"
-	"runtime"
+
 	"slices"
 	"strings"
 	"testing"
@@ -16,10 +16,6 @@ func TestCSQRegionTies(t *testing.T) {
 	rank := []int{10, 7, 11, 1, 6, 8, 2, 3, 0, 4, 5, 9}
 	sortCSQRegions(len(rank), func(i, j int) bool { return rank[i] < rank[j] }, func(i, j int) bool { return starts[rank[i]] < starts[rank[j]] }, func(i, j int) { rank[i], rank[j] = rank[j], rank[i] })
 	want := []int{3, 4, 11, 10, 2, 7, 8, 9, 0, 1, 5, 6}
-	if runtime.GOOS == "darwin" {
-		// qsort of pointers with the vendored bcftools regidx comparator.
-		want = []int{4, 3, 11, 10, 7, 9, 2, 8, 6, 1, 5, 0}
-	}
 	if !slices.Equal(rank, want) {
 		t.Fatalf("got %v, want %v", rank, want)
 	}
