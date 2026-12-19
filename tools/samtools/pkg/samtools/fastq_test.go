@@ -1,12 +1,16 @@
 package samtools
 
 import (
+	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fastqSAM is a hand-crafted SAM with name-sorted records covering every
@@ -673,5 +677,48 @@ func TestFastqOpenFastqOutputUnopenable(t *testing.T) {
 	_, err := openFastqOutput("/nonexistent-directory-xyz123/out.fq", 0)
 	if err == nil {
 		t.Fatal("expected error for unopenable path")
+	}
+}
+
+func TestFastqOutputOpenFailureClosesThreadedReader(t *testing.T) {
+	// Multiple BGZF blocks leave the collector blocked when Fastq returns
+	// after reading only the BAM header. Count the collectors specifically
+	// so unrelated goroutines cannot hide a leak.
+	bam := bigBAM(t, 2000)
+	collectors := func() int {
+		var stacks bytes.Buffer
+		if err := pprof.Lookup("goroutine").WriteTo(&stacks, 2); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Count(stacks.String(), "bgzf.(*MultiReader).collect(")
+	}
+	dir := t.TempDir()
+	badPath := filepath.Join(dir, "missing", "reads.fq")
+	firstPath := filepath.Join(dir, "read1.fq.gz")
+	for _, tc := range []struct{ name, read1, read2 string }{
+		{"first output", badPath, ""},
+		{"second output", firstPath, badPath},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := collectors()
+			_, err := Fastq(bytes.NewReader(bam), FastqOptions{Threads: 4, Read1Path: tc.read1, Read2Path: tc.read2})
+			var pathErr *os.PathError
+			if !errors.As(err, &pathErr) || pathErr.Path != badPath || !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("Fastq error = %v, want output-open error for %s", err, badPath)
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for after := collectors(); after > before; after = collectors() {
+				if time.Now().After(deadline) {
+					t.Errorf("BGZF collectors before = %d, after = %d", before, after)
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if tc.read1 == firstPath {
+				if got := readGzipFile(t, firstPath); got != "" {
+					t.Errorf("opened output contains %q, want empty gzip", got)
+				}
+			}
+		})
 	}
 }

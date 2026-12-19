@@ -59,7 +59,8 @@ type FastqOptions struct {
 	// NoCO is accepted for upstream compatibility — we never emit @CO
 	// lines anyway.
 	NoCO bool
-	// Threads is accepted for compatibility; v1 is single-threaded.
+	// Threads sets the parallel BGZF-input inflate worker count (-@/--threads).
+	// <=0 means single-threaded. Output is byte-identical for any value.
 	Threads int
 }
 
@@ -81,11 +82,19 @@ type FastqCounts struct {
 }
 
 // Fastq performs the conversion.
-func Fastq(in io.Reader, opts FastqOptions) (FastqCounts, error) {
-	var counts FastqCounts
-	rd, err := alnio.NewReader(in)
+func Fastq(in io.Reader, opts FastqOptions) (counts FastqCounts, err error) {
+	// Honour -@/--threads for parallel BGZF-input inflate (the fastq read is
+	// decode-bound on BAM input). Only block inflation is parallelised, so the
+	// decoded records — and hence the FASTQ output — are byte-identical for any
+	// thread count. Threads<=0 stays single-threaded (ReadDecodeThreads).
+	rd, err := alnio.NewReaderThreaded(in, "", ReadDecodeThreads(opts.Threads))
 	if err != nil {
 		return counts, err
+	}
+	// Closing the decoder releases parallel workers without closing in,
+	// which belongs to the caller.
+	if closer, ok := rd.(io.Closer); ok {
+		defer closer.Close()
 	}
 	pairedMode := opts.Read1Path != "" || opts.Read2Path != ""
 	// Upstream samtools bam2fq: `if (opts->fnr[1] || opts->fnr[2]) opts->has12 = false`.
@@ -103,59 +112,50 @@ func Fastq(in io.Reader, opts FastqOptions) (FastqCounts, error) {
 		counts.PairedCoordinateWarn = true
 	}
 
-	// Open every configured output. Closing is in reverse order so the
-	// gzip headers/footers nest correctly.
+	// Finalize every successfully opened output, even if a later output
+	// fails to open. Preserve the original error when cleanup also fails.
+	var sinks []*sink
+	defer func() {
+		for _, s := range sinks {
+			if flushErr := s.bw.Flush(); flushErr != nil && err == nil {
+				err = flushErr
+			}
+			if closeErr := s.w.Close(); closeErr != nil && err == nil {
+				err = closeErr
+			}
+		}
+	}()
 	open := func(path string) (*sink, error) {
 		if path == "" {
 			return nil, nil
 		}
-		s, oerr := openFastqOutput(path, opts.CompressLevel)
-		if oerr != nil {
-			return nil, oerr
+		output, err := openFastqOutput(path, opts.CompressLevel)
+		if err != nil {
+			return nil, err
 		}
-		return &sink{path: path, w: s.w, bw: s.bw}, nil
+		s := &sink{path: path, w: output.w, bw: output.bw}
+		sinks = append(sinks, s)
+		return s, nil
 	}
-	defer func() {
-		// Flush+close happens explicitly below; defer is a safety net
-		// for early returns on parsing errors.
-	}()
-
-	openSink := func(path string) (*sink, error) { return open(path) }
-	read1, err := openSink(opts.Read1Path)
+	read1, err := open(opts.Read1Path)
 	if err != nil {
 		return counts, err
 	}
-	read2, err := openSink(opts.Read2Path)
+	read2, err := open(opts.Read2Path)
 	if err != nil {
 		return counts, err
 	}
-	singleton, err := openSink(opts.SingletonPath)
+	singleton, err := open(opts.SingletonPath)
 	if err != nil {
 		return counts, err
 	}
-	orphan, err := openSink(opts.OrphanPath)
+	orphan, err := open(opts.OrphanPath)
 	if err != nil {
 		return counts, err
 	}
-	output, err := openSink(opts.OutputPath)
+	output, err := open(opts.OutputPath)
 	if err != nil {
 		return counts, err
-	}
-	// closeAll flushes/closes every non-nil sink in deterministic order.
-	closeAll := func() error {
-		var firstErr error
-		for _, s := range []*sink{read1, read2, singleton, orphan, output} {
-			if s == nil {
-				continue
-			}
-			if err := s.bw.Flush(); err != nil && firstErr == nil {
-				firstErr = err
-			}
-			if err := s.w.Close(); err != nil && firstErr == nil {
-				firstErr = err
-			}
-		}
-		return firstErr
 	}
 
 	// Name-collated paired mode: pair reads by QNAME (mates are adjacent on
@@ -176,7 +176,6 @@ func Fastq(in io.Reader, opts FastqOptions) (FastqCounts, error) {
 				break
 			}
 			if rerr != nil {
-				_ = closeAll()
 				return counts, rerr
 			}
 			if !keepFastqRecord(rec, opts) {
@@ -189,9 +188,6 @@ func Fastq(in io.Reader, opts FastqOptions) (FastqCounts, error) {
 			group = append(group, rec)
 		}
 		flush()
-		if err := closeAll(); err != nil {
-			return counts, err
-		}
 		return counts, nil
 	}
 
@@ -217,7 +213,6 @@ func Fastq(in io.Reader, opts FastqOptions) (FastqCounts, error) {
 			break
 		}
 		if rerr != nil {
-			_ = closeAll()
 			return counts, rerr
 		}
 		if !keepFastqRecord(rec, opts) {
@@ -230,9 +225,6 @@ func Fastq(in io.Reader, opts FastqOptions) (FastqCounts, error) {
 		group = append(group, rec)
 	}
 	flushDefault()
-	if err := closeAll(); err != nil {
-		return counts, err
-	}
 	return counts, nil
 }
 
