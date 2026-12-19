@@ -1,9 +1,8 @@
 package realbench
 
 // This file defines the full real-data benchmark+parity matrix: a
-// representative-but-thorough set of cells covering every subcommand of every
-// ported tool, plus the principal and memory/format-relevant flags per
-// subcommand. Each cell maps to the right real input(s) for the active tier via
+// selection of commands across the ported tools and input formats.
+// Each cell maps to the real inputs for the active tier via
 // the {bam}/{cram}/{ref}/{vcf}/{fastq1}/{fastq2}/{bed}/{gff} placeholders.
 //
 // The matrix is tier-aware only in that the SAME cells run against
@@ -42,6 +41,7 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_view_count", "view -c", NeedBAM, "view", "-c", phBAM),
 		stdout(t, "samtools_view_f", "view -f", NeedBAM, "view", "-f", "0x2", phBAM),
 		stdout(t, "samtools_view_F", "view -F", NeedBAM, "view", "-F", "0x100", phBAM),
+		stdout(t, "samtools_view_combined", "view -@ -f -F -q -L", NeedBAM|NeedBED, "view", "-@", "4", "-f", "2", "-F", "256", "-q", "20", "-L", phBED, phBAM),
 		stdout(t, "samtools_view_q", "view -q", NeedBAM, "view", "-q", "20", phBAM),
 		stdout(t, "samtools_view_L", "view -L bed", NeedBAM|NeedBED, "view", "-L", phBED, phBAM),
 		{Tool: t, Name: "samtools_view_bam", Subcommand: "view -b", Need: NeedBAM, Post: PostViewSAM,
@@ -63,12 +63,11 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_depth_b", "depth -b bed", NeedBAM|NeedBED, "depth", "-b", phBED, phBAM),
 		stdout(t, "samtools_coverage", "coverage", NeedBAM, "coverage", phBAM),
 		stdout(t, "samtools_mpileup", "mpileup -f", NeedBAM|NeedRef, "mpileup", "-f", phRef, phBAM),
+		stdout(t, "samtools_fastq_threaded", "fastq -@ 4 -n", NeedNameSortBAM, "fastq", "-@", "4", "-n", phNameBAM),
 		stdout(t, "samtools_fastq", "fastq", NeedBAM, "fastq", phBAM),
 
-		// index (file-producing; .bai re-decode is not meaningful — compare via
-		// idxstats stdout instead, which is the index's observable output).
-		{Tool: t, Name: "samtools_index", Subcommand: "index", Need: NeedBAM, Post: PostNone,
-			OurArgs: []string{"index", phBAM}},
+		// Keep the staged index intact and validate each generated BAI independently.
+		{Tool: t, Name: "samtools_index", Subcommand: "index", Need: NeedBAM, Post: PostBAI, OurArgs: []string{"index", "-o", phOut, phBAM}, WriteOut: ".bai"},
 
 		// markdup / fixmate / calmd — record-rewriting filters (re-decoded).
 		// fixmate requires name-collated input (upstream errors on coord-sorted);
@@ -88,8 +87,8 @@ func samtoolsCells() []CellSpec {
 
 		// metadata / index-like commands.
 		stdout(t, "samtools_dict", "dict", NeedRef, "dict", phRef),
-		{Tool: t, Name: "samtools_faidx", Subcommand: "faidx", Need: NeedRef, Post: PostStdout,
-			OurArgs: []string{"faidx", phRef}},
+		{Tool: t, Name: "samtools_faidx", Subcommand: "faidx", Need: NeedRef, Post: PostFile, WriteOut: ".fai",
+			OurArgs: []string{"faidx", "--fai-idx", phOut, phRef}},
 		{Tool: t, Name: "samtools_quickcheck", Subcommand: "quickcheck", Need: NeedBAM, Post: PostNone,
 			OurArgs: []string{"quickcheck", phBAM}},
 
@@ -114,12 +113,13 @@ func bcftoolsCells() []CellSpec {
 	return []CellSpec{
 		stdout(t, "bcftools_view", "view", NeedVCF, "view", phVCF),
 		stdout(t, "bcftools_view_body", "view -H", NeedVCF, "view", "-H", phVCF),
-		stdout(t, "bcftools_view_region", "view -r", NeedVCF, "view", "-H", phVCF),
+		stdout(t, "bcftools_view_region", "view -r", NeedVCF, "view", "-H", "-r", phVCFRegion, phVCF),
 		stdout(t, "bcftools_view_include", "view -i", NeedVCF, "view", "-H", "-i", "QUAL>20", phVCF),
 		stdout(t, "bcftools_view_exclude", "view -e", NeedVCF, "view", "-H", "-e", "QUAL<=20", phVCF),
 		{Tool: t, Name: "bcftools_view_bcf", Subcommand: "view -Ob", Need: NeedVCF, Post: PostViewSAM,
 			OurArgs: []string{"view", "-O", "b", "-o", phOut, phVCF}, WriteOut: ".bcf"},
 
+		stdout(t, "bcftools_query_filtered", "query -i -f", NeedVCF, "query", "-i", `GT="het" && QUAL>=20`, "-f", `%CHROM\t%POS[\t%SAMPLE=%GT]\n`, phVCF),
 		stdout(t, "bcftools_query", "query -f", NeedVCF, "query", "-f", `%CHROM\t%POS\t%REF\t%ALT\n`, phVCF),
 		stdout(t, "bcftools_stats", "stats", NeedVCF, "stats", phVCF),
 		stdout(t, "bcftools_norm", "norm -f -m", NeedVCF|NeedRef, "norm", "-f", phRef, "-m", "-", "-O", "v", phVCF),
@@ -226,8 +226,7 @@ func bedCells() []CellSpec {
 		// split -a size` orders shards with an unstable std::sort whose tie-break
 		// is STL-implementation-defined, so shard assignment is not reproducible
 		// across implementations. The deterministic round-robin `-a simple` mode
-		// IS byte-exact vs upstream, so this cell uses it and compares the first
-		// shard (both shards verified byte-identical on real chr20 data).
+		// IS byte-exact vs upstream, so this cell uses it and compares both shards.
 		{"bedsplit", "split", NeedBED, []string{"-i", phBED, "-n", "2", "-a", "simple", "-p", phOutdir + "/split"}, false, true, false, "split.00001.bed"},
 		// tobam requires a name column (BED4+) to fill QNAME; feed the derived BED4.
 		// tobam writes its BAM to stdout, so compare it framing-independently via
@@ -260,7 +259,12 @@ func bedCells() []CellSpec {
 		if s.compare != "" {
 			post = PostFile
 		}
+		var additional []string
+		if s.tool == "bedsplit" {
+			additional = []string{"split.00002.bed"}
+		}
 		cells = append(cells, CellSpec{
+			Additional: additional,
 			Tool:       s.tool,
 			Name:       s.tool,
 			Subcommand: "bedtools " + s.sub,
@@ -288,7 +292,13 @@ func seqtkCells() []CellSpec {
 		stdout(t, "seqtk_comp", "comp", NeedFastq1, "comp", phFastq1),
 		stdout(t, "seqtk_sample", "sample -s", NeedFastq1, "sample", "-s", "11", phFastq1, "0.1"),
 		stdout(t, "seqtk_trimfq", "trimfq", NeedFastq1, "trimfq", phFastq1),
-		stdout(t, "seqtk_subseq", "subseq bed", NeedFastq1|NeedBED, "subseq", phFastq1, phBED),
+		// BED coordinates are reference loci, not FASTQ read names.
+		stdout(t, "seqtk_subseq", "subseq bed", NeedRef|NeedBED, "subseq", phRef, phBED),
+		stdout(t, "seqtk_size", "size", NeedRef, "size", phRef),
+		stdout(t, "seqtk_gap", "gap", NeedRef, "gap", phRef),
+		stdout(t, "seqtk_hety", "hety", NeedRef, "hety", phRef),
+		stdout(t, "seqtk_telo", "telo", NeedRef, "telo", phRef),
+		stdout(t, "seqtk_seq_zero", "seq -f 0", NeedFastq1, "seq", "-f", "0", phFastq1),
 		stdout(t, "seqtk_cutN", "cutN", NeedFastq1, "cutN", "-n", "1", phFastq1),
 		stdout(t, "seqtk_mergepe", "mergepe", NeedFastq1|NeedFastq2, "mergepe", phFastq1, phFastq2),
 		stdout(t, "seqtk_fqchk", "fqchk", NeedFastq1, "fqchk", phFastq1),
@@ -302,7 +312,7 @@ func seqtkCells() []CellSpec {
 func fastpCells() []CellSpec {
 	const t = "fastp"
 	return []CellSpec{
-		{Tool: t, Name: "fastp_pe", Subcommand: "fastp (PE)", Need: NeedFastq1 | NeedFastq2, Post: PostBgzipD,
+		{Tool: t, Name: "fastp_pe", Subcommand: "fastp (PE)", Need: NeedFastq1 | NeedFastq2, Post: PostBgzipD, Additional: []string{phOut + ".R2.fq.gz"},
 			OurArgs: []string{
 				"-i", phFastq1, "-I", phFastq2,
 				"-o", phOut, "-O", phOut + ".R2.fq.gz",
@@ -319,16 +329,16 @@ func fastpCells() []CellSpec {
 // trimmerCells covers sickle, skewer, and prinseq (FASTQ quality trimming/QC).
 func trimmerCells() []CellSpec {
 	return []CellSpec{
-		// sickle pe writes -o (R1) / -p (R2) / -s (singles); compare R1.
+		// sickle pe writes -o (R1) / -p (R2) / -s (singles); compare all three.
 		{Tool: "sickle", Name: "sickle_pe", Subcommand: "sickle pe", Need: NeedFastq1 | NeedFastq2, Post: PostFile,
 			OurArgs: []string{"pe", "-t", "sanger", "-f", phFastq1, "-r", phFastq2,
-				"-o", phOut, "-p", phOut + ".R2.fq", "-s", phOut + ".s.fq"}, WriteOut: ".fq"},
+				"-o", phOut, "-p", phOut + ".R2.fq", "-s", phOut + ".s.fq"}, WriteOut: ".fq", Additional: []string{phOut + ".R2.fq", phOut + ".s.fq"}},
 		{Tool: "sickle", Name: "sickle_se", Subcommand: "sickle se", Need: NeedFastq1, Post: PostFile,
 			OurArgs: []string{"se", "-t", "sanger", "-f", phFastq1, "-o", phOut}, WriteOut: ".fq"},
 
 		// skewer writes <prefix>-trimmed*.fastq into a work dir.
 		{Tool: "skewer", Name: "skewer_pe", Subcommand: "skewer (PE)", Need: NeedFastq1 | NeedFastq2,
-			Post: PostFile, WorkDirOut: true, Compare: "rb-trimmed-pair1.fastq",
+			Post: PostFile, WorkDirOut: true, Compare: "rb-trimmed-pair1.fastq", Additional: []string{"rb-trimmed-pair2.fastq"},
 			OurArgs: []string{"-o", phOutdir + "/rb", phFastq1, phFastq2}},
 
 		// prinseq-lite: stats (stdout-ish) and a filter pass. Both cells read
@@ -409,7 +419,7 @@ func htslibCells() []CellSpec {
 
 		// tabix: region query over the indexed VCF.
 		{Tool: "tabix", Name: "tabix_query", Subcommand: "tabix region", Need: NeedVCF, Post: PostStdout,
-			OurArgs: []string{phVCF, "1"}},
+			OurArgs: []string{phVCF, phVCFRegion}},
 
 		// htsfile: file type identification.
 		{Tool: "htsfile", Name: "htsfile_bam", Subcommand: "htsfile", Need: NeedBAM, Post: PostStdout,

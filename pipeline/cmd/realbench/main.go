@@ -1,10 +1,7 @@
 // Command realbench runs OUR bioinformatics ports against the UPSTREAM binaries
 // on REAL data (a chr20 / exome / wgs tier of GIAB-class BAM/CRAM/VCF + indexed
-// reference, FASTQ pairs, intervals BED and a genes GFF) over a matrix covering
-// the FULL ported surface — every subcommand of samtools, bcftools, the ~41
-// bed* tools, seqtk, fastp, sickle, skewer, prinseq, vcftools, mosdepth, bgzip,
-// tabix and htsfile, plus the principal and memory/format-relevant flags per
-// subcommand.
+// reference, FASTQ pairs, intervals BED and a genes GFF) using selected commands and options
+// across the ported tools.
 //
 // For each cell it reports BOTH:
 //
@@ -61,7 +58,7 @@ func run(argv []string) int {
 		reps    = fs.Int("reps", 3, "measurement repetitions (wall/CPU = min, RSS = max)")
 		outDir  = fs.String("out", "", "report output directory (default: current directory)")
 		tmpRoot = fs.String("tmp", "", "scratch directory for intermediate files (default: system temp). Point this at the task work dir on cloud/Fusion so scratch is fast, visible, and off the small instance root volume.")
-		reportO = fs.Bool("report-only", false, "always exit 0 even when parity divergences (DIFF) are found; use for benchmark collection (the default exits 1 on DIFF to gate CI).")
+		reportO = fs.Bool("report-only", false, "always exit 0 even when divergences or execution errors are found; use for benchmark collection (the default exits 1 on DIFF to gate CI).")
 		verbose = fs.Bool("v", false, "verbose progress logging to stderr")
 		showVer = fs.Bool("version", false, "print version and exit")
 	)
@@ -135,12 +132,12 @@ func run(argv []string) int {
 	fmt.Printf("wrote %s\n", jsonPath)
 	fmt.Printf("wrote %s\n", mdPath)
 
-	// Exit non-zero on a genuine parity divergence, so this can gate CI on a
+	// Exit non-zero on a parity divergence or execution error, so this can gate CI on a
 	// data-bearing machine. A run with no data (all SKIP) exits 0. With
 	// -report-only the run always exits 0 (the reports are written either way),
 	// so a benchmark pipeline can collect DIFF/perf results without the harness
 	// tripping the orchestrator's error handling.
-	if rep.Diff > 0 && !*reportO {
+	if (rep.Diff > 0 || rep.Errored > 0) && !*reportO {
 		return 1
 	}
 	return 0

@@ -2,14 +2,18 @@ package realbench
 
 import (
 	"compress/gzip"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/yassineS/bio_ai_experiment/pipeline/runner"
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/iohelper"
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/vcf"
 )
 
 // Config is the fully-resolved run configuration for one tier.
@@ -74,14 +78,14 @@ func Run(cfg Config) (*Report, error) {
 	// Derive the synthetic bed* inputs (BED4/BEDPE/window/bedgraph), the
 	// prerequisite BAM transforms (name-collated / fixmate'd) and the
 	// sample-rename map from the real inputs so the cells that need more than
-	// the raw input run against an honest one. A synthesis failure is non-fatal:
-	// the dependent cells simply SKIP (their derived inputs stay empty), so a
-	// broken input never aborts the whole run. The BAM transforms are produced
+	// the raw input run against an honest one. The BAM transforms are produced
 	// ONCE with a resolved samtools (upstream preferred, else ours) and fed to
 	// BOTH sides identically, keeping the comparison fair.
-	if derived, err := deriveInputs(cfg.Inputs, cfg.TmpDir, cfg.deriveSamtools()); err == nil {
-		cfg.Inputs = derived
+	derived, err := deriveInputs(cfg.Inputs, cfg.TmpDir, cfg.deriveSamtools())
+	if err != nil {
+		return nil, fmt.Errorf("deriving matrix inputs: %w", err)
 	}
+	cfg.Inputs = derived
 	for _, spec := range Matrix(cfg.Tier) {
 		rep.Cells = append(rep.Cells, runCell(cfg, spec))
 	}
@@ -152,20 +156,12 @@ func runCell(cfg Config, spec CellSpec) CellRecord {
 		res.Up = measToSide(*upMeas)
 	}
 
-	// PostNone (quickcheck): parity is "same exit verdict".
-	if spec.Post == PostNone {
-		ourOK := ourErr == nil
-		upOK := upErr == nil
-		if ourOK == upOK {
-			res.Parity = "PASS"
-			res.Note = fmt.Sprintf("both %s", verdictWord(ourOK))
-		} else {
-			res.Parity = "DIFF"
-			res.Note = fmt.Sprintf("exit verdict differs: ours_ok=%v upstream_ok=%v", ourOK, upOK)
-		}
+	// The matrix uses valid inputs. A shared failure is not a successful check.
+	if spec.Post == PostNone && (ourErr == nil) != (upErr == nil) {
+		res.Parity = "DIFF"
+		res.Note = fmt.Sprintf("exit verdict differs: ours_err=%v upstream_err=%v", ourErr, upErr)
 		return res
 	}
-
 	if ourErr != nil || upErr != nil {
 		res.Parity = "ERROR"
 		res.Note = fmt.Sprintf("execution failed: ours_err=%v upstream_err=%v", ourErr, upErr)
@@ -239,7 +235,7 @@ func runSide(cfg Config, spec CellSpec, bin string, upStub []string, perl, isUps
 		m, rerr := repeatRun(cfg.Reps, runBin, args, "", workDir, env, nil)
 		return sum, &m, rerr
 
-	case PostViewSAM, PostBgzipD, PostFile:
+	case PostViewSAM, PostBgzipD, PostFile, PostBAI:
 		// A StdoutView PostViewSAM cell (e.g. bedtag) writes its comparable BAM to
 		// STDOUT, not a file: the timed reps discard stdout, then one extra untimed
 		// rep captures stdout into a temp .bam that a resolved samtools re-decodes
@@ -270,6 +266,23 @@ func runSide(cfg Config, spec CellSpec, bin string, upStub []string, perl, isUps
 		if derr != nil {
 			return sum, &m, fmt.Errorf("post-processing %s output: %w", spec.Name, derr)
 		}
+		if len(spec.Additional) > 0 {
+			// Hash fixed-size file digests in order, preserving mate and shard boundaries.
+			h := sha256.New()
+			h.Write(s[:])
+			for _, name := range spec.Additional {
+				path := strings.ReplaceAll(name, phOut, outPath)
+				if spec.WorkDirOut {
+					path = filepath.Join(workDir, name)
+				}
+				part, err := decodeOutput(cfg, spec, bin, path)
+				if err != nil {
+					return sum, &m, fmt.Errorf("reading %s companion %s: %w", spec.Name, name, err)
+				}
+				h.Write(part[:])
+			}
+			copy(s[:], h.Sum(nil))
+		}
 		return s, &m, nil
 	}
 	return sum, nil, fmt.Errorf("unhandled post kind for %s", spec.Name)
@@ -281,31 +294,20 @@ func runSide(cfg Config, spec CellSpec, bin string, upStub []string, perl, isUps
 // (or work dir) is allocated per side so ours and upstream never clobber each
 // other.
 func buildSide(cfg Config, spec CellSpec, bin string, upStub []string, perl bool) (args []string, runBin, outPath, workDir string, cleanup func(), err error) {
-	var cleanups []func()
-	cleanup = func() {
-		for _, c := range cleanups {
-			c()
+	cleanup = func() {}
+	// Isolate every file-producing invocation, including unmeasured sidecars
+	// (e.g. fastp HTML and JSON), without creating a placeholder output file.
+	if spec.WorkDirOut || spec.WriteOut != "" {
+		d, e := os.MkdirTemp(cfg.TmpDir, "rb-out-*")
+		if e != nil {
+			return nil, "", "", "", cleanup, e
 		}
-	}
-
-	if spec.WorkDirOut {
-		d, derr := os.MkdirTemp(cfg.TmpDir, "rb-wd-*")
-		if derr != nil {
-			return nil, "", "", "", cleanup, derr
+		cleanup = func() { os.RemoveAll(d) }
+		if spec.WorkDirOut {
+			workDir = d
+		} else {
+			outPath = filepath.Join(d, "output"+spec.WriteOut)
 		}
-		workDir = d
-		cleanups = append(cleanups, func() { os.RemoveAll(d) })
-	} else if spec.WriteOut != "" {
-		f, ferr := os.CreateTemp(cfg.TmpDir, "rb-out-*"+spec.WriteOut)
-		if ferr != nil {
-			return nil, "", "", "", cleanup, ferr
-		}
-		outPath = f.Name()
-		f.Close()
-		// bgzip refuses to overwrite an existing file by default; remove the
-		// placeholder so the command can create it cleanly, and clean up after.
-		os.Remove(outPath)
-		cleanups = append(cleanups, func() { os.Remove(outPath) })
 	}
 
 	// Choose the cell's argv for this side.
@@ -314,6 +316,13 @@ func buildSide(cfg Config, spec CellSpec, bin string, upStub []string, perl bool
 		cellArgs = spec.UpArgs
 	}
 	subst := substituteArgs(cellArgs, cfg.Inputs, outPath, workDir)
+	if i := slices.Index(subst, phVCFRegion); i >= 0 {
+		region, e := firstVariantRegion(cfg.Inputs.VCF)
+		if e != nil {
+			return nil, "", "", "", cleanup, fmt.Errorf("choosing indexed VCF region: %w", e)
+		}
+		subst[i] = region
+	}
 	args = append(append([]string{}, upStub...), subst...)
 
 	runBin = bin
@@ -336,26 +345,44 @@ func decodeOutput(cfg Config, spec CellSpec, bin, file string) ([16]byte, error)
 		return decodeAlignment(cfg, spec, bin, file)
 	case PostBgzipD:
 		return decodeGzip(file)
+	case PostBAI:
+		up := cfg.resolver.upstreamBinary("samtools")
+		if up.Path == "" {
+			return [16]byte{}, fmt.Errorf("upstream samtools required for BAI validation")
+		}
+		info, err := os.Stat(file)
+		if err != nil {
+			return [16]byte{}, err
+		}
+		if info.Size() == 0 {
+			return [16]byte{}, fmt.Errorf("empty BAI %s", file)
+		}
+		return digestCommand(up.Path, []string{"idxstats", "-X", cfg.Inputs.BAM, file}, nil)
 	case PostFile:
 		return digestFile(file)
 	}
 	return [16]byte{}, fmt.Errorf("decodeOutput: unhandled post kind for %s", spec.Name)
 }
 
-// decodeAlignment runs `<bin> view -h <file>` (with -T ref for CRAM), streaming
-// its stdout through a provenance-filtering digester so two alignment files are
-// compared by their decoded records WITHOUT buffering the (potentially multi-GB)
-// decoded output. bin is the SAME binary that wrote the file (our samtools/
-// bcftools for our side, upstream for the other), so `view -h` decodes BAM,
-// CRAM and BCF alike.
+// decodeAlignment compares full records, using upstream bcftools for both BCF
+// files and the producing samtools for BAM and CRAM.
 func decodeAlignment(cfg Config, spec CellSpec, bin, file string) ([16]byte, error) {
 	args := []string{"view", "-h"}
+	if spec.Tool == "bcftools" {
+		// bcftools view -h emits only the header. Decode all records with the oracle.
+		bin = cfg.resolver.upstreamBinary("bcftools").Path
+		args = []string{"view"}
+	}
 	var env []string
 	if strings.HasSuffix(file, ".cram") || spec.NeedsCRAMEnv {
 		args = append(args, "-T", cfg.Inputs.Ref)
 		env = cramEnv(os.Environ())
 	}
 	args = append(args, file)
+	return digestCommand(bin, args, env)
+}
+
+func digestCommand(bin string, args, env []string) ([16]byte, error) {
 	dig := runner.NewStreamDigester()
 	if _, err := runOnce(bin, args, "", "", env, dig); err != nil {
 		return [16]byte{}, err
@@ -483,11 +510,22 @@ func digestReader(r io.Reader) ([16]byte, error) {
 	return dig.Sum(), nil
 }
 
-func verdictWord(ok bool) string {
-	if ok {
-		return "OK"
+// firstVariantRegion chooses an occupied locus even on contigs with nonnumeric names.
+func firstVariantRegion(path string) (string, error) {
+	f, err := iohelper.OpenReader(path)
+	if err != nil {
+		return "", err
 	}
-	return "FAIL"
+	defer f.Close()
+	r := vcf.NewReader(f)
+	if _, err := r.ReadHeader(); err != nil {
+		return "", err
+	}
+	v, err := r.Read()
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s:%d-%d", v.Chrom, v.Pos, v.Pos), nil
 }
 
 // cramEnv returns the child environment used for CRAM operations so a missing

@@ -16,10 +16,13 @@ and performance, and keeps a battery of **crafted-input correctness** suites
 
 ### Real-data parity + performance
 
+See [the command inventory and validation checklist](REALBENCH_COVERAGE.md)
+for the exact scope of a passing chr20 run.
+
 - **`realbench`** (`pipeline/realbench`, CLI `pipeline/cmd/realbench`) — the
   full-port real-data benchmark **and** parity harness. It drives our ports
-  against the upstream binaries over the **whole ported surface** (every
-  subcommand of samtools, bcftools, the ~41 bed\* tools, seqtk, fastp, sickle,
+  against upstream binaries with selected commands and flags from each CLI
+  (samtools, bcftools, the bed\* tools, seqtk, fastp, sickle,
   skewer, prinseq, vcftools, mosdepth, bgzip, tabix, htsfile) on a real GIAB
   HG002 / GRCh38 dataset, at three tiers (`chr20` | `exome` | `wgs`). Each cell
   reports **parity** (byte-exact after provenance-stripping; BGZF/BAM/CRAM

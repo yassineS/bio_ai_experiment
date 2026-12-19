@@ -49,7 +49,7 @@ const (
 //   - PostFile: the command writes a plain-text file at {out}; its bytes are
 //     read back and compared directly.
 //   - PostNone: the command's success (exit status) is the signal (quickcheck);
-//     parity is "same exit verdict", no output is compared.
+//     both invocations must succeed.
 //   - PostOursOnly: there is no comparable upstream pair; the cell runs ours
 //     only as a perf cell and records parity SKIP.
 type PostKind int
@@ -61,6 +61,7 @@ const (
 	PostBgzipD
 	PostFile
 	PostNone
+	PostBAI // Compare idxstats using the generated BAI and upstream samtools.
 	PostOursOnly
 )
 
@@ -112,6 +113,9 @@ type CellSpec struct {
 	// Compare, when WorkDirOut is set, names the output file (relative to the
 	// work dir) whose decoded bytes are compared; its decode follows Post.
 	Compare string
+	// Additional names companion outputs using the same decoding as the primary file.
+	// Paths are relative to the work directory or use the {out} placeholder.
+	Additional []string
 }
 
 // placeholders the Args may contain. {out}/{outdir} are per-side temp paths
@@ -120,6 +124,7 @@ const (
 	phBAM          = "{bam}"
 	phCRAM         = "{cram}"
 	phRef          = "{ref}"
+	phVCFRegion    = "{vcfregion}"
 	phFai          = "{fai}"
 	phVCF          = "{vcf}"
 	phFastq1       = "{fastq1}"
