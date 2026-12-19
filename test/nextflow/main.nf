@@ -487,6 +487,7 @@ process AGGREGATE {
         echo "| Tier | Cell | Tool | Parity | wall× | CPU× | RSS× |"
         echo "|------|------|------|--------|-------|------|------|"
         jq -r '
+            .tiers[] |
             (.tier // .Tier // "?") as \$t
             | (.cells // .Cells // [])[]
             | [ \$t,
@@ -498,13 +499,14 @@ process AGGREGATE {
                 ((.rss_x  // .RSSX  // .rss_ratio)  | if . == null then "—" else (.*100|round/100|tostring) end)
               ]
             | "| " + join(" | ") + " |"
-        ' realbench.*.json
+        ' realbench.summary.json
         echo
         echo "## Per-tier verdicts"
         echo
         echo "| Tier | Verdict | PASS | DIFF | SKIP | ERROR |"
         echo "|------|---------|------|------|------|-------|"
         jq -r '
+            .tiers[] |
             (.pass    // .Pass    // 0)    as \$p
             | (.diff    // .Diff    // .diverge // 0) as \$d
             | (.skip    // .Skip    // 0)  as \$s
@@ -512,7 +514,7 @@ process AGGREGATE {
             | (if (\$d + \$e) > 0 then "FAIL" elif \$p > 0 then "PASS" else "NO-DATA" end) as \$v
             | [ (.tier // .Tier // "?"), \$v, \$p, \$d, \$s, \$e ]
             | "| " + (map(tostring) | join(" | ")) + " |"
-        ' realbench.*.json
+        ' realbench.summary.json
     } > realbench.summary.md
     """
 }
