@@ -70,6 +70,9 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_bedcov", "bedcov -c -j", NeedBAM|NeedBED, "bedcov", "-c", "-j", phBED, phBAM),
 		stdout(t, "samtools_collate", "collate -O", NeedBAM, "collate", "-O", "--no-PG", "--output-fmt", "sam", "-n", "16", phBAM),
 		stdout(t, "samtools_reference", "reference -q", NeedBAM, "reference", "-q", phBAM),
+		stdout(t, "samtools_reference_cram", "reference -@2", NeedCRAM, "reference", "-@2", phCRAM),
+		{Tool: t, Name: "samtools_reference_site", Subcommand: "reference -r at first variant", Need: NeedBAM | NeedVCF, Post: PostFile, WriteOut: ".fa",
+			OurArgs: []string{"reference", "-r", phVCFRegion, "-o", phOut, phBAM}},
 
 		// reporting / streaming-text.
 		stdout(t, "samtools_flagstat_json", "flagstat JSON", NeedBAM, "flagstat", "-@", "3", "-O", "json", phBAM),

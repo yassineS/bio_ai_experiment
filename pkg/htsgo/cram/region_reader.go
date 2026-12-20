@@ -105,12 +105,23 @@ func (rg *RegionReader) Close() error {
 // mate-placed read is included at its recorded POS (as upstream's coordinate
 // iterator does); only a truly unplaced read (no reference name) is excluded.
 func (rg *RegionReader) Query(reg region.ResolvedRegion) ([]*sam.Record, error) {
+	var out []*sam.Record
+	err := rg.ForEach(reg, func(rec *sam.Record) error {
+		out = append(out, rec)
+		return nil
+	})
+	return out, err
+}
+
+// ForEach visits overlapping records in file order, decoding one container
+// at a time. A visitor error stops the query immediately and is returned
+// unchanged. Unlike Query, ForEach need not retain the full interval in memory.
+func (rg *RegionReader) ForEach(reg region.ResolvedRegion, visit func(*sam.Record) error) error {
 	hits := rg.idx.QueryRegion(reg)
 	if len(hits) == 0 {
-		return nil, nil
+		return nil
 	}
 	regionName := rg.rr.refNameForRegion(reg.RefID)
-	var out []*sam.Record
 	var lastOffset int64 = -1
 	for _, e := range hits {
 		// QueryRegion returns entries sorted by container offset; a single
@@ -122,19 +133,21 @@ func (rg *RegionReader) Query(reg region.ResolvedRegion) ([]*sam.Record, error) 
 		lastOffset = e.ContainerOffset
 		c, err := rg.readContainerAt(e.ContainerOffset)
 		if err != nil {
-			return out, err
+			return err
 		}
 		var recs []*sam.Record
 		if err := rg.rr.decodeContainerInto(c, &recs); err != nil {
-			return out, err
+			return err
 		}
 		for _, rec := range recs {
 			if regionOverlap(rec, reg, regionName) {
-				out = append(out, rec)
+				if err := visit(rec); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // readContainerAt seeks rs to off and reads the single container that begins

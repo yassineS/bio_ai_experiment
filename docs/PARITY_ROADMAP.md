@@ -3132,7 +3132,9 @@ spellings. This counts explicit tokens in templates and misses bundled
 short flags. It does not verify that an option is effective. Coverage of
 format options, option combinations and error paths remains incomplete.
 The matrix exercises each listed spelling for `head`, `samples`, `faidx`,
-`fqidx`, `index`, `idxstats`, `flagstat`, `quickcheck`, `dict` and `cram-size`.
+`fqidx`, `index`, `idxstats`, `flagstat`, `quickcheck`, `dict`, `cram-size`
+and `reference`. The reference cases include extracting embedded slices
+and checking failure statuses for missing slices and unknown contigs.
 The chr20 index cases compare the full BAI, decoded
 CSI and CRAI payloads in addition to querying the generated BAI. Use
 `realbench -run '^samtools/samtools_index($|_)'` to select them.

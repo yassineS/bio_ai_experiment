@@ -2,11 +2,11 @@ package samtools
 
 import (
 	"bytes"
-	"fmt"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -38,6 +38,31 @@ r4	4	*	0	0	*	*	0	0	TTA	III
 		}
 		return out
 	}
+	check := func(t *testing.T, input string, o ReferenceOptions) {
+		t.Helper()
+		args := []string{"reference", "-q"}
+		if o.Embedded {
+			args = append(args, "-e")
+		}
+		if o.Region != "" {
+			args = append(args, "-r", o.Region)
+		}
+		want := runOracle(t, append(args, input)...)
+		var got bytes.Buffer
+		o.Quiet = true
+		if err := Reference(input, &got, io.Discard, o); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got.Bytes(), want) {
+			t.Errorf("%v: got %q, want %q", args, got.Bytes(), want)
+		}
+	}
+	bam := filepath.Join(dir, "reads.bam")
+	runOracle(t, "view", "-b", "-o", bam, alignments)
+	runOracle(t, "index", bam)
+	for _, spec := range []string{".", "*", "chr1:1-2", "chr1:1-4"} {
+		check(t, bam, ReferenceOptions{Region: spec})
+	}
 	runOracle(t, "faidx", fasta)
 	for _, version := range []string{"2.1", "3.0", "3.1"} {
 		t.Run(version, func(t *testing.T) {
@@ -46,44 +71,26 @@ r4	4	*	0	0	*	*	0	0	TTA	III
 				"--output-fmt-option", "embed_ref=1", "--output-fmt-option", "seqs_per_slice=1",
 				"--output-fmt-option", "slices_per_container=2", "-o", input, alignments)
 			runOracle(t, "index", input)
-			for _, spec := range []string{"", "chr1:4-16", "chr1:7-12", "chr1:1-2", "chr1:17-19", "chr1:10-30", "chr1:4", "chr2", "chr3:1-2", "chr3:2-3"} {
+			// The MD iterator filters individual records, while -e uses the
+			// embedded slice bounds. Exercise both against the same CRAI.
+			for _, spec := range []string{"", ".", "*", "chr1:4-16", "chr1:7-12", "chr1:1-2", "chr1:17-19", "chr1:10-30", "chr1:4", "chr2", "chr3:1-2", "chr3:2-3"} {
 				t.Run(spec, func(t *testing.T) {
-					args := []string{"reference", "-e", "-q"}
-					if spec != "" {
-						args = append(args, "-r", spec)
-					}
-					want := runOracle(t, append(args, input)...)
-					var got bytes.Buffer
-					err := embeddedReference(input, spec, func(_ int, name string, bases []byte) error {
-						_, err := fmt.Fprintf(&got, ">%s\n%s\n", name, bases)
-						return err
-					})
-					if err != nil {
-						t.Fatal(err)
-					}
-					if !bytes.Equal(got.Bytes(), want) {
-						t.Fatalf("got %q, want %q", got.Bytes(), want)
-					}
+					check(t, input, ReferenceOptions{Region: spec, Embedded: true})
+					check(t, input+"##idx##"+input+".crai", ReferenceOptions{Region: spec})
 				})
 			}
-			emitted := false
-			if err := embeddedReference(input, "chr1:30-32", func(_ int, name string, bases []byte) error {
-				emitted = true
-				if name != "chr1:30-32" || len(bases) != 0 {
-					t.Fatalf("got %q %q for out-of-bounds region", name, bases)
-				}
-				return nil
-			}); err != nil {
+			var got bytes.Buffer
+			if err := Reference(input, &got, io.Discard, ReferenceOptions{Embedded: true, Region: "chr1:30-32"}); err != nil {
 				t.Fatal(err)
 			}
-			if !emitted {
-				t.Fatal("out-of-bounds region did not emit a header")
+			if got.String() != ">chr1:30-32\n" {
+				t.Fatalf("out-of-bounds region: got %q", got.String())
 			}
 		})
 	}
 	withoutRef := filepath.Join(dir, "no-ref.cram")
 	runOracle(t, "view", "-C", "--output-fmt-option", "no_ref=1", "-o", withoutRef, alignments)
-	if err := embeddedReference(withoutRef, "", func(_ int, _ string, _ []byte) error { return nil }); err == nil || !strings.Contains(err.Error(), "without embedded reference") {
+	if err := Reference(withoutRef, io.Discard, io.Discard, ReferenceOptions{Embedded: true}); !errors.Is(err, ErrReferenceNoEmbedded) {
 		t.Fatalf("CRAM without embedded reference returned %v", err)
 	}
 }

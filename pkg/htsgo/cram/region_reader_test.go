@@ -1,6 +1,7 @@
 package cram
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -148,6 +149,20 @@ func TestRegionReaderMatchesOracle(t *testing.T) {
 			}
 			if len(resolved) != 1 {
 				t.Fatalf("region %q resolved to %d regions, want 1", spec, len(resolved))
+			}
+			if spec == "17" {
+				stop := errors.New("stop visiting")
+				seen := 0
+				err := rg.ForEach(resolved[0], func(rec *sam.Record) error {
+					seen++
+					if rec.QName != oracleRecs[0].QName {
+						t.Errorf("first record %s, want %s", rec.QName, oracleRecs[0].QName)
+					}
+					return stop
+				})
+				if err != stop || seen != 1 {
+					t.Fatalf("ForEach visited %d records, error %v", seen, err)
+				}
 			}
 			got, err := rg.Query(resolved[0])
 			if err != nil {

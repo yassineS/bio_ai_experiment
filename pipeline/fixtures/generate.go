@@ -187,6 +187,20 @@ func Generate(opt Options) (*Manifest, error) {
 	_ = m.recordFile("cram", cramPath, false)
 	_ = m.recordFile("cram_crai", cramPath+".crai", false)
 
+	// Use separate slices to check reference extraction across boundaries.
+	embedded := filepath.Join(dir, "reads.embedded.cram")
+	if err := run(samtools, "view", "-C", "-T", fastaPath, "--output-fmt-option", "embed_ref=1", "--output-fmt-option", "seqs_per_slice=1000", "-o", embedded, bamPath); err != nil {
+		return nil, fmt.Errorf("embed CRAM reference: %w", err)
+	}
+	if err := run(samtools, "index", embedded); err != nil {
+		return nil, fmt.Errorf("index embedded CRAM: %w", err)
+	}
+	for key, path := range map[string]string{"embedded_cram": embedded, "embedded_crai": embedded + ".crai"} {
+		if err := m.recordFile(key, path, false); err != nil {
+			return nil, err
+		}
+	}
+
 	// --- VCF: plain + bgzipped + tabixed ---
 	vcfPath := filepath.Join(dir, "variants.vcf")
 	if err := writeVCF(vcfPath, contigs, p, rng); err != nil {

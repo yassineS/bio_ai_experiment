@@ -129,6 +129,24 @@ func init() {
 	}
 	Register(mkSam("reference", "reference_md", InputCRAM, ByteExact, "-q", "-@2", "{cram}"))
 	Register(mkSam("reference", "reference_region", InputCRAM, ByteExact, "--quiet", "--region", "chr1:10-850", "{cram}"))
+	Register(mkSam("reference", "reference_embedded", InputCRAM, ByteExact, "--embedded", "--threads", "2", "{embedded_cram}"))
+	Register(mkSam("reference", "reference_embedded_region", InputCRAM, ByteExact, "-e", "-q", "-r", "chr2:1500-100500", "{embedded_cram}"))
+	refOut := mkSam("reference", "reference_file", InputBAM, DirContents, "-@", "2", "-o", "{out}.fa", "-r", "chr1:1-1000", "--verbosity", "0", "--write-index", "{bam}")
+	refOut.OutputFiles = []string{".fa"}
+	Register(refOut)
+	embedOut := mkSam("reference", "reference_embedded_file", InputCRAM, DirContents, "-eq", "--output", "{out}.fa", "{embedded_cram}")
+	embedOut.OutputFiles = []string{".fa"}
+	Register(embedOut)
+	missingEmbed := mkSam("reference", "reference_missing_embedded", InputCRAM, ByteExact, "-e", "{cram}")
+	missingEmbed.ExpectedExit = 255
+	Register(missingEmbed)
+	unknownRegion := mkSam("reference", "reference_unknown_contig", InputBAM, ByteExact, "-r", "missing_contig", "{bam}")
+	unknownRegion.ExpectedExit = 255
+	Register(unknownRegion)
+	Register(mkSam("reference", "reference_all_targets", InputBAM, ByteExact, "-r", ".", "{bam}"))
+	Register(mkSam("reference", "reference_unplaced_bam", InputBAM, ByteExact, "-r", "*", "{bam}"))
+	Register(mkSam("reference", "reference_unplaced_cram", InputCRAM, ByteExact, "-r", "*", "{cram}"))
+	Register(mkSam("reference", "reference_embedded_all", InputCRAM, ByteExact, "-e", "-r", ".", "{embedded_cram}"))
 	Register(mkSam("collate", "collate_standard", InputBAM, BAMDecoded, "-O", "--no-PG", "-n", "4", "-@2", "{bam}"))
 	Register(mkSam("collate", "collate_text", InputCRAM, ByteExact, "-O", "--no-PG", "--output-fmt", "sam", "--reference", "{fasta}", "-n", "7", "{cram}"))
 	Register(mkSam("reset", "reset_plain", InputBAM, ByteExact, "--no-PG", "{bam}"))

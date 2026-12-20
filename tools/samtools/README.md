@@ -77,7 +77,8 @@ keeps primary mate reads and uses a circular buffer sized by `-r`.
 Reconstruct FASTA from aligned sequences and MD tags. Use `-e` for
 embedded CRAM reference slices. An indexed `-r` query restricts output
 to a region, with `N` for uncovered positions. Use `-q` to suppress
-coverage summaries.
+coverage summaries. Use `-o FILE` to save FASTA, or omit it to write
+to stdout. As in samtools 1.25, `-o -` creates a file named `-`.
 
 ### `samtools cram-size`
 

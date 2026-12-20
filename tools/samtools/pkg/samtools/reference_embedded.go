@@ -2,21 +2,18 @@ package samtools
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/cram"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/hfile"
-	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/region"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
 )
 
-func embeddedReference(path, spec string, emit func(tid int, name string, bases []byte) error) error {
-	input, indexPath, explicitIndex := strings.Cut(path, "##idx##")
+func embeddedReference(path string, o ReferenceOptions, diag io.Writer, emit func(tid int, name string, bases []byte) error) error {
+	input, _, _ := strings.Cut(path, "##idx##")
 	var stream io.Reader = os.Stdin
 	if input != "-" {
 		f, err := hfile.OpenSeekable(input)
@@ -28,86 +25,48 @@ func embeddedReference(path, spec string, emit func(tid int, name string, bases 
 	}
 	reader, err := cram.NewReader(stream)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrReferenceFormat, err)
 	}
 	header, err := reader.ReadSAMHeader()
 	if err != nil {
 		return err
 	}
-	if spec == "" {
+	if !o.RegionSet && o.Region == "" {
 		return extractEmbeddedReference(reader, header, -1, 0, 0, "", emit)
 	}
 
-	if !explicitIndex {
-		indexPath = input + ".crai"
-	}
-	index, err := loadEmbeddedReferenceIndex(indexPath)
-	if ext := filepath.Ext(input); errors.Is(err, os.ErrNotExist) && !explicitIndex && ext != "" {
-		index, err = loadEmbeddedReferenceIndex(strings.TrimSuffix(input, ext) + ".crai")
-	}
+	index, err := loadReferenceIndex(path, true, diag)
 	if err != nil {
-		return fmt.Errorf("failed to load the index: %w", err)
+		return err
 	}
-	reg := region.Region{Chrom: spec, Beg: 1}
-	id := header.RefIndex(spec)
-	if id < 0 {
-		reg, err = region.ParseRegion(spec)
-		if err != nil {
-			return fmt.Errorf("failed to parse region %q: %w", spec, err)
-		}
-		id = header.RefIndex(reg.Chrom)
-		if id < 0 {
-			return fmt.Errorf("failed to parse region %q: unknown reference %q", spec, reg.Chrom)
-		}
+	if o.Region == "." || o.Region == "*" {
+		return index.emitSpecial(header, o, emit)
 	}
-	ref := header.Refs[id]
-	length := int(ref.Length)
-	if length <= 0 {
-		return fmt.Errorf("invalid length %d for reference %q", length, ref.Name)
+	reg, err := referenceRegion(header, o.Region, diag)
+	if err != nil {
+		return err
 	}
-	end := reg.End
-	if end == 0 {
-		end = length
-	}
-	beg := min(reg.Beg-1, length)
-	name := ref.Name
-	if reg.Beg > 1 || end < length {
-		name = fmt.Sprintf("%s:%d-%d", name, reg.Beg, end)
-	}
+	id := reg.RefID
 
 	// Seek to the container of the first slice reaching the start coordinate.
 	// When the query follows all slices, htslib starts at the last slice.
 	var offset int64 = -1
-	for _, entry := range index.Entries {
+	for _, entry := range index.crai.Entries {
 		if int(entry.RefID) != id {
 			continue
 		}
 		offset = entry.ContainerOffset
-		if int64(entry.AlignmentStart)+int64(max(1, entry.AlignmentSpan))-1 >= int64(reg.Beg) {
+		if int64(entry.AlignmentStart)+int64(max(1, entry.AlignmentSpan))-1 >= int64(reg.Region.Beg) {
 			break
 		}
 	}
 	if offset < 0 {
-		if reg.Beg == 1 {
-			name = ref.Name
-		}
-		return emit(id, name, bytes.Repeat([]byte{'N'}, min(length, end)-beg))
+		return emit(id, referenceName(header, reg, false), bytes.Repeat([]byte{'N'}, reg.End0-reg.Beg0))
 	}
 	if err := reader.SeekContainer(offset); err != nil {
 		return err
 	}
-	return extractEmbeddedReference(reader, header, id, beg, min(length, end), name, emit)
-}
-
-func loadEmbeddedReferenceIndex(path string) (*cram.CRAIIndex, error) {
-	data, err := hfile.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	if bytes.HasPrefix(data, []byte{0x1f, 0x8b}) {
-		return cram.ReadCRAI(bytes.NewReader(data))
-	}
-	return cram.ReadCRAIText(bytes.NewReader(data))
+	return extractEmbeddedReference(reader, header, id, reg.Beg0, reg.End0, referenceName(header, reg, true), emit)
 }
 
 func extractEmbeddedReference(reader *cram.Reader, header *sam.Header, target, beg, end int, name string, emit func(int, string, []byte) error) error {
@@ -136,7 +95,7 @@ containers:
 				break containers
 			}
 			if id != -1 && slice.Header.EmbeddedRefID < 0 {
-				return fmt.Errorf("CRAM file has slice without embedded reference")
+				return ErrReferenceNoEmbedded
 			}
 			if id != current {
 				if target < 0 && current >= 0 {
