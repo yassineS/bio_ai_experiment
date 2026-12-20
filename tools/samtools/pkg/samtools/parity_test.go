@@ -474,9 +474,10 @@ func TestParity_Index_T02_CSIOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bam.ReadCSI: %v", err)
 	}
-	if csi.CSI.MinShift != bam.DefaultCSIMinShift || csi.CSI.Depth != bam.DefaultCSIDepth {
+	// The short references in basic.sam fit in a single root bin.
+	if csi.CSI.MinShift != bam.DefaultCSIMinShift || csi.CSI.Depth != 0 {
 		t.Errorf("CSI params: got min_shift=%d depth=%d, want %d %d",
-			csi.CSI.MinShift, csi.CSI.Depth, bam.DefaultCSIMinShift, bam.DefaultCSIDepth)
+			csi.CSI.MinShift, csi.CSI.Depth, bam.DefaultCSIMinShift, 0)
 	}
 }
 
@@ -1247,7 +1248,14 @@ func TestParity_Quickcheck_T03_EmptyFile(t *testing.T) {
 
 // idxstats.t01 — basic.sam → BAI → 3 rows (chr1, chr2, *).
 func TestParity_Idxstats_T01_Basic(t *testing.T) {
-	bamBytes := localSAMToBAM(t, string(readParity(t, "basic.sam")))
+	// basic.sam contains an unplaced read before the final mapped reads.
+	in := openParity(t, "basic.sam")
+	defer in.Close()
+	var sorted bytes.Buffer
+	if err := Sort(in, &sorted, SortOptions{Order: SortCoordinate, OutputBAM: true}); err != nil {
+		t.Fatal(err)
+	}
+	bamBytes := sorted.Bytes()
 	dir := t.TempDir()
 	bamPath := filepath.Join(dir, "in.bam")
 	if err := os.WriteFile(bamPath, bamBytes, 0o644); err != nil {

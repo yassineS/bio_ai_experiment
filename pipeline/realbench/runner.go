@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -25,6 +26,7 @@ type Config struct {
 	TmpDir   string
 	Verbose  bool
 	resolver *BinResolver
+	cells    []CellSpec
 }
 
 // ResolveInputs builds an Inputs from the raw CLI paths, absolutising each.
@@ -48,6 +50,28 @@ func WithResolver(cfg Config, r *BinResolver) Config {
 	return cfg
 }
 
+// WithFilter selects the matrix cells whose tool/name matches pattern. An
+// empty pattern selects the full matrix. Invalid or unmatched patterns error.
+func WithFilter(cfg Config, pattern string) (Config, error) {
+	cfg.cells = nil
+	if pattern == "" {
+		return cfg, nil
+	}
+	filter, err := regexp.Compile(pattern)
+	if err != nil {
+		return cfg, fmt.Errorf("invalid -run expression: %w", err)
+	}
+	for _, spec := range Matrix(cfg.Tier) {
+		if filter.MatchString(spec.Tool + "/" + spec.Name) {
+			cfg.cells = append(cfg.cells, spec)
+		}
+	}
+	if len(cfg.cells) == 0 {
+		return cfg, fmt.Errorf("-run %q matched no cells", pattern)
+	}
+	return cfg, nil
+}
+
 // deriveSamtools resolves the samtools binary used for the prerequisite BAM
 // transforms (name-collate / fixmate-ready) in deriveInputs. It prefers the
 // UPSTREAM samtools (the oracle the derived inputs feed) so the transform can't
@@ -64,7 +88,7 @@ func (cfg Config) deriveSamtools() string {
 	return cfg.resolver.ourBinary("samtools")
 }
 
-// Run executes the whole matrix for the configured tier and returns the report.
+// Run executes the selected matrix cells for the configured tier and returns the report.
 // It never returns an error for an individual cell (those become
 // PASS/DIFF/SKIP/ERROR rows); it only errors on a setup problem that prevents
 // producing a report at all.
@@ -81,12 +105,28 @@ func Run(cfg Config) (*Report, error) {
 	// the raw input run against an honest one. The BAM transforms are produced
 	// ONCE with a resolved samtools (upstream preferred, else ours) and fed to
 	// BOTH sides identically, keeping the comparison fair.
-	derived, err := deriveInputs(cfg.Inputs, cfg.TmpDir, cfg.deriveSamtools())
+	cells := cfg.cells
+	var derived Inputs
+	var err error
+	if cells == nil {
+		cells = Matrix(cfg.Tier)
+		derived, err = deriveInputs(cfg.Inputs, cfg.TmpDir, cfg.deriveSamtools())
+	} else {
+		var needs InputKind
+		for _, spec := range cells {
+			needs |= spec.Need
+		}
+		var samtoolsBin string
+		if cfg.Inputs.BAM != "" && needs&bamDerivations != 0 {
+			samtoolsBin = cfg.deriveSamtools()
+		}
+		derived, err = deriveInputsForNeeds(cfg.Inputs, cfg.TmpDir, samtoolsBin, needs)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("deriving matrix inputs: %w", err)
 	}
 	cfg.Inputs = derived
-	for _, spec := range Matrix(cfg.Tier) {
+	for _, spec := range cells {
 		rep.Cells = append(rep.Cells, runCell(cfg, spec))
 	}
 	rep.finalize()
@@ -235,7 +275,7 @@ func runSide(cfg Config, spec CellSpec, bin string, upStub []string, perl, isUps
 		m, rerr := repeatRun(cfg.Reps, runBin, args, "", workDir, env, nil)
 		return sum, &m, rerr
 
-	case PostViewSAM, PostBgzipD, PostFile, PostBAI:
+	case PostViewSAM, PostBgzipD, PostFile, PostBAI, PostAlignmentIndex:
 		// A StdoutView PostViewSAM cell (e.g. bedtag) writes its comparable BAM to
 		// STDOUT, not a file: the timed reps discard stdout, then one extra untimed
 		// rep captures stdout into a temp .bam that a resolved samtools re-decodes
@@ -345,6 +385,13 @@ func decodeOutput(cfg Config, spec CellSpec, bin, file string) ([16]byte, error)
 		return decodeAlignment(cfg, spec, bin, file)
 	case PostBgzipD:
 		return decodeGzip(file)
+	case PostAlignmentIndex:
+		data, err := runner.ReadAlignmentIndex(file)
+		if err != nil {
+			return [16]byte{}, err
+		}
+		hash := sha256.Sum256(data)
+		return [16]byte(hash[:16]), nil
 	case PostBAI:
 		up := cfg.resolver.upstreamBinary("samtools")
 		if up.Path == "" {

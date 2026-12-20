@@ -104,3 +104,40 @@ func TestSAMReaderBadFlag(t *testing.T) {
 		t.Error("expected error for bad FLAG")
 	}
 }
+
+func TestSAMReaderFlagBases(t *testing.T) {
+	for _, tc := range []struct {
+		flag string
+		want uint16
+		fail bool
+	}{
+		{flag: "10", want: 10},
+		{flag: "012", want: 10},
+		{flag: "0x10", want: 16},
+		{flag: "0X4", want: 4},
+		{flag: "09", fail: true},
+		{flag: "0b100", fail: true},
+		{flag: "0x10000", fail: true},
+	} {
+		t.Run(tc.flag, func(t *testing.T) {
+			input := "@SQ\tSN:chr1\tLN:1000\nread\t" + tc.flag + "\tchr1\t1\t60\t1M\t*\t0\t0\tA\tI\n"
+			r, err := NewSAMReader(strings.NewReader(input))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := r.Read()
+			if tc.fail {
+				if err == nil {
+					t.Fatal("accepted invalid FLAG")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec.Flag != tc.want {
+				t.Errorf("FLAG = %d, want %d", rec.Flag, tc.want)
+			}
+		})
+	}
+}

@@ -79,6 +79,10 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_fastq", "fastq", NeedBAM, "fastq", phBAM),
 
 		// Keep the staged index intact and validate each generated BAI independently.
+		{Tool: t, Name: "samtools_index_bai", Subcommand: "index -b", Need: NeedBAM, Post: PostAlignmentIndex, OurArgs: []string{"index", "-b", phBAM, phOut}, WriteOut: ".bai"},
+		{Tool: t, Name: "samtools_index_csi", Subcommand: "index -c -@", Need: NeedBAM, Post: PostAlignmentIndex, OurArgs: []string{"index", "-c", "-@", "3", "-o", phOut, phBAM}, WriteOut: ".csi"},
+		{Tool: t, Name: "samtools_index_shift", Subcommand: "index --min-shift", Need: NeedBAM, Post: PostAlignmentIndex, OurArgs: []string{"index", "--min-shift", "12", "--threads", "2", "--output", phOut, phBAM}, WriteOut: ".csi"},
+		{Tool: t, Name: "samtools_index_crai", Subcommand: "index CRAM", Need: NeedCRAM, Post: PostAlignmentIndex, OurArgs: []string{"index", "-o", phOut, phCRAM}, WriteOut: ".crai"},
 		{Tool: t, Name: "samtools_index", Subcommand: "index", Need: NeedBAM, Post: PostBAI, OurArgs: []string{"index", "-o", phOut, phBAM}, WriteOut: ".bai"},
 
 		// markdup / fixmate / calmd — record-rewriting filters (re-decoded).

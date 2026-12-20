@@ -5,6 +5,29 @@ package matrix
 // decoder for BAM output so compression choices do not affect the result.
 
 func init() {
+	for _, tc := range []struct {
+		name, suffix string
+		args         []string
+	}{
+		{"default", ".bam.bai", nil},
+		{"shift", ".bam.csi", []string{"--bai", "-m", "10", "-@", "2"}},
+		{"root", ".bam.csi", []string{"--min-shift", "20"}},
+		{"last_bai", ".bam.bai", []string{"--csi", "-b"}},
+		{"zero", ".bam.bai", []string{"-c", "-m0"}},
+	} {
+		e := mkSam("index", "index_"+tc.name, InputBAM, AlignmentIndex, append(tc.args, "{out}.bam")...)
+		e.CopyToOut = map[string]string{"bam": ".bam"}
+		e.OutputFiles = []string{tc.suffix}
+		Register(e)
+	}
+	batch := mkSam("index", "index_multi", InputBAM, AlignmentIndex, "-M", "-c", "--threads", "3", "{out}.bam", "{out}.cram")
+	batch.CopyToOut = map[string]string{"bam": ".bam", "cram": ".cram"}
+	batch.OutputFiles = []string{".bam.csi", ".cram.crai"}
+	Register(batch)
+	explicit := mkSam("index", "index_custom", InputBAM, AlignmentIndex, "--output", "{out}.custom.csi", "--csi", "{bam}")
+	explicit.OutputFiles = []string{".custom.csi"}
+	Register(explicit)
+
 	// Check compressed payloads after decoding and their uncompressed
 	// sequence offsets. The CLI tests also seek via each .gzi sidecar.
 	extracted := mkSam("faidx", "faidx_compressed", InputFASTA, ByteExact, "--output", "{out}.fa.gz", "--write-index", "--output-fmt-option", "level=1", "--threads", "2", "--length", "41", "--region-file", "{fa_regions}", "--reverse-complement", "--mark-strand", "sign", "--continue", "{fasta}", "chr3:12-90001")

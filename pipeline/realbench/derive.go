@@ -12,6 +12,12 @@ import (
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/iohelper"
 )
 
+const (
+	bamDerivations = NeedNameSortBAM | NeedFixmateBAM
+	bedDerivations = NeedBED4 | NeedBedGraph | NeedWindow | NeedBEDPE
+	allDerivations = bamDerivations | bedDerivations | NeedFastqPlain | NeedSampleRename | NeedNormGFF
+)
+
 // deriveInputs synthesises the extra bed* inputs that a plain BED3 (the NIST
 // high-confidence intervals) cannot satisfy, and returns a copy of in with the
 // derived paths filled. The synthetics are written into dir (the run's scratch
@@ -44,12 +50,16 @@ import (
 // synthesis errors are returned so the caller can surface them; the BAM
 // transforms are best-effort (a failure leaves the derived path empty).
 func deriveInputs(in Inputs, dir, samtoolsBin string) (Inputs, error) {
+	return deriveInputsForNeeds(in, dir, samtoolsBin, allDerivations)
+}
+
+func deriveInputsForNeeds(in Inputs, dir, samtoolsBin string, needs InputKind) (Inputs, error) {
 	// Plain-FASTQ derivation: decompress Fastq1 into the scratch dir so the
 	// prinseq cells (both ours and upstream) read a plain FASTQ. prinseq-lite.pl
 	// 0.20.4 cannot read gzip, so feeding it the bgzipped R1 yields no output on
 	// either side. This is independent of the BED synthesis below; a failure is
 	// non-fatal (the dependent cells SKIP because FastqPlain stays empty).
-	if in.Fastq1 != "" {
+	if needs&NeedFastqPlain != 0 && in.Fastq1 != "" {
 		plain := filepath.Join(dir, "derived.plain.fastq")
 		if err := decompressFastq(in.Fastq1, plain); err == nil {
 			in.FastqPlain = plain
@@ -61,19 +71,23 @@ func deriveInputs(in Inputs, dir, samtoolsBin string) (Inputs, error) {
 	// path empty and the dependent cell SKIPs rather than aborting the run. The
 	// SAME derived file feeds both ours and upstream, so the comparison is fair.
 	if in.BAM != "" && samtoolsBin != "" {
-		nameBAM := filepath.Join(dir, "derived.namecollated.bam")
-		if err := deriveNameCollatedBAM(samtoolsBin, in.BAM, nameBAM, dir); err == nil {
-			in.NameBAM = nameBAM
+		if needs&NeedNameSortBAM != 0 {
+			nameBAM := filepath.Join(dir, "derived.namecollated.bam")
+			if err := deriveNameCollatedBAM(samtoolsBin, in.BAM, nameBAM, dir); err == nil {
+				in.NameBAM = nameBAM
+			}
 		}
-		fixmateBAM := filepath.Join(dir, "derived.fixmate.bam")
-		if err := deriveMarkdupReadyBAM(samtoolsBin, in.BAM, fixmateBAM, dir); err == nil {
-			in.FixmateBAM = fixmateBAM
+		if needs&NeedFixmateBAM != 0 {
+			fixmateBAM := filepath.Join(dir, "derived.fixmate.bam")
+			if err := deriveMarkdupReadyBAM(samtoolsBin, in.BAM, fixmateBAM, dir); err == nil {
+				in.FixmateBAM = fixmateBAM
+			}
 		}
 	}
 
 	// One-line sample-rename map for `bcftools reheader -s`. Deterministic and
 	// independent of the BED synthesis below; only needs a VCF to be relevant.
-	if in.VCF != "" {
+	if needs&NeedSampleRename != 0 && in.VCF != "" {
 		rename := filepath.Join(dir, "derived.rename.txt")
 		if err := os.WriteFile(rename, []byte("RB_SAMPLE\n"), 0o644); err == nil {
 			in.SampleRename = rename
@@ -85,14 +99,14 @@ func deriveInputs(in Inputs, dir, samtoolsBin string) (Inputs, error) {
 	// same plain-text normalised GFF feeds both ours and upstream so the csq
 	// cell is a fair byte-exact parity comparison. Best-effort: a failure
 	// leaves NormGFF empty and the csq cell SKIPs (NeedNormGFF).
-	if in.GFF != "" {
+	if needs&NeedNormGFF != 0 && in.GFF != "" {
 		normGFF := filepath.Join(dir, "derived.csqnorm.gff")
 		if err := normaliseGFFForCsq(in.GFF, normGFF); err == nil {
 			in.NormGFF = normGFF
 		}
 	}
 
-	if in.BED == "" {
+	if needs&bedDerivations == 0 || in.BED == "" {
 		return in, nil
 	}
 	recs, err := readBED3(in.BED)
@@ -103,29 +117,26 @@ func deriveInputs(in Inputs, dir, samtoolsBin string) (Inputs, error) {
 		return in, nil
 	}
 
-	bed4 := filepath.Join(dir, "derived.bed4")
-	if err := writeBED4(bed4, recs); err != nil {
-		return in, err
+	for _, shape := range []struct {
+		kind  InputKind
+		name  string
+		path  *string
+		write func(string, []bedRec) error
+	}{
+		{NeedBED4, "derived.bed4", &in.BED4, writeBED4},
+		{NeedBedGraph, "derived.bedgraph", &in.BedGraph, writeBedGraph},
+		{NeedWindow, "derived.window.bed", &in.Window, writeWindow},
+		{NeedBEDPE, "derived.bedpe", &in.BEDPE, writeBEDPE},
+	} {
+		if needs&shape.kind == 0 {
+			continue
+		}
+		path := filepath.Join(dir, shape.name)
+		if err := shape.write(path, recs); err != nil {
+			return in, err
+		}
+		*shape.path = path
 	}
-	in.BED4 = bed4
-
-	bedgraph := filepath.Join(dir, "derived.bedgraph")
-	if err := writeBedGraph(bedgraph, recs); err != nil {
-		return in, err
-	}
-	in.BedGraph = bedgraph
-
-	win := filepath.Join(dir, "derived.window.bed")
-	if err := writeWindow(win, recs); err != nil {
-		return in, err
-	}
-	in.Window = win
-
-	bedpe := filepath.Join(dir, "derived.bedpe")
-	if err := writeBEDPE(bedpe, recs); err != nil {
-		return in, err
-	}
-	in.BEDPE = bedpe
 
 	return in, nil
 }

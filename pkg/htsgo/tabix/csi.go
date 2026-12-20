@@ -182,7 +182,13 @@ func (c *CSI) AddRecord(refID int, beg, end int64, vbeg, vend VOffset) {
 
 // Write serialises c to w using the CSI binary layout. The output is little-
 // endian and matches htslib byte ordering.
-func (c *CSI) Write(w io.Writer) error {
+func (c *CSI) Write(w io.Writer) error { return c.write(w, true) }
+
+// WriteInBinOrder preserves the bin sequence produced by OrderBins for
+// alignment indexes, including the position of each metadata bin.
+func (c *CSI) WriteInBinOrder(w io.Writer) error { return c.write(w, false) }
+
+func (c *CSI) write(w io.Writer, sorted bool) error {
 	bw := bufio.NewWriter(w)
 	if _, err := bw.Write(CSIMagic[:]); err != nil {
 		return err
@@ -206,7 +212,9 @@ func (c *CSI) Write(w io.Writer) error {
 	}
 	for i := range c.Refs {
 		ref := c.Refs[i]
-		sort.Slice(ref.Bins, func(a, b int) bool { return ref.Bins[a].ID < ref.Bins[b].ID })
+		if sorted {
+			sort.Slice(ref.Bins, func(a, b int) bool { return ref.Bins[a].ID < ref.Bins[b].ID })
+		}
 		if err := binary.Write(bw, binary.LittleEndian, int32(len(ref.Bins))); err != nil {
 			return err
 		}

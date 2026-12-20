@@ -11,12 +11,12 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bgzf"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
 )
 
 // BuildBAI streams every record from a BAMReader and returns the assembled
-// BAI index. It does not validate sort order — callers must pass a
-// coordinate-sorted BAM (where coordinates means (refID, 0-based pos)).
+// BAI index, rejecting discontiguous reference blocks and unsorted positions.
 func BuildBAI(br *sam.BAMReader, numRefs int) (*BAIIndex, error) {
 	bld := NewBAIBuilder(numRefs)
 	// The BAI build only needs refID (via RName), pos, flag and CIGAR — exactly
@@ -28,7 +28,7 @@ func BuildBAI(br *sam.BAMReader, numRefs int) (*BAIIndex, error) {
 	for {
 		vBeg := br.VirtualOffset()
 		err := br.ReadDepthInto(&rec, false)
-		if err == io.EOF {
+		if indexEOF(br, vBeg, err) {
 			break
 		}
 		if err != nil {
@@ -59,4 +59,42 @@ func BuildBAI(br *sam.BAMReader, numRefs int) (*BAIIndex, error) {
 		}
 	}
 	return bld.Finish(), nil
+}
+
+// A reference may appear in any order, but only in one contiguous block.
+// haveOff is the current reference's existing builder state.
+type indexOrder struct {
+	ref   int
+	start int64
+}
+
+func (o *indexOrder) check(ref int, beg, end, limit int64, haveOff bool, noCoor uint64) error {
+	switch {
+	case noCoor != 0:
+		return fmt.Errorf("bam: coordinate-bearing record follows unplaced reads")
+	case haveOff && o.ref != ref:
+		return fmt.Errorf("bam: non-contiguous reference %d", ref)
+	case haveOff && beg < o.start:
+		return fmt.Errorf("bam: unsorted positions on reference %d: %d followed by %d", ref, o.start+1, beg+1)
+	case end > limit:
+		return fmt.Errorf("bam: interval [%d,%d) exceeds index coordinate limit %d", beg, end, limit)
+	}
+	o.ref, o.start = ref, beg
+	return nil
+}
+
+// htslib update_loff backfills each uncovered window from the next
+// occupied one. The last slot is always populated by AddRecord.
+func fillLinearGaps(offsets []uint64) {
+	for i := len(offsets) - 2; i >= 0; i-- {
+		if offsets[i] == ^uint64(0) {
+			offsets[i] = offsets[i+1]
+		}
+	}
+}
+
+// htslib permits an absent BGZF terminator only between complete records.
+// If even one byte of a length prefix was read, the virtual offset changed.
+func indexEOF(br *sam.BAMReader, start uint64, err error) bool {
+	return err == io.EOF || err == bgzf.ErrTruncated && br.VirtualOffset() == start
 }

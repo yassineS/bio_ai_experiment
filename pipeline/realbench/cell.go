@@ -61,7 +61,8 @@ const (
 	PostBgzipD
 	PostFile
 	PostNone
-	PostBAI // Compare idxstats using the generated BAI and upstream samtools.
+	PostAlignmentIndex // Compare complete index payloads after decompression.
+	PostBAI            // Compare idxstats using the generated BAI and upstream samtools.
 	PostOursOnly
 )
 

@@ -369,3 +369,61 @@ func TestVirtualOffsetEmptyReader(t *testing.T) {
 		t.Errorf("empty-stream VirtualOffset: got %#x, want 0", got)
 	}
 }
+
+func TestDecodedBlockSizeLimit(t *testing.T) {
+	tests := []struct {
+		name     string
+		size     int
+		declared uint32
+		wantErr  error
+	}{
+		{"full legal block", maxDecodedBlockSize, maxDecodedBlockSize, nil},
+		{"oversized declaration", 32, maxDecodedBlockSize + 1, ErrISIZE},
+		{"oversized decoded block", maxDecodedBlockSize + 1, maxDecodedBlockSize, ErrISIZE},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := bytes.Repeat([]byte("a"), tt.size)
+			var compressed bytes.Buffer
+			fw, err := flate.NewWriter(&compressed, flate.DefaultCompression)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fw.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			if err := fw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			block, err := frameBlock(payload, compressed.Bytes(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			binary.LittleEndian.PutUint32(block[len(block)-4:], tt.declared)
+			data := append(block, EOFBlock...)
+
+			for _, threads := range []int{1, 4} {
+				r, err := NewMultiReader(bytes.NewReader(data), threads)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := io.ReadAll(r)
+				r.Close()
+				if err != tt.wantErr {
+					t.Fatalf("threads=%d: ReadAll error = %v, want %v", threads, err, tt.wantErr)
+				}
+				if tt.wantErr == nil && !bytes.Equal(got, payload) {
+					t.Fatalf("threads=%d: decoded bytes differ from payload", threads)
+				}
+			}
+			seeker := NewSeekReader(bytes.NewReader(data), nil)
+			got, err := io.ReadAll(seeker)
+			if err != tt.wantErr {
+				t.Fatalf("seek: ReadAll error = %v, want %v", err, tt.wantErr)
+			}
+			if tt.wantErr == nil && !bytes.Equal(got, payload) {
+				t.Fatal("seek: decoded bytes differ from payload")
+			}
+		})
+	}
+}

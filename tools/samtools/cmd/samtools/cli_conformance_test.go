@@ -38,7 +38,7 @@ func runSam(t *testing.T, bin string, args ...string) (string, string, int) {
 // convention: the long --help / --version forms are uniform (exit 0 with
 // output) at the top level and on subcommands, while the short -h / -v stay
 // bound to their upstream meanings (e.g. `view -h` = include header), so they
-// are deliberately NOT remapped to help/version. Unknown flags exit 2.
+// are deliberately NOT remapped to help/version. Unknown flags follow the command-specific exit convention.
 func TestSamtoolsHelpVersionConformance(t *testing.T) {
 	bin := buildSamtoolsCLI(t)
 
@@ -62,8 +62,12 @@ func TestSamtoolsHelpVersionConformance(t *testing.T) {
 					t.Errorf("%s %s: no output", sub, fl)
 				}
 			}
-			if _, _, code := runSam(t, bin, sub, "--no-such-flag"); code != 2 {
-				t.Errorf("%s --no-such-flag: exit=%d, want 2", sub, code)
+			want := 2
+			if sub == "index" {
+				want = 1
+			} // samtools 1.25 bam_index() returns EXIT_FAILURE.
+			if _, _, code := runSam(t, bin, sub, "--no-such-flag"); code != want {
+				t.Errorf("%s --no-such-flag: exit=%d, want %d", sub, code, want)
 			}
 		})
 	}

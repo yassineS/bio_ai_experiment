@@ -486,3 +486,26 @@ func TestAmpliconStatsProvenance(t *testing.T) {
 		t.Errorf("summary after filtering = %q, want %q", got, data)
 	}
 }
+
+func TestCompareRequiredIndex(t *testing.T) {
+	a, b := filepath.Join(t.TempDir(), "a"), filepath.Join(t.TempDir(), "b")
+	compare := func() bool { return CompareOutputFiles(a, b, []string{".bai"}, matrix.AlignmentIndex, 0).Equal }
+	if compare() {
+		t.Fatal("missing indexes passed")
+	}
+	write := func(path, data string) {
+		t.Helper()
+		if err := os.WriteFile(path+".bai", []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(a, "BAI\x01\n@PG\tfirst")
+	write(b, "BAI\x01\n@PG\tsecond")
+	if compare() {
+		t.Fatal("binary index passed after text filtering")
+	}
+	write(a, "BAI\x01\n@PG\tsecond")
+	if !compare() {
+		t.Fatal("matching indexes failed")
+	}
+}

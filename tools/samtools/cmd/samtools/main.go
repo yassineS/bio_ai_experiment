@@ -31,7 +31,7 @@ Subcommands:
   view          Print, filter, or convert SAM/BAM records.
   collate       Group reads by query name.
   sort          Sort alignments by coordinate, name, or tag.
-  index         Build a BAI index for a coordinate-sorted BAM.
+  index         Build indexes for sorted BAM, BGZF SAM or CRAM files.
   flags         Convert SAM flag names and numbers.
   flagstat      Print flag statistics for a SAM/BAM file.
   bedcov        Summarize alignment depth in BED intervals.
@@ -829,82 +829,68 @@ func runSort(args []string) int {
 	return 0
 }
 
-const indexUsage = `samtools index - build an index for a coordinate-sorted BAM or CRAM.
-
-Usage:
-  samtools index [options] <in.sorted.bam|in.cram>
-
+const indexUsage = `Usage: samtools index -M [-bc] [-m INT] <in1.bam> <in2.bam>...
+   or: samtools index [-bc] [-m INT] <in.bam> [out.index]
 Options:
-  -b, --bai                   Produce a .bai index (BAM input; default).
-  -c, --csi                   Produce a .csi index (required for reference
-                              sequences longer than ~512 Mbp).
-  -m, --min-shift N           CSI bin-hierarchy min_shift (default 14;
-                              only used with -c). Accepts --csi-min-shift
-                              as an alias for upstream compatibility.
-  -o, --output PATH           Index output path. Default is <in>.bai (or
-                              <in>.csi with -c) for BAM input, or
-                              <in>.crai for CRAM input.
-  -@, --threads N             Accepted; v1 is single-threaded.
-  -h, --help                  Show this help.
-  -v, --version               Show version.
-
-The index kind is chosen from the input format and options: a CRAM file
-is given a .crai index, a BAM file a .bai index (or a .csi index with -c).
+  -b, --bai            Generate BAI-format index for BAM files [default]
+  -c, --csi            Generate CSI-format index for BAM files
+  -m, --min-shift INT  Set minimum interval size for CSI indices to 2^INT [14]
+  -M                   Interpret all filename arguments as files to be indexed
+  -o, --output FILE    Write index to FILE [alternative to <out.index> in args]
+  -@, --threads INT    Sets the number of additional threads [0]
 `
 
 func runIndex(args []string) int {
 	fs := flag.NewFlagSet("samtools index", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var (
-		wantBAI     bool
-		wantCSI     bool
-		csiMinShift int
-		outFile     string
-		threads     int
-		showHelp    bool
-		showVer     bool
-	)
-	cliflag.BoolVar(fs, &wantBAI, "b", "bai", false, "Emit .bai")
-	cliflag.BoolVar(fs, &wantCSI, "c", "csi", false, "Emit .csi")
-	cliflag.IntVar(fs, &csiMinShift, "m", "min-shift", 14, "CSI bin-hierarchy min_shift")
-	// --csi-min-shift is accepted as an alias for upstream compatibility.
-	fs.IntVar(&csiMinShift, "csi-min-shift", 14, "")
-	cliflag.StringVar(fs, &outFile, "o", "output", "", "Output path")
-	cliflag.IntVar(fs, &threads, "@", "threads", 0, "Threads (accepted, ignored)")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-	// Upstream index (bam_index.c getopt "bcm:Mo:@:") accepts -M to index
-	// multiple input files at once. This port indexes a single file; -M is
-	// accepted as a no-op for compatibility so bundled clusters parse.
-	var indexMulti bool
-	cliflag.BoolVar(fs, &indexMulti, "M", "", false, "Multiple inputs (accepted; single-file in v1)")
-
+	opts := samtools.IndexOptions{CSIMinShift: 14, Diagnostics: os.Stderr}
+	var output string
+	// -m selects CSI immediately. A later -b or -c overrides the format
+	// while retaining the most recent interval size.
+	for _, name := range []string{"b", "bai", "c", "csi"} {
+		fs.BoolFunc(name, "Index format", func(string) error { opts.SelectCSI = name[0] == 'c'; return nil })
+	}
+	var invalid string
+	number := func(dst *int, label string) func(string) error {
+		return func(s string) error {
+			n, err := strconv.ParseInt(strings.TrimLeft(s, " \t\r\n"), 10, 32)
+			if err != nil {
+				invalid = label
+				return err
+			}
+			*dst = int(n)
+			return nil
+		}
+	}
+	for _, name := range []string{"m", "min-shift", "csi-min-shift"} {
+		fs.Func(name, "CSI minimum shift", func(v string) error { opts.SelectCSI = true; return number(&opts.CSIMinShift, "min_shift")(v) })
+	}
+	for _, name := range []string{"@", "threads"} {
+		fs.Func(name, "Additional decoding threads", number(&opts.Threads, "thread count"))
+	}
+	multi := fs.Bool("M", false, "Index multiple files")
+	cliflag.StringVar(fs, &output, "o", "output", "", "Output path")
+	var help, ver bool
+	cliflag.BoolVar(fs, &help, "h", "help", false, "Show usage")
+	cliflag.BoolVar(fs, &ver, "v", "version", false, "Show version")
 	if err := cliflag.Parse(fs, args); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		if invalid != "" {
+			fmt.Fprintf(os.Stderr, "samtools index: invalid %s\n", invalid)
+		}
 		fmt.Fprint(os.Stderr, indexUsage)
-		return 2
+		return 1
 	}
-	_ = indexMulti
-	if showHelp {
-		fmt.Print(indexUsage)
-		return 0
-	}
-	if showVer {
+	if ver {
 		fmt.Println(version)
 		return 0
 	}
-	if fs.NArg() == 0 {
-		fmt.Fprintln(os.Stderr, "samtools index: missing input file")
-		fmt.Fprint(os.Stderr, indexUsage)
-		return 2
+	if help || fs.NArg() == 0 {
+		fmt.Print(indexUsage)
+		return 0
 	}
-	opts := samtools.IndexOptions{
-		SelectCSI:   wantCSI,
-		CSIMinShift: csiMinShift,
-		Threads:     threads,
-	}
-	if err := samtools.IndexFile(fs.Arg(0), outFile, opts); err != nil {
-		fmt.Fprintf(os.Stderr, "samtools index: %v\n", err)
+	opts.SelectCSI = opts.SelectCSI && opts.CSIMinShift > 0
+	if err := samtools.IndexFiles(fs.Args(), output, *multi, opts); err != nil {
+		fmt.Fprintln(os.Stderr, "samtools index:", err)
 		return 1
 	}
 	return 0

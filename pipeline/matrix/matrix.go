@@ -51,6 +51,9 @@ const (
 	// output is deterministic and reproducible.
 	ByteExact CompareMode = "ByteExact"
 
+	// AlignmentIndex compares required BAI, CSI and CRAI files after decoding compression.
+	AlignmentIndex CompareMode = "AlignmentIndex"
+
 	// Similarity is for documented heuristic or non-reproducible paths
 	// (adapter auto-detection, unseeded RNG, libm float scores). It compares
 	// structure and numeric fields within a tolerance instead of byte-for-byte

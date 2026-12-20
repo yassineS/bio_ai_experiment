@@ -559,6 +559,17 @@ func CompareOutputFiles(ourPrefix, upPrefix string, suffixes []string, mode matr
 	for _, sfx := range suffixes {
 		ourPath := ourPrefix + sfx
 		upPath := upPrefix + sfx
+		if mode == matrix.AlignmentIndex {
+			a, ea := ReadAlignmentIndex(ourPath)
+			b, eb := ReadAlignmentIndex(upPath)
+			if ea != nil || eb != nil {
+				return CompareResult{Detail: fmt.Sprintf("index %s: ours=%v upstream=%v", sfx, ea, eb)}
+			}
+			if !bytes.Equal(a, b) {
+				return CompareResult{Detail: fmt.Sprintf("index %s differs after decoding (%d vs %d bytes)", sfx, len(a), len(b))}
+			}
+			continue
+		}
 		ourBytes, ourErr := readOutputFile(ourPath, mode, samBin)
 		upBytes, upErr := readOutputFile(upPath, mode, samBin)
 		// Presence mismatch is a real divergence (one side wrote a file the
@@ -626,4 +637,31 @@ func readMaybeGzip(path string) ([]byte, error) {
 	defer gr.Close()
 	gr.Multistream(true)
 	return io.ReadAll(gr)
+}
+
+// ReadAlignmentIndex reads index payloads without filtering binary data
+// through text provenance rules. CSI uses BGZF and CRAI uses gzip.
+func ReadAlignmentIndex(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var src io.Reader = f
+	if !strings.HasSuffix(path, ".bai") {
+		z, err := gzip.NewReader(f)
+		if err != nil {
+			return nil, err
+		}
+		defer z.Close()
+		src = z
+	}
+	data, err := io.ReadAll(src)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("empty alignment index %s", path)
+	}
+	return data, nil
 }

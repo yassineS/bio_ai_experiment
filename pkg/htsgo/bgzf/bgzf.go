@@ -42,16 +42,18 @@ const readBufSize = 256 * 1024
 // reader API mirrors the stdlib's (NewReader + Resetter), so the BGZF framing,
 // block-size bounds and level mapping are unchanged.
 
-// MaxBlockSize is the maximum number of uncompressed bytes a single BGZF block
-// may carry. htslib uses 64 KiB minus a 256-byte safety margin so that the
-// resulting compressed block (with the worst-case deflate expansion) still fits
-// inside the 16-bit BSIZE field.
+// MaxBlockSize is the largest input chunk passed to the BGZF writer.
+// htslib uses 64 KiB minus a 256-byte margin so the resulting compressed block
+// still fits inside the 16-bit BSIZE field even with worst-case expansion.
 const MaxBlockSize = 65280
 
 // MaxCompressedBlockSize is the largest legal compressed BGZF block, derived
 // from the 16-bit BSIZE field plus one. A reader can refuse to allocate larger
 // frames.
 const MaxCompressedBlockSize = 1 << 16
+
+// BGZF readers can decode members up to the full 64 KiB format limit.
+const maxDecodedBlockSize = 1 << 16
 
 // DefaultCompression matches the historical bgzip default and gzip's "level 6".
 const DefaultCompression = 6
@@ -85,7 +87,8 @@ var (
 	ErrTruncated = errors.New("bgzf: stream is truncated (missing EOF block)")
 	// ErrChecksum indicates a block's CRC32 did not match its decoded payload.
 	ErrChecksum = errors.New("bgzf: block CRC32 mismatch")
-	// ErrISIZE indicates a block's ISIZE footer did not match the decoded length.
+	// ErrISIZE indicates a block's ISIZE footer disagrees with its decoded
+	// length or exceeds the BGZF block limit.
 	ErrISIZE = errors.New("bgzf: block ISIZE mismatch")
 )
 
@@ -489,21 +492,35 @@ func (br *Reader) nextBlock() error {
 		}
 	}
 
-	br.decBuf.Reset()
-	br.decBuf.Grow(int(wantISIZE))
-	if _, err := io.Copy(&br.decBuf, br.fr); err != nil {
+	decoded, err := inflateBlock(&br.decBuf, br.fr, wantISIZE, wantCRC)
+	if err != nil {
 		return err
-	}
-	decoded := br.decBuf.Bytes()
-	if uint32(len(decoded)) != wantISIZE {
-		return ErrISIZE
-	}
-	if crc32.ChecksumIEEE(decoded) != wantCRC {
-		return ErrChecksum
 	}
 	br.block = decoded
 	br.off = 0
 	return nil
+}
+
+// inflateBlock validates the declared length before allocation and reads at
+// most one byte past it to detect excess output.
+func inflateBlock(buf *bytes.Buffer, fr io.Reader, size, checksum uint32) ([]byte, error) {
+	if size > maxDecodedBlockSize {
+		return nil, ErrISIZE
+	}
+	buf.Reset()
+	buf.Grow(int(size))
+	n, err := io.CopyN(buf, fr, int64(size)+1)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	if n != int64(size) {
+		return nil, ErrISIZE
+	}
+	decoded := buf.Bytes()
+	if crc32.ChecksumIEEE(decoded) != checksum {
+		return nil, ErrChecksum
+	}
+	return decoded, nil
 }
 
 // Close releases internal resources. It does not close the underlying reader.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"testing"
+	"time"
 )
 
 // makeBGZF compresses payload into a complete BGZF stream (with EOF block).
@@ -107,6 +108,27 @@ func TestMultiReader_EarlyClose(t *testing.T) {
 	}
 }
 
+func TestMultiReader_CloseWithOpenSource(t *testing.T) {
+	r, w := io.Pipe()
+	defer r.Close()
+	defer w.Close()
+	mr, err := NewMultiReader(r, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case _, ok := <-mr.results:
+		if ok {
+			t.Fatal("unexpected decoded block from a source with no data")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("decoder workers did not stop")
+	}
+}
+
 // TestMultiReader_Empty decodes an empty (EOF-only) BGZF stream to zero bytes.
 func TestMultiReader_Empty(t *testing.T) {
 	compressed := makeBGZF(t, nil)
@@ -152,6 +174,69 @@ func BenchmarkMultiReader(b *testing.B) {
 					b.Fatalf("Copy: %v", err)
 				}
 				mr.Close()
+			}
+		})
+	}
+}
+
+func TestMultiReader_VirtualOffset(t *testing.T) {
+	var compressed bytes.Buffer
+	w := NewWriter(&compressed)
+	blocks := []string{"abc", "DEFG", "hi"}
+	starts := make([]uint64, 0, len(blocks)+1)
+	for _, block := range blocks {
+		starts = append(starts, uint64(compressed.Len())<<16)
+		if _, err := io.WriteString(w, block); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	starts = append(starts, uint64(compressed.Len())<<16)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, threads := range []int{1, 4} {
+		t.Run(fmt.Sprintf("threads=%d", threads), func(t *testing.T) {
+			mr, err := NewMultiReader(bytes.NewReader(compressed.Bytes()), threads)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mr.Close()
+			if got := mr.VirtualOffset(); got != 0 {
+				t.Errorf("initial virtual offset = %#x, want 0", got)
+			}
+
+			steps := []struct {
+				read      string
+				remainder string
+				offset    uint64
+			}{
+				{"a", "bc", starts[0] + 1},
+				{"bc", "", starts[1]},
+				{"DEFGh", "i", starts[2] + 1},
+				{"i", "", starts[3]},
+			}
+			for _, step := range steps {
+				data := make([]byte, len(step.read))
+				n, err := io.ReadFull(mr, data)
+				if n != len(data) || err != nil || string(data) != step.read {
+					t.Fatalf("Read = (%q, %d, %v), want %q", data, n, err, step.read)
+				}
+				if got := mr.VirtualOffset(); got != step.offset {
+					t.Errorf("virtual offset after %q = %#x, want %#x", data, got, step.offset)
+				}
+				if got := string(mr.DecompressedRemainder()); got != step.remainder {
+					t.Errorf("remainder after %q = %q, want %q", data, got, step.remainder)
+				}
+			}
+			if n, err := mr.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+				t.Fatalf("Read at EOF = (%d, %v), want (0, EOF)", n, err)
+			}
+			if got, want := mr.VirtualOffset(), uint64(compressed.Len())<<16; got != want {
+				t.Errorf("virtual offset after EOF = %#x, want %#x", got, want)
 			}
 		})
 	}

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bam"
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bgzf"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
 )
 
@@ -437,5 +438,34 @@ func TestViewFileFallsBackWithoutIndex(t *testing.T) {
 	}
 	if !strings.Contains(warn.String(), "no index") {
 		t.Errorf("expected 'no index' warning, got %q", warn.String())
+	}
+}
+
+func TestIndexMissingEOF(t *testing.T) {
+	data := samToBAM(t, sortedSAM)
+	for _, opts := range []IndexOptions{{}, {Threads: 3}, {SelectCSI: true}, {SelectCSI: true, Threads: 3}} {
+		var want, got bytes.Buffer
+		if err := Index(bytes.NewReader(data), &want, opts); err != nil {
+			t.Fatal(err)
+		}
+		clean := data[:len(data)-len(bgzf.EOFBlock)]
+		if err := Index(bytes.NewReader(clean), &got, opts); err != nil || !bytes.Equal(got.Bytes(), want.Bytes()) {
+			t.Fatalf("missing terminator: %v", err)
+		}
+		for _, trailer := range [][]byte{{32, 0}, {32, 0, 0, 0}, {32, 0, 0, 0, 1}} {
+			var extra bytes.Buffer
+			zw := bgzf.NewWriter(&extra)
+			if _, err := zw.Write(trailer); err != nil {
+				t.Fatal(err)
+			}
+			if err := zw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for _, n := range []int{0, len(bgzf.EOFBlock)} {
+				if err := Index(io.MultiReader(bytes.NewReader(clean), bytes.NewReader(extra.Bytes()[:extra.Len()-n])), io.Discard, opts); err == nil {
+					t.Fatalf("accepted partial record %v with %d stripped bytes", trailer, n)
+				}
+			}
+		}
 	}
 }

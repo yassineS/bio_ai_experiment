@@ -44,14 +44,17 @@ var seqEncodeTable = func() [256]byte {
 // ErrNotBAM indicates the stream did not start with the BAM magic.
 var ErrNotBAM = errors.New("sam: input is not a BAM file (missing BAM\\1 magic)")
 
+type bamBGZFReader interface {
+	io.ReadCloser
+	VirtualOffset() uint64
+}
+
 // BAMReader decodes alignment records from a BGZF-wrapped BAM stream.
 type BAMReader struct {
-	// src is the BAM byte stream. For the standard BGZF-wrapped input this is
-	// a *bgzip.Reader; for already-decompressed input (e.g. one routed
-	// through pkg/htsgo/iohelper, which strips the BGZF layer) it is
-	// the raw io.Reader directly.
+	// src is the decoded BAM byte stream. bgz owns the decoder for
+	// BGZF-wrapped input and is nil for already decompressed inputs.
 	src   io.Reader
-	bgz   *bgzip.Reader // non-nil when src is the BGZF reader
+	bgz   bamBGZFReader
 	hdr   *Header
 	refs  []Reference // copied from hdr.Refs for fast indexed lookup
 	scrat []byte      // reusable buffer for record bodies
@@ -85,8 +88,27 @@ func NewBAMReader(r io.Reader) (*BAMReader, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newBAMReaderBGZF(bgz)
+}
+
+// NewBAMReaderThreaded constructs a BAMReader with concurrent BGZF
+// decompression. VirtualOffset reports the position of the next byte in the
+// BAM file. A worker count below 2 uses NewBAMReader.
+func NewBAMReaderThreaded(r io.Reader, threads int) (*BAMReader, error) {
+	if threads < 2 {
+		return NewBAMReader(r)
+	}
+	bgz, err := bgzip.NewMultiReader(r, threads)
+	if err != nil {
+		return nil, err
+	}
+	return newBAMReaderBGZF(bgz)
+}
+
+func newBAMReaderBGZF(bgz bamBGZFReader) (*BAMReader, error) {
 	br := &BAMReader{src: bgz, bgz: bgz}
 	if err := br.readHeader(); err != nil {
+		_ = br.Close()
 		return nil, err
 	}
 	return br, nil
@@ -122,15 +144,14 @@ func NewBAMBodyReader(r io.Reader, hdr *Header) *BAMReader {
 // Header returns the parsed BAM header.
 func (br *BAMReader) Header() *Header { return br.hdr }
 
-// BGZFReader returns the underlying BGZF reader when the BAM stream is
-// BGZF-wrapped (the normal case for NewBAMReader), or nil when the reader was
-// constructed over an already-decompressed stream (newBAMReaderRaw /
-// NewBAMBodyReader). It lets callers that want to copy the remaining compressed
-// BGZF blocks verbatim — samtools cat's fast path, which avoids decoding and
-// recompressing every record — reach the block-level raw-copy API on
-// *bgzip.Reader (DecompressedRemainder / RawRemaining) after the header has been
-// parsed.
-func (br *BAMReader) BGZFReader() *bgzip.Reader { return br.bgz }
+// BGZFReader returns the sequential BGZF decoder used by NewBAMReader.
+// Callers can use its DecompressedRemainder and RawRemaining methods to copy
+// the remaining BGZF blocks verbatim. It returns nil for readers using
+// concurrent decompression or an already-decompressed stream.
+func (br *BAMReader) BGZFReader() *bgzip.Reader {
+	bgz, _ := br.bgz.(*bgzip.Reader)
+	return bgz
+}
 
 // readHeader parses the BAM header: magic, text header, then reference table.
 func (br *BAMReader) readHeader() error {
@@ -277,9 +298,9 @@ func (br *BAMReader) Close() error {
 }
 
 // VirtualOffset returns the BGZF virtual offset of the next byte that Read
-// will consume from the underlying BAM stream. It is only meaningful for
-// readers constructed with NewBAMReader (i.e. with a real BGZF layer). For
-// raw, already-decompressed streams (newBAMReaderRaw) it always returns 0.
+// will consume from the underlying BAM stream. Readers constructed with
+// NewBAMReader or NewBAMReaderThreaded report a BGZF position. For
+// already-decompressed streams it returns 0.
 //
 // Callers use VirtualOffset to record the start position of each record as
 // they iterate the stream — invoke it *before* calling Read to capture the
@@ -445,6 +466,9 @@ func (br *BAMReader) ReadDepthInto(dst *Record, needQual bool) error {
 		br.scrat = br.scrat[:blockSize]
 	}
 	if _, err := io.ReadFull(br.src, br.scrat); err != nil {
+		if err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
 		return err
 	}
 	return br.decodeDepthInto(dst, br.scrat, needQual)

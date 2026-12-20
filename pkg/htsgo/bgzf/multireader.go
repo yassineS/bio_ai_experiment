@@ -1,74 +1,64 @@
 package bgzf
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
-	kflate "github.com/klauspost/compress/flate"
-	"hash/crc32"
 	"io"
 	"sync"
+
+	kflate "github.com/klauspost/compress/flate"
 )
 
-// MultiReader is a BGZF reader that decompresses blocks concurrently across a
-// pool of worker goroutines while delivering the decoded bytes in their exact
-// original order. BGZF is block-parallel by construction: every block is an
-// independent gzip member, so the deflate work can be spread across N
-// goroutines and the decoded payloads reassembled in sequence to reproduce the
-// single-threaded byte stream exactly.
+// MultiReader decompresses BGZF blocks concurrently and delivers the bytes in
+// their original order. It supports virtual offsets based on the bytes already
+// consumed by Read. For seeking, use Reader instead.
 //
-// MultiReader satisfies io.Reader (and io.Closer). Its output is byte-for-byte
-// identical to the sequential Reader's regardless of the worker count, so it is
-// a drop-in accelerator for the BAM record parser, which still consumes the
-// decoded stream sequentially. A worker count below 2 falls back to the
-// sequential Reader so callers never pay the goroutine overhead for `-t 1`.
+// MultiReader implements io.Reader and io.Closer. A worker count below 2
+// falls back to the sequential Reader.
 //
-// MultiReader does not support seeking or virtual offsets; it is meant for the
-// streaming full-file decode path (e.g. mosdepth's whole-BAM sweep). Callers
-// that need region queries should use the seekable Reader.
-//
-// It assumes a source that always makes progress to EOF (a file or any reader
-// whose Read eventually returns io.EOF). Close unblocks a collector stalled on
-// an abandoned pipe, but it does NOT interrupt the feeder goroutine if the
-// underlying source blocks forever; on such a never-terminating streaming
-// source the worker goroutines would not unwind. This matches the intended
-// file-backed BAM use and is not a concern for it.
+// Close stops the workers but cannot interrupt a Read already in progress on
+// the underlying source. The caller controls that reader's lifetime.
 type MultiReader struct {
-	// seq is the sequential reader used when threads < 2.
-	seq *Reader
+	seq *Reader // sequential fallback for threads < 2
 
-	r       io.Reader
-	jobs    chan *decodeJob
-	results chan *decodeJob
-	pool    sync.Pool // *flate.Reader (io.ReadCloser)
+	jobs     chan *decodeJob
+	results  chan *decodeJob
+	inFlight chan struct{}
+	done     chan struct{}
+	stop     sync.Once
+	pool     sync.Pool // *flate.Reader (io.ReadCloser)
 
-	// pending buffers out-of-order decoded blocks by sequence number; the
-	// collector goroutine writes them into the ordered pipe in sequence.
-	pr *io.PipeReader
-	pw *io.PipeWriter
-
-	wg      sync.WaitGroup
-	started bool
-	closed  bool
+	// The consumer holds completed blocks until their turn in the stream.
+	pending       map[int64]*decodeJob
+	want          int64
+	block         []byte
+	off           int
+	blockCoff     uint64
+	nextBlockCoff uint64
+	err           error
 }
 
-// decodeJob carries one compressed block through the worker pipeline. seq fixes
-// its position in the decoded stream so the collector can emit payloads in
-// order even though workers finish out of order. An eof job (eof=true) marks
-// the BGZF EOF block and carries no payload.
+// decodeJob carries one compressed block through the worker pipeline, or
+// the terminal framing error. seq fixes its position in the decoded stream.
 type decodeJob struct {
-	seq      int64
-	deflated []byte
-	wantCRC  uint32
-	wantISZ  uint32
-	decoded  []byte
-	eof      bool
-	err      error
+	seq            int64
+	compressedSize int
+	deflated       []byte
+	wantCRC        uint32
+	wantISZ        uint32
+	decoded        []byte
+	eof            bool
+	err            error
 }
+
+// decodeJobBuffer bounds all blocks in flight, including decoded results
+// that reached the consumer out of order.
+const decodeJobBuffer = 256
 
 // NewMultiReader returns a MultiReader that decodes BGZF bytes from r using up
-// to threads concurrent goroutines. A threads value below 2 yields a reader
-// backed by the sequential Reader (no goroutines spawned). The decoded output
-// is identical for any threads value.
+// to threads concurrent inflate workers. A threads value below 2 uses the
+// sequential Reader.
 func NewMultiReader(r io.Reader, threads int) (*MultiReader, error) {
 	if threads < 2 {
 		seq, err := NewReader(r)
@@ -77,158 +67,150 @@ func NewMultiReader(r io.Reader, threads int) (*MultiReader, error) {
 		}
 		return &MultiReader{seq: seq}, nil
 	}
-	mr := &MultiReader{r: r}
+	if !bufferedReadSource(r) {
+		r = bufio.NewReaderSize(r, readBufSize)
+	}
+	mr := &MultiReader{
+		jobs:     make(chan *decodeJob, decodeJobBuffer),
+		results:  make(chan *decodeJob, decodeJobBuffer),
+		inFlight: make(chan struct{}, decodeJobBuffer),
+		done:     make(chan struct{}),
+		pending:  make(map[int64]*decodeJob),
+	}
 	mr.pool.New = func() any { return kflate.NewReader(bytes.NewReader(nil)) }
-	mr.pr, mr.pw = io.Pipe()
-	mr.start(threads)
+
+	var workers sync.WaitGroup
+	for i := 0; i < threads; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			mr.worker()
+		}()
+	}
+	go func() {
+		workers.Wait()
+		close(mr.results)
+	}()
+	go mr.feed(r)
 	return mr, nil
 }
 
-// decodeJobBuffer bounds the number of in-flight blocks (queued plus awaiting
-// collection). It keeps memory modest while leaving slack to keep workers busy.
-const decodeJobBuffer = 256
-
-// start spins up the reader, the worker pool, and the ordering collector.
-func (mr *MultiReader) start(threads int) {
-	mr.started = true
-	mr.jobs = make(chan *decodeJob, decodeJobBuffer)
-	mr.results = make(chan *decodeJob, decodeJobBuffer)
-
-	for i := 0; i < threads; i++ {
-		mr.wg.Add(1)
-		go mr.worker()
+func (mr *MultiReader) feed(r io.Reader) {
+	defer close(mr.jobs)
+	for seq := int64(0); ; seq++ {
+		select {
+		case <-mr.done:
+			return
+		case mr.inFlight <- struct{}{}:
+		}
+		job := &decodeJob{seq: seq}
+		job.read(r)
+		terminal := job.err != nil || job.eof
+		select {
+		case <-mr.done:
+			return
+		case mr.jobs <- job:
+		}
+		if terminal {
+			return
+		}
 	}
-	go func() {
-		mr.wg.Wait()
-		close(mr.results)
-	}()
-	go mr.feed()
-	go mr.collect()
 }
 
-// feed reads framed blocks from the compressed stream sequentially and
-// dispatches each one's deflate payload to the worker pool. Reading the framed
-// blocks is cheap (no decompression); the expensive inflate runs in workers.
-func (mr *MultiReader) feed() {
-	defer close(mr.jobs)
-	var seq int64
+func (job *decodeJob) read(r io.Reader) {
+	hdr, err := readBlockHeader(r)
+	if err != nil {
+		if err == io.EOF {
+			err = ErrTruncated
+		}
+		job.err = err
+		return
+	}
+
+	deflatedLen := hdr.compressedSize - hdr.headerLen - 8
+	if deflatedLen < 0 {
+		job.err = ErrBadBSIZE
+		return
+	}
+	job.deflated = make([]byte, deflatedLen)
+	if _, err := io.ReadFull(r, job.deflated); err != nil {
+		job.err = ioErrUnexpected(err)
+		return
+	}
+
+	var footer [8]byte
+	if _, err := io.ReadFull(r, footer[:]); err != nil {
+		job.err = ioErrUnexpected(err)
+		return
+	}
+	job.compressedSize = hdr.compressedSize
+	job.wantCRC = binary.LittleEndian.Uint32(footer[0:4])
+	job.wantISZ = binary.LittleEndian.Uint32(footer[4:8])
+	job.eof = job.wantISZ == 0 && deflatedLen == 2
+}
+
+func (mr *MultiReader) worker() {
 	for {
-		hdr, err := readBlockHeader(mr.r)
-		if err != nil {
-			if err == io.EOF {
+		var job *decodeJob
+		select {
+		case <-mr.done:
+			return
+		case next, ok := <-mr.jobs:
+			if !ok {
 				return
 			}
-			mr.jobs <- &decodeJob{seq: seq, err: err}
+			job = next
+		}
+		if job.err == nil && !job.eof {
+			mr.decode(job)
+		}
+		select {
+		case <-mr.done:
 			return
+		case mr.results <- job:
 		}
-		deflatedLen := hdr.compressedSize - hdr.headerLen - 8
-		if deflatedLen < 0 {
-			mr.jobs <- &decodeJob{seq: seq, err: ErrBadBSIZE}
-			return
-		}
-		deflated := make([]byte, deflatedLen)
-		if _, err := io.ReadFull(mr.r, deflated); err != nil {
-			mr.jobs <- &decodeJob{seq: seq, err: ioErrUnexpected(err)}
-			return
-		}
-		var footer [8]byte
-		if _, err := io.ReadFull(mr.r, footer[:]); err != nil {
-			mr.jobs <- &decodeJob{seq: seq, err: ioErrUnexpected(err)}
-			return
-		}
-		job := &decodeJob{
-			seq:      seq,
-			deflated: deflated,
-			wantCRC:  binary.LittleEndian.Uint32(footer[0:4]),
-			wantISZ:  binary.LittleEndian.Uint32(footer[4:8]),
-		}
-		if job.wantISZ == 0 && deflatedLen == 2 {
-			// The canonical empty BGZF EOF block; the stream ends here.
-			job.eof = true
-			mr.jobs <- job
-			return
-		}
-		mr.jobs <- job
-		seq++
 	}
 }
 
-// worker inflates one block's deflate payload, verifies its CRC32/ISIZE, and
-// forwards the decoded bytes to the collector tagged with its sequence number.
-func (mr *MultiReader) worker() {
-	defer mr.wg.Done()
-	for job := range mr.jobs {
-		if job.err != nil || job.eof {
-			mr.results <- job
-			continue
-		}
-		fr := mr.pool.Get().(io.ReadCloser)
-		if rs, ok := fr.(kflate.Resetter); ok {
-			_ = rs.Reset(bytes.NewReader(job.deflated), nil)
-		}
-		var buf bytes.Buffer
-		buf.Grow(int(job.wantISZ))
-		if _, err := io.Copy(&buf, fr); err != nil {
-			job.err = err
-			mr.pool.Put(fr)
-			mr.results <- job
-			continue
-		}
-		mr.pool.Put(fr)
-		decoded := buf.Bytes()
-		if uint32(len(decoded)) != job.wantISZ {
-			job.err = ErrISIZE
-		} else if crc32.ChecksumIEEE(decoded) != job.wantCRC {
-			job.err = ErrChecksum
-		} else {
-			job.decoded = decoded
-		}
-		mr.results <- job
+func (mr *MultiReader) decode(job *decodeJob) {
+	fr := mr.pool.Get().(io.ReadCloser)
+	if rs, ok := fr.(kflate.Resetter); ok {
+		_ = rs.Reset(bytes.NewReader(job.deflated), nil)
 	}
+	var buf bytes.Buffer
+	job.decoded, job.err = inflateBlock(&buf, fr, job.wantISZ, job.wantCRC)
+	mr.pool.Put(fr)
+	job.deflated = nil
 }
 
-// collect receives decoded blocks out of order, buffers them by sequence
-// number, and writes their payloads into the ordered pipe strictly in
-// sequence. It closes the pipe writer with the first error encountered (or nil
-// on a clean EOF).
-func (mr *MultiReader) collect() {
-	var want int64
-	pending := make(map[int64]*decodeJob)
-	var finalErr error
-	sawEOF := false
-	for job := range mr.results {
-		pending[job.seq] = job
-		for {
-			next, ok := pending[want]
+func (mr *MultiReader) nextBlock() error {
+	job := mr.pending[mr.want]
+	delete(mr.pending, mr.want)
+	for job == nil {
+		select {
+		case <-mr.done:
+			return io.ErrClosedPipe
+		case next, ok := <-mr.results:
 			if !ok {
-				break
+				return ErrTruncated
 			}
-			delete(pending, want)
-			if next.err != nil {
-				finalErr = next.err
-				goto done
+			if next.seq == mr.want {
+				job = next
+			} else {
+				mr.pending[next.seq] = next
 			}
-			if next.eof {
-				sawEOF = true
-				goto done
-			}
-			if _, err := mr.pw.Write(next.decoded); err != nil {
-				finalErr = err
-				goto done
-			}
-			want++
 		}
 	}
-done:
-	if finalErr == nil && !sawEOF {
-		// The stream ended without the canonical EOF block.
-		finalErr = ErrTruncated
+	mr.want++
+	<-mr.inFlight
+	mr.blockCoff = mr.nextBlockCoff
+	mr.nextBlockCoff += uint64(job.compressedSize)
+	mr.block = job.decoded
+	mr.off = 0
+	if job.eof {
+		return io.EOF
 	}
-	mr.pw.CloseWithError(finalErr)
-	// Drain any straggler results so workers/feed never block on a full
-	// channel after we have stopped reading from the pipe.
-	for range mr.results {
-	}
+	return job.err
 }
 
 // Read delivers the next decoded bytes in order.
@@ -236,23 +218,60 @@ func (mr *MultiReader) Read(p []byte) (int, error) {
 	if mr.seq != nil {
 		return mr.seq.Read(p)
 	}
-	return mr.pr.Read(p)
+	if mr.err != nil {
+		return 0, mr.err
+	}
+	select {
+	case <-mr.done:
+		return 0, io.ErrClosedPipe
+	default:
+	}
+
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for mr.off >= len(mr.block) {
+		if err := mr.nextBlock(); err != nil {
+			mr.err = err
+			_ = mr.Close()
+			return 0, err
+		}
+	}
+	n := copy(p, mr.block[mr.off:])
+	mr.off += n
+	return n, nil
 }
 
-// Close releases resources. For the sequential fallback it closes the inner
-// Reader; for the parallel path it tears down the pipe so the collector and
-// workers unwind. Close does not close the underlying source reader.
+// VirtualOffset returns the BGZF virtual offset of the next byte that Read
+// will deliver. At a block boundary it points to byte zero of the next block.
+func (mr *MultiReader) VirtualOffset() uint64 {
+	if mr.seq != nil {
+		return mr.seq.VirtualOffset()
+	}
+	if mr.off >= len(mr.block) {
+		return mr.nextBlockCoff << 16
+	}
+	return mr.blockCoff<<16 | uint64(mr.off)&0xFFFF
+}
+
+// DecompressedRemainder returns the bytes remaining in the current block.
+// The slice aliases the reader's block buffer and is valid until the next Read.
+func (mr *MultiReader) DecompressedRemainder() []byte {
+	if mr.seq != nil {
+		return mr.seq.DecompressedRemainder()
+	}
+	if mr.off >= len(mr.block) {
+		return nil
+	}
+	return mr.block[mr.off:]
+}
+
+// Close releases resources and stops parallel decoding. It leaves the
+// underlying source reader open.
 func (mr *MultiReader) Close() error {
 	if mr.seq != nil {
 		return mr.seq.Close()
 	}
-	if mr.closed {
-		return nil
-	}
-	mr.closed = true
-	if mr.pr != nil {
-		// Unblock the collector if a reader abandoned the stream early.
-		_ = mr.pr.CloseWithError(io.ErrClosedPipe)
-	}
+	mr.stop.Do(func() { close(mr.done) })
 	return nil
 }

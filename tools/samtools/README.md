@@ -38,7 +38,8 @@ go build ./tools/samtools/cmd/samtools
 ```text
 samtools view     [options] <in.bam|in.sam> [region ...]
 samtools sort     [options] <in.bam|in.sam>
-samtools index    [options] <in.sorted.bam>
+samtools index    [options] <input> [output.index]
+samtools index    -M [options] <input> [...]
 samtools flagstat <in.bam|in.sam>
 samtools depth    [options] <in1.bam> [<in2.bam> ...]
 samtools fastq    [options] <in.bam|in.sam>
@@ -233,22 +234,21 @@ The output's `@HD SO:` field is rewritten to match the chosen order
 
 ### `samtools index`
 
-Builds a `.bai` index for a coordinate-sorted BAM. The on-disk format is
-exactly the BAI binary layout used by htslib: per-reference bin lists with
-two-uint64 chunks, a metadata pseudo-bin (37450) carrying the per-ref
-(firstVOff, lastVOff) and (mapped, unmapped) tallies, a linear index of
-16-Kbp tile entries, and an optional `n_no_coor` trailer for unplaced
-records.
+Index a sorted BAM, BGZF-compressed SAM or CRAM file. Each reference
+must occupy a contiguous block with nondecreasing positions, followed by
+unplaced records. CRAM always produces a CRAI.
 
-| Short | Long                  | Description                                  |
-|-------|-----------------------|----------------------------------------------|
-| `-b`  | `--bai`               | Emit `.bai` (default).                       |
-| `-c`  | `--csi`               | Emit `.csi` (for references > 512 Mb).       |
-| `-m`  | `--min-shift N`       | CSI bin-hierarchy `min_shift` (default 14;   |
-|       |                       | `--csi-min-shift` is accepted as an alias).  |
-| `-o`  | `--output PATH`       | Index output path (default `<input>.bai`,    |
-|       |                       | or `<input>.csi` with `-c`).                 |
-| `-@`  | `--threads N`         | Accepted; single-threaded.                   |
+| Short | Long | Description |
+|---|---|---|
+| `-b` | `--bai` | Select BAI for BAM or compressed SAM (default). |
+| `-c` | `--csi` | Select CSI, including for positions beyond the BAI limit. |
+| `-m` | `--min-shift N` | Select CSI with interval size 2^N (default 14). Nonpositive N selects BAI. |
+| `-M` | | Index multiple inputs, stopping on the first failure. |
+| `-o` | `--output PATH` | Choose a destination for one input. A second positional path is also accepted for a new or recognized index. |
+| `-@` | `--threads N` | Use parallel BGZF decoding. |
+
+The last format selector wins. Without an explicit destination, the
+command appends `.bai`, `.csi` or `.crai` to each input path.
 
 ```bash
 samtools sort -o sorted.bam in.bam

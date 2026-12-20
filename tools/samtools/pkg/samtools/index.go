@@ -1,11 +1,17 @@
 package samtools
 
 import (
+	"bufio"
+	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bam"
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bgzf"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/cram"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/iohelper"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
@@ -23,42 +29,67 @@ type IndexOptions struct {
 	// when SelectCSI is true. Zero (or any non-positive value) selects the
 	// htslib default of 14.
 	CSIMinShift int
-	// Threads is accepted but ignored — the v1 index pipeline is
-	// single-threaded.
+	// Diagnostics receives warnings for recoverable input conditions.
+	Diagnostics io.Writer
+	// Threads controls parallel BGZF decompression.
 	Threads int
 }
 
-// Index reads a coordinate-sorted BAM stream from in, builds an index in
-// memory, and writes it to out. The input must be a coordinate-sorted BAM
-// (the @HD SO:coordinate header is not strictly required, but the records
-// must arrive in increasing (refID, pos) order — for our use case the
-// `samtools sort` output guarantees this). When opts.SelectCSI is set a
-// BGZF-compressed .csi index is written; otherwise a plain .bai index.
+func indexCSISettings(h *sam.Header, opts IndexOptions) (int32, int32) {
+	var longest int64
+	for _, ref := range h.Refs {
+		longest = max(longest, int64(ref.Length))
+	}
+	return indexCSIForLength(longest, opts)
+}
+
+func indexCSIForLength(longest int64, opts IndexOptions) (int32, int32) {
+	shift := int32(opts.CSIMinShift)
+	if shift <= 0 {
+		shift = bam.DefaultCSIMinShift
+	}
+	// Avoid overflowing the nine-level capacity calculation for a
+	// large minimum shift. Ordinary BAM references fit in the root.
+	if shift > 35 {
+		var depth int32
+		for shift+depth*3 <= 59 && longest > (int64(1)<<(shift+depth*3))-256 {
+			depth++
+		}
+		return shift, depth
+	}
+	return tabix.AdjustCSISettings(longest, shift)
+}
+
+// Index builds a BAI or CSI from a sorted BGZF BAM or SAM stream.
 func Index(in io.Reader, out io.Writer, opts IndexOptions) error {
-	br, err := sam.NewBAMReader(in)
+	if opts.SelectCSI && opts.CSIMinShift > 62 {
+		return fmt.Errorf("invalid min_shift %d", opts.CSIMinShift)
+	}
+	// Both BAM and compressed SAM have a BGZF header. Inspect the decoded
+	// magic and replay the consumed compressed bytes, including read-ahead.
+	var prefix bytes.Buffer
+	z, err := bgzf.NewReader(io.TeeReader(in, &prefix))
+	if err != nil {
+		return err
+	}
+	var magic [4]byte
+	_, err = io.ReadFull(z, magic[:])
+	z.Close()
+	if err != nil && err != io.ErrUnexpectedEOF {
+		return fmt.Errorf("not BGZF compressed: %w", err)
+	}
+	src := io.MultiReader(&prefix, in)
+	if string(magic[:]) != "BAM\x01" {
+		return indexBGZFSAM(src, out, opts)
+	}
+	br, err := sam.NewBAMReaderThreaded(src, opts.Threads)
 	if err != nil {
 		return err
 	}
 	defer br.Close()
-
 	hdr := br.Header()
 	if opts.SelectCSI {
-		// htslib's sam_index picks the CSI hierarchy depth dynamically from
-		// the longest reference (hts_adjust_csi_settings) starting from
-		// min_shift 14 (or the user's -m value) and n_lvls 0 — it does NOT
-		// always use the BAI-equivalent depth 5. Reproduce that so the .csi
-		// is byte-identical to `samtools index -c`.
-		minShift := int32(opts.CSIMinShift)
-		if minShift <= 0 {
-			minShift = bam.DefaultCSIMinShift
-		}
-		var maxLen int64
-		for _, r := range hdr.Refs {
-			if int64(r.Length) > maxLen {
-				maxLen = int64(r.Length)
-			}
-		}
-		minShift, depth := tabix.AdjustCSISettings(maxLen, minShift)
+		minShift, depth := indexCSISettings(hdr, opts)
 		idx, err := bam.BuildCSI(br, len(hdr.Refs), minShift, depth)
 		if err != nil {
 			return err
@@ -80,95 +111,133 @@ func BuildBAI(br *sam.BAMReader, numRefs int) (*bam.BAIIndex, error) {
 	return bam.BuildBAI(br, numRefs)
 }
 
-// IndexFile reads the alignment file at inPath, builds the appropriate
-// index, and writes it to outPath. The index kind is chosen from the
-// input format and options: a BAM file gets a BAI written to
-// <inPath>.bai by default, or a .csi written to <inPath>.csi when
-// opts.SelectCSI is set, while a CRAM file gets a CRAI written to
-// <inPath>.crai. When outPath is non-empty it overrides the default
-// destination.
-func IndexFile(inPath, outPath string, opts IndexOptions) error {
-	isCRAM, err := inputIsCRAM(inPath)
+// IndexFiles resolves the legacy second positional destination before
+// processing a batch. An existing alignment must never become an output.
+func IndexFiles(paths []string, output string, multiple bool, opts IndexOptions) error {
+	if len(paths) == 2 && output == "" && indexDestination(paths[1]) {
+		output = paths[1]
+		paths = paths[:1]
+	}
+	if len(paths) > 1 {
+		if !multiple {
+			return fmt.Errorf("use -M to enable indexing more than one alignment file")
+		}
+		if output != "" {
+			return fmt.Errorf("can't use -o with multiple input alignment files")
+		}
+	}
+	for _, path := range paths {
+		if err := IndexFile(path, output, opts); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+func indexDestination(path string) bool {
+	if path == "-" {
+		return true
+	}
+	info, err := os.Stat(path)
 	if err != nil {
-		return err
+		return os.IsNotExist(err)
 	}
-	if isCRAM {
-		if outPath == "" {
-			outPath = inPath + ".crai"
+	if !info.Mode().IsRegular() {
+		return false
+	}
+	f, err := iohelper.OpenReader(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	r := bufio.NewReader(f)
+	head, err := r.Peek(4)
+	if err != nil {
+		return false
+	}
+	switch string(head) {
+	case "BAI\x01", "CSI\x01", "TBI\x01":
+		return true
+	}
+	line, err := r.ReadSlice('\n')
+	if err != nil && err != io.EOF {
+		return false
+	}
+	cols := strings.Split(strings.TrimSpace(string(line)), "\t")
+	switch {
+	case strings.HasSuffix(path, ".fai") && len(cols) == 5, strings.HasSuffix(path, ".fqi") && len(cols) == 6:
+		cols = cols[1:]
+	case len(cols) == 6:
+	default:
+		return false
+	}
+	for _, s := range cols {
+		if _, err := strconv.ParseInt(s, 10, 64); err != nil {
+			return false
 		}
-		return indexCRAMFile(inPath, outPath)
 	}
-	if outPath == "" {
-		if opts.SelectCSI {
-			outPath = inPath + ".csi"
-		} else {
-			outPath = inPath + ".bai"
-		}
-	}
-	in, err := os.Open(inPath)
+	return true
+}
+
+// IndexFile writes a CRAI for CRAM or a BAI/CSI for BGZF BAM or SAM.
+// A dash selects standard input or output. Named indexes are installed
+// atomically so a failed build leaves the original index intact.
+func IndexFile(inPath, outPath string, opts IndexOptions) error {
+	in, err := iohelper.OpenRaw(inPath)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-
-	// Materialise to a sibling tmp file then rename so a half-written index
-	// never replaces a real one.
+	format, src, err := iohelper.DetectFormat(in)
+	if err != nil {
+		return err
+	}
+	if outPath == "" {
+		switch {
+		case format == iohelper.FormatCRAM:
+			outPath = inPath + ".crai"
+		case opts.SelectCSI:
+			outPath = inPath + ".csi"
+		default:
+			outPath = inPath + ".bai"
+		}
+	}
+	write := func(w io.Writer) error {
+		if format == iohelper.FormatCRAM {
+			entries, err := cram.BuildCRAI(src)
+			if err != nil {
+				return err
+			}
+			return cram.WriteCRAI(w, entries)
+		}
+		if f, ok := in.(*os.File); ok && opts.Diagnostics != nil && format == iohelper.FormatBAM {
+			if st, err := f.Stat(); err == nil && st.Mode().IsRegular() && st.Size() >= int64(len(bgzf.EOFBlock)) {
+				tail := make([]byte, len(bgzf.EOFBlock))
+				if _, err := f.ReadAt(tail, st.Size()-int64(len(tail))); err == nil && !bytes.Equal(tail, bgzf.EOFBlock) {
+					fmt.Fprintln(opts.Diagnostics, "[W::bam_hdr_read] EOF marker is absent. The input is probably truncated")
+				}
+			}
+		}
+		return Index(src, w, opts)
+	}
+	if outPath == "-" {
+		return write(os.Stdout)
+	}
+	if inPath == outPath {
+		return fmt.Errorf("index destination is the input file")
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(outPath), ".idx.tmp.")
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpName) }
-	if err := Index(in, tmp, opts); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return err
-	}
-	return os.Rename(tmpName, outPath)
-}
-
-// inputIsCRAM reports whether the file at inPath is a CRAM stream. It
-// sniffs the leading bytes through iohelper's format detector; a SAM or
-// BAM file reports false.
-func inputIsCRAM(inPath string) (bool, error) {
-	f, err := os.Open(inPath)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	format, _, err := iohelper.DetectFormat(f)
-	if err != nil {
-		return false, err
-	}
-	return format == iohelper.FormatCRAM, nil
-}
-
-// indexCRAMFile builds a .crai index for the CRAM at inPath and writes it
-// to outPath. The index is materialised to a sibling temp file and then
-// renamed so a half-written .crai never replaces a real one.
-func indexCRAMFile(inPath, outPath string) error {
-	entries, err := cram.BuildCRAIFile(inPath)
+	defer os.Remove(tmp.Name())
+	err = write(tmp)
+	closeErr := tmp.Close()
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(outPath), ".crai.tmp.")
-	if err != nil {
-		return err
+	if closeErr != nil {
+		return closeErr
 	}
-	tmpName := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpName) }
-	if err := cram.WriteCRAI(tmp, entries); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return err
-	}
-	return os.Rename(tmpName, outPath)
+	return os.Rename(tmp.Name(), outPath)
 }

@@ -302,3 +302,49 @@ func TestBAIMetaAccessorsMissing(t *testing.T) {
 		t.Error("expected MetaBounds(bad refID) → false")
 	}
 }
+
+func TestIndexOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		coords [][2]int
+		valid  bool
+	}{
+		{"ties and reference blocks", [][2]int{{1, 50}, {1, 50}, {0, 10}, {-1, 0}}, true},
+		{"unsorted", [][2]int{{0, 50}, {0, 49}}, false},
+		{"discontiguous", [][2]int{{0, 0}, {1, 0}, {0, 1}}, false},
+		{"after unplaced", [][2]int{{-1, 0}, {1, 0}}, false},
+		{"outside index", [][2]int{{0, 1 << 29}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bai, csi := NewBAIBuilder(2), NewCSIBuilder(2, 14, 5)
+			for i, p := range tc.coords {
+				a := bai.AddRecord(p[0], p[1], p[1]+1, uint64(i), uint64(i+1), true)
+				b := csi.AddRecord(p[0], int64(p[1]), int64(p[1])+1, uint64(i), uint64(i+1), true)
+				ok := tc.valid || i < len(tc.coords)-1
+				if (a == nil) != ok || (b == nil) != ok {
+					t.Fatalf("record %d: BAI %v, CSI %v, want success=%t", i, a, b, ok)
+				}
+			}
+		})
+	}
+}
+
+func TestLinearIndexBackfillsGaps(t *testing.T) {
+	b := NewBAIBuilder(1)
+	for i, pos := range []int{1 << 14, 4 << 14} {
+		off := uint64(100 + i*100)
+		if err := b.AddRecord(0, pos, pos+1, off, off+1, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := b.Finish().Refs[0].Linear
+	want := []uint64{100, 100, 200, 200, 200}
+	if len(got) != len(want) {
+		t.Fatalf("offsets %v", got)
+	}
+	for i, x := range got {
+		if x != want[i] {
+			t.Errorf("tile %d got %d want %d", i, x, want[i])
+		}
+	}
+}

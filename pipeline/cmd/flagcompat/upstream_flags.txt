@@ -140,8 +140,9 @@ samtools/view  S b B c C t h 1 H o O q f F G u l r T R N d D L s @ m x U M X e p
                write-index verbosity
 samtools/sort  l m n N o O T @ t M I K u R w H threads no-PG template-coordinate \
                input-fmt input-fmt-option output-fmt output-fmt-option reference write-index verbosity
-samtools/index b c m M o @ output bai csi min-shift \
-               input-fmt input-fmt-option output-fmt output-fmt-option reference threads write-index verbosity
+# index handles only threads from SAM_OPT_GLOBAL_OPTIONS. The other
+# registered globals reach the usage-error branch in bam_index.c.
+samtools/index b c m M o @ output bai csi min-shift threads
 samtools/flagstat @ O threads output-fmt input-fmt input-fmt-option reference write-index verbosity
 samtools/depth @ q Q J H d m l g G o a r X f b s min-MQ min-mq min-BQ min-bq excl-flags \
                incl-flags require-flags threads input-fmt input-fmt-option reference write-index verbosity

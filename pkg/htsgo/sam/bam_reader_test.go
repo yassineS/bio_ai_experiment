@@ -16,6 +16,19 @@ import (
 // independently of the BAM writer.
 func buildHexBAM(t *testing.T) []byte {
 	t.Helper()
+	payload, _ := hexBAMPayload()
+	var bgz bytes.Buffer
+	w := bgzip.NewWriter(&bgz)
+	if _, err := w.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("bgzip close: %v", err)
+	}
+	return bgz.Bytes()
+}
+
+func hexBAMPayload() ([]byte, int) {
 	var payload bytes.Buffer
 
 	// Header.
@@ -28,6 +41,8 @@ func buildHexBAM(t *testing.T) []byte {
 	binary.Write(&payload, binary.LittleEndian, int32(len(name)))
 	payload.Write(name)
 	binary.Write(&payload, binary.LittleEndian, int32(1000)) // l_ref
+
+	headerLen := payload.Len()
 
 	// Record body.
 	var body bytes.Buffer
@@ -56,14 +71,7 @@ func buildHexBAM(t *testing.T) []byte {
 	binary.Write(&payload, binary.LittleEndian, int32(body.Len()))
 	payload.Write(body.Bytes())
 
-	// Wrap in BGZF.
-	var bgz bytes.Buffer
-	w := bgzip.NewWriter(&bgz)
-	w.Write(payload.Bytes())
-	if err := w.Close(); err != nil {
-		t.Fatalf("bgzip close: %v", err)
-	}
-	return bgz.Bytes()
+	return payload.Bytes(), headerLen
 }
 
 func TestBAMReaderHexCrafted(t *testing.T) {
@@ -118,9 +126,10 @@ func TestBAMReaderBadMagic(t *testing.T) {
 	w := bgzip.NewWriter(&bgz)
 	w.Write([]byte("NOPE\x00\x00\x00\x00"))
 	w.Close()
-	_, err := NewBAMReader(bytes.NewReader(bgz.Bytes()))
-	if err == nil {
-		t.Error("expected error for bad magic")
+	for _, threads := range []int{1, 4} {
+		if _, err := NewBAMReaderThreaded(bytes.NewReader(bgz.Bytes()), threads); err != ErrNotBAM {
+			t.Errorf("threads = %d: got %v, want ErrNotBAM", threads, err)
+		}
 	}
 }
 
@@ -367,5 +376,73 @@ func TestNewReaderAutoDetect(t *testing.T) {
 	}
 	if _, ok := r2.(*BAMReader); !ok {
 		t.Errorf("expected BAMReader, got %T", r2)
+	}
+}
+
+func TestBAMReaderThreadedVirtualOffsets(t *testing.T) {
+	payload, headerLen := hexBAMPayload()
+	record := payload[headerLen:]
+
+	// Split the first record's size prefix across blocks, end the second
+	// record at the next block boundary, and place the third in its own block.
+	var compressed bytes.Buffer
+	w := bgzip.NewWriter(&compressed)
+	firstEnd := headerLen + 2
+	if _, err := w.Write(payload[:firstEnd]); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	secondStart := uint64(compressed.Len()) << 16
+	if _, err := w.Write(payload[firstEnd:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	thirdStart := uint64(compressed.Len()) << 16
+	if _, err := w.Write(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	serial, err := NewBAMReader(bytes.NewReader(compressed.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serial.Close()
+	threaded, err := NewBAMReaderThreaded(bytes.NewReader(compressed.Bytes()), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer threaded.Close()
+
+	offsets := []uint64{
+		uint64(headerLen),
+		secondStart + uint64(len(record)-2),
+		thirdStart,
+		uint64(compressed.Len()-len(bgzip.EOFBlock)) << 16,
+	}
+	for i, want := range offsets {
+		seqOffset, threadOffset := serial.VirtualOffset(), threaded.VirtualOffset()
+		if seqOffset != want || threadOffset != want {
+			t.Fatalf("position %d: serial offset %#x, threaded offset %#x, want %#x", i, seqOffset, threadOffset, want)
+		}
+		seqRecord, seqErr := serial.ReadRaw()
+		threadRecord, threadErr := threaded.ReadRaw()
+		if i == len(offsets)-1 {
+			if seqErr != io.EOF || threadErr != io.EOF {
+				t.Fatalf("EOF: serial error %v, threaded error %v", seqErr, threadErr)
+			}
+		} else if seqErr != nil || threadErr != nil || !bytes.Equal(seqRecord, threadRecord) {
+			t.Fatalf("record %d: serial error %v, threaded error %v, records equal %t",
+				i, seqErr, threadErr, bytes.Equal(seqRecord, threadRecord))
+		}
 	}
 }

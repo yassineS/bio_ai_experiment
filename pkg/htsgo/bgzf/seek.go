@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	kflate "github.com/klauspost/compress/flate"
-	"hash/crc32"
 	"io"
 	"sort"
+
+	kflate "github.com/klauspost/compress/flate"
 )
 
 // ErrSeekPastEnd indicates that a requested uncompressed offset is beyond the
@@ -163,17 +163,10 @@ func (sr *SeekReader) loadBlock(caddr, uaddr int64) error {
 
 	fr := kflate.NewReader(bytes.NewReader(deflated))
 	defer fr.Close()
-	out := make([]byte, 0, wantISIZE)
-	buf := bytes.NewBuffer(out)
-	if _, err := io.Copy(buf, fr); err != nil {
+	var buf bytes.Buffer
+	decoded, err := inflateBlock(&buf, fr, wantISIZE, wantCRC)
+	if err != nil {
 		return err
-	}
-	decoded := buf.Bytes()
-	if uint32(len(decoded)) != wantISIZE {
-		return ErrISIZE
-	}
-	if crc32.ChecksumIEEE(decoded) != wantCRC {
-		return ErrChecksum
 	}
 	sr.curBlock = decoded
 	sr.curUAddr = uaddr

@@ -78,6 +78,7 @@ type baiRefBuilder struct {
 // Callers add records sequentially in BAM order via AddRecord, then call
 // Finish to obtain the populated BAIIndex.
 type BAIBuilder struct {
+	sortOrder indexOrder
 	refs      []*baiRefBuilder
 	noCoor    uint64
 	totalRefs int
@@ -119,6 +120,9 @@ func (b *BAIBuilder) AddRecord(refID, beg, end int, vBeg, vEnd uint64, mapped bo
 		end = beg + 1
 	}
 	ref := b.refs[refID]
+	if err := b.sortOrder.check(refID, int64(beg), int64(end), 1<<29, ref.haveOff, b.noCoor); err != nil {
+		return err
+	}
 
 	// Update meta bookkeeping.
 	if !ref.haveOff || vBeg < ref.firstVOff {
@@ -170,27 +174,13 @@ func (b *BAIBuilder) AddRecord(refID, beg, end int, vBeg, vEnd uint64, mapped bo
 	return nil
 }
 
-// Finish finalises the linear indices (carry-forward the last seen offset
-// over sentinel slots, per htslib) and returns the assembled BAIIndex.
+// Finish fills gaps in the linear indices and returns the assembled BAIIndex.
 func (b *BAIBuilder) Finish() *BAIIndex {
 	idx := &BAIIndex{NoCoor: b.noCoor, Refs: make([]BAIRef, b.totalRefs)}
 	for i, ref := range b.refs {
 		// Linear-index finalize.
 		lin := ref.linear
-		var last uint64
-		seen := false
-		for j := range lin {
-			if lin[j] == ^uint64(0) {
-				if seen {
-					lin[j] = last
-				} else {
-					lin[j] = 0
-				}
-			} else {
-				last = lin[j]
-				seen = true
-			}
-		}
+		fillLinearGaps(lin)
 		// Assemble bins in first-appearance (insertion) order, then append
 		// the meta pseudo-bin last, exactly as htslib inserts them into its
 		// per-reference khash. OrderBins then reproduces htslib's khash

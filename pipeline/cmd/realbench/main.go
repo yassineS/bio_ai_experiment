@@ -56,6 +56,7 @@ func run(argv []string) int {
 		ourBin  = fs.String("our-bin", "", "dir of our built tool binaries; if empty, build them into a temp dir from tools/*/cmd")
 		upBin   = fs.String("upstream-bin", "", "dir of upstream tool binaries; default resolves the vendored reference_code/ build locations")
 		reps    = fs.Int("reps", 3, "measurement repetitions (wall/CPU = min, RSS = max)")
+		filter  = fs.String("run", "", "regular expression matching tool/case (default: all cases)")
 		outDir  = fs.String("out", "", "report output directory (default: current directory)")
 		tmpRoot = fs.String("tmp", "", "scratch directory for intermediate files (default: system temp). Point this at the task work dir on cloud/Fusion so scratch is fast, visible, and off the small instance root volume.")
 		reportO = fs.Bool("report-only", false, "always exit 0 even when divergences or execution errors are found; use for benchmark collection (the default exits 1 on DIFF to gate CI).")
@@ -72,6 +73,11 @@ func run(argv []string) int {
 	}
 	if *reps < 1 {
 		*reps = 1
+	}
+	cfg, err := realbench.WithFilter(realbench.Config{Tier: *tier}, *filter)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "realbench:", err)
+		return 1
 	}
 
 	// Scratch root: default to the system temp dir, but honour -tmp so cloud runs
@@ -95,14 +101,11 @@ func run(argv []string) int {
 	var notes []string
 	resolver := realbench.NewBinResolver(*ourBin, *upBin, ourCache, &notes)
 
-	cfg := realbench.Config{
-		Tier:    *tier,
-		Inputs:  realbench.ResolveInputs(*ref, *bam, *cram, *vcf, *fastq1, *fastq2, *bed, *gff),
-		Reps:    *reps,
-		OutDir:  *outDir,
-		TmpDir:  tmpDir,
-		Verbose: *verbose,
-	}
+	cfg.Inputs = realbench.ResolveInputs(*ref, *bam, *cram, *vcf, *fastq1, *fastq2, *bed, *gff)
+	cfg.Reps = *reps
+	cfg.OutDir = *outDir
+	cfg.TmpDir = tmpDir
+	cfg.Verbose = *verbose
 	cfg = realbench.WithResolver(cfg, resolver)
 
 	if *verbose {

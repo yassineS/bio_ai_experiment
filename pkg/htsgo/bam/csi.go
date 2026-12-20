@@ -53,7 +53,7 @@ type CSIIndex struct {
 // BinLimit() is the regular-bin count (n_bins), so the meta bin is
 // BinLimit() + 1.
 func MetaBinCSI(minShift, depth int32) uint32 {
-	c := tabix.NewCSI(minShift, depth)
+	c := &tabix.CSI{MinShift: minShift, Depth: depth}
 	return c.BinLimit() + 1
 }
 
@@ -86,6 +86,7 @@ type csiRefBuilder struct {
 // Callers add records sequentially in BAM order via AddRecord, then call
 // Finish to obtain the populated CSIIndex.
 type CSIBuilder struct {
+	sortOrder indexOrder
 	csi       *tabix.CSI
 	refs      []*csiRefBuilder
 	noCoor    uint64
@@ -93,17 +94,20 @@ type CSIBuilder struct {
 }
 
 // NewCSIBuilder creates an empty CSI builder over numRefs reference
-// sequences. minShift and depth select the bin hierarchy; non-positive
-// values fall back to DefaultCSIMinShift / DefaultCSIDepth.
+// sequences. A positive minimum shift with depth zero selects a single
+// root bin for short references. Two zeros select the BAI-like defaults.
 func NewCSIBuilder(numRefs int, minShift, depth int32) *CSIBuilder {
+	if minShift <= 0 && depth == 0 {
+		depth = DefaultCSIDepth
+	}
 	if minShift <= 0 {
 		minShift = DefaultCSIMinShift
 	}
-	if depth <= 0 {
+	if depth < 0 {
 		depth = DefaultCSIDepth
 	}
 	b := &CSIBuilder{
-		csi:       tabix.NewCSI(minShift, depth),
+		csi:       &tabix.CSI{MinShift: minShift, Depth: depth},
 		totalRefs: numRefs,
 		refs:      make([]*csiRefBuilder, numRefs),
 	}
@@ -130,6 +134,9 @@ func (b *CSIBuilder) AddRecord(refID int, beg, end int64, vBeg, vEnd uint64, map
 		end = beg + 1
 	}
 	ref := b.refs[refID]
+	if err := b.sortOrder.check(refID, int64(beg), int64(end), b.csi.MaxPos(), ref.haveOff, b.noCoor); err != nil {
+		return err
+	}
 	if !ref.haveOff || vBeg < ref.firstVOff {
 		ref.firstVOff = vBeg
 		ref.haveOff = true
@@ -234,6 +241,7 @@ func (b *CSIBuilder) Finish() *CSIIndex {
 	b.csi.NoCoor = b.noCoor
 	b.csi.Refs = make([]tabix.CSIRef, b.totalRefs)
 	for i, ref := range b.refs {
+		fillLinearGaps(ref.linear)
 		// Assemble bins in first-appearance (insertion) order, then append
 		// the meta pseudo-bin last, mirroring htslib's khash insertion
 		// order. OrderBins reproduces htslib's khash iteration order and
@@ -284,15 +292,15 @@ func (b *CSIBuilder) Finish() *CSIIndex {
 }
 
 // BuildCSI streams every record from a BAMReader and returns the
-// assembled BAM `.csi` index. It does not validate sort order — callers
-// must pass a coordinate-sorted BAM. minShift and depth parameterise the
+// assembled BAM `.csi` index. It checks coordinate order. minShift and depth parameterise the
 // bin hierarchy; pass 0 for the htslib defaults.
 func BuildCSI(br *sam.BAMReader, numRefs int, minShift, depth int32) (*CSIIndex, error) {
 	bld := NewCSIBuilder(numRefs, minShift, depth)
+	var rec sam.Record
 	for {
 		vBeg := br.VirtualOffset()
-		rec, err := br.Read()
-		if err == io.EOF {
+		err := br.ReadDepthInto(&rec, false)
+		if indexEOF(br, vBeg, err) {
 			break
 		}
 		if err != nil {
@@ -324,7 +332,7 @@ func BuildCSI(br *sam.BAMReader, numRefs int, minShift, depth int32) (*CSIIndex,
 // and BGZF-compresses it. A BAM `.csi` has an empty aux block.
 func WriteCSI(w io.Writer, idx *CSIIndex) error {
 	bw := bgzip.NewWriter(w)
-	if err := idx.CSI.Write(bw); err != nil {
+	if err := idx.CSI.WriteInBinOrder(bw); err != nil {
 		return err
 	}
 	return bw.Close()

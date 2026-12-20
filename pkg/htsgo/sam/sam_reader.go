@@ -154,7 +154,16 @@ func parseSAMRecord(line string) (*Record, error) {
 	}
 	rec := &Record{}
 	rec.QName = fields[0]
-	flag, err := strconv.ParseUint(fields[1], 10, 16)
+	// Like htslib, read plain flags as decimal and recognize octal and
+	// hexadecimal when the flag begins with a zero.
+	flagDigits, flagBase := fields[1], 10
+	if len(flagDigits) > 1 && flagDigits[0] == '0' {
+		flagBase = 8
+		if flagDigits[1] == 'x' || flagDigits[1] == 'X' {
+			flagDigits, flagBase = flagDigits[2:], 16
+		}
+	}
+	flag, err := strconv.ParseUint(flagDigits, flagBase, 16)
 	if err != nil {
 		return nil, fmt.Errorf("sam: bad FLAG %q: %w", fields[1], err)
 	}
