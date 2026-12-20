@@ -228,6 +228,12 @@ samtools fastq -1 r1.fq.gz -2 r2.fq.gz -c 6 paired.bam
 samtools fastq -T NM paired.bam > tagged.fq
 ```
 
+### `samtools flags`
+
+Run `samtools flags` for the bit table. Pass decimal, octal, hexadecimal or
+comma-separated names to print the mask in each representation.
+For example, `samtools flags 65 0x41 PAIRED,READ1` prints three equivalent rows.
+
 ### `samtools flagstat`
 
 Emits the classic 16-line summary:

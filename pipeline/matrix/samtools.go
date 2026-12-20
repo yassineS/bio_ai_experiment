@@ -31,6 +31,9 @@ package matrix
 // Skip: subsample -s (RNG differs).
 
 func init() {
+	Register(mkSam("flags", "flags_table", InputNone, ByteExact))
+	Register(mkSam("flags", "flags_numbers", InputNone, ByteExact, "0", "012", "0xfff", "65535"))
+	Register(mkSam("flags", "flags_names", InputNone, ByteExact, "read2,PAIRED,read2", "QCFAIL,dup"))
 	Register(samtoolsViewMatrix()...)
 	Register(samtoolsSortMatrix()...)
 	Register(samtoolsStatsFamily()...)

@@ -3121,26 +3121,18 @@ strong in-package unit tests. No full upstream-test-suite run yet.
 
 ### `samtools`
 
-**Status:** 24 of ~25 subcommands (~96%). `view`, `sort`, `index`, `depth`,
-`fastq`, `flagstat`, **`mpileup`** (wave-1 + tail wiring), PR #88's
-wave-1 tail (`merge`, `coverage`, `idxstats`, `cat`, `reheader`,
-`addreplacerg`, `fixmate`, `dict`, `split`, `quickcheck`), the
-heavy-hitter pair `markdup` + `stats`, the calmd/import pair
-(**`calmd`** + **`import`**), the niche pair landed in the
-phase/targetcut PR (**`phase`** + **`targetcut`**), and
-**`consensus`** (simple- and bayesian-mode FASTA/FASTQ/pileup; the
-Gap5 posterior caller and the NM-halo MAPQ adjustment are byte-faithful
-to upstream's default `MODE_RECALL`; `--het-only` and `--ignore-overlaps`
-landed in the #220–#225 wave).
+**Open.** The Go CLI exposes 28 of the 40 functional commands listed by
+`samtools 1.25 --help`, excluding help and version. The remaining commands
+are `ampliconclip`, `ampliconstats`, `bedcov`, `checksum`, `collate`,
+`cram-size`, `depad`, `fasta`, `head`, `reference`, `reset` and `samples`.
 
-**mpileup `-g/-u` BCF/genotype-likelihood output is now DONE** (it delegates
-to the ported bcftools mpileup engine — slices 1–4 plus both indel callers).
-The single genuine remaining samtools gap is **`consensus` pileup `-a`
-placeholder rows** (the `N\t0\t*\t*` deletion-only / zero-coverage emission;
-the per-position calls themselves are already correct). Everything else is
-either done or the cross-cutting multi-threading (`-@`) input-decode deferral.
+`TestSamtools125Inventory` tracks this upstream list separately from the
+Go command inventory. Command presence alone does not establish parity.
+The flag inventory still needs to cover every command, including `faidx`
+and `fqidx`. Check representative combinations, outputs and error paths
+against the upstream binary before closing each command.
 
-Missing subcommands (in rough priority order):
+Implementation notes for existing commands follow.
 
 - **`tview`** — alignment viewer, **all three display modes
   implemented**. The non-interactive **text (`-d T`) and HTML (`-d H`)**

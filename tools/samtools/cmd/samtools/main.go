@@ -29,6 +29,7 @@ Subcommands:
   view          Print, filter, or convert SAM/BAM records.
   sort          Sort alignments by coordinate, name, or tag.
   index         Build a BAI index for a coordinate-sorted BAM.
+  flags         Convert SAM flag names and numbers.
   flagstat      Print flag statistics for a SAM/BAM file.
   depth         Per-position depth across one or more BAMs.
   fastq         Convert SAM/BAM to FASTQ.
@@ -70,6 +71,12 @@ func main() {
 		os.Exit(runSort(os.Args[2:]))
 	case "index":
 		os.Exit(runIndex(os.Args[2:]))
+	case "flags":
+		if err := samtools.Flags(os.Stdout, os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "samtools flags:", err)
+			samtools.Flags(os.Stderr, nil)
+			os.Exit(1)
+		}
 	case "flagstat":
 		os.Exit(runFlagstat(os.Args[2:]))
 	case "depth":

@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -78,5 +79,29 @@ func TestMatrixInventory(t *testing.T) {
 			t.Errorf("duplicate case %s", key)
 		}
 		names[key] = true
+	}
+}
+
+// Keep the upstream denominator independent of the Go dispatch switch.
+// Source: samtools 1.25 --help, excluding help and version.
+func TestSamtools125Inventory(t *testing.T) {
+	commands := strings.Fields(`dict faidx fqidx index calmd fixmate
+reheader targetcut addreplacerg markdup ampliconclip collate
+cat consensus merge mpileup sort split
+quickcheck fastq fasta import reference reset
+bedcov coverage depth flagstat idxstats cram-size
+phase stats ampliconstats checksum flags head
+tview view depad samples`)
+	pending := strings.Fields(`ampliconclip ampliconstats bedcov checksum collate cram-size depad fasta head reference reset samples`)
+	seen := plannedFlags()
+	var gaps []string
+	for _, cmd := range commands {
+		if seen["samtools/"+cmd] == nil {
+			gaps = append(gaps, cmd)
+		}
+	}
+	slices.Sort(gaps)
+	if !slices.Equal(gaps, pending) {
+		t.Errorf("update samtools coverage and roadmap, missing %v", gaps)
 	}
 }
