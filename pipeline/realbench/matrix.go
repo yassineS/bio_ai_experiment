@@ -55,6 +55,18 @@ func samtoolsCells() []CellSpec {
 		{Tool: t, Name: "samtools_sort_n", Subcommand: "sort -n", Need: NeedBAM, Post: PostViewSAM,
 			OurArgs: []string{"sort", "-n", "-o", phOut, phBAM}, WriteOut: ".bam"},
 
+		// Alignment metadata, checksums and record transformations.
+		stdout(t, "samtools_head", "head -h -n", NeedBAM, "head", "-h", "3", "-n", "100", phBAM),
+		stdout(t, "samtools_head_cram", "head -T", NeedCRAM|NeedRef, "head", "-T", phRef, "-h", "0", "-n", "100", phCRAM),
+		stdout(t, "samtools_samples", "samples -h -i", NeedBAM, "samples", "-h", "-i", phBAM),
+		stdout(t, "samtools_checksum", "checksum -a", NeedBAM, "checksum", "-a", phBAM),
+		stdout(t, "samtools_cram_size", "cram-size -v", NeedCRAM, "cram-size", "-v", phCRAM),
+		stdout(t, "samtools_fasta", "fasta -n", NeedBAM, "fasta", "-n", phBAM),
+		stdout(t, "samtools_reset", "reset --no-PG", NeedBAM, "reset", "--no-PG", phBAM),
+		stdout(t, "samtools_bedcov", "bedcov -c -j", NeedBAM|NeedBED, "bedcov", "-c", "-j", phBED, phBAM),
+		stdout(t, "samtools_collate", "collate -O", NeedBAM, "collate", "-O", "--no-PG", "--output-fmt", "sam", "-n", "16", phBAM),
+		stdout(t, "samtools_reference", "reference -q", NeedBAM, "reference", "-q", phBAM),
+
 		// reporting / streaming-text.
 		stdout(t, "samtools_flagstat", "flagstat", NeedBAM, "flagstat", phBAM),
 		stdout(t, "samtools_idxstats", "idxstats", NeedBAM, "idxstats", phBAM),

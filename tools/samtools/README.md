@@ -1,7 +1,9 @@
 # samtools — pure-Go reimplementation
 
 `samtools` is a pure-Go reimplementation of the canonical
-[samtools](https://github.com/samtools/samtools) command. Slices landed so far:
+[samtools](https://github.com/samtools/samtools) command. The CLI exposes all 40 functional commands in samtools 1.25. See the
+[parity roadmap](../../docs/PARITY_ROADMAP.md#samtools) for remaining gaps.
+Selected features include the following.
 
 - a shared SAM/BAM I/O library at
   `pkg/htsgo/sam` (text SAM reader/writer plus a binary BAM
@@ -17,8 +19,6 @@
 - `samtools flagstat` — the classic 16-line alignment summary;
 - `samtools depth` — per-position depth across one or more BAMs; and
 - `samtools fastq` (and the `bam2fq` alias) — convert SAM/BAM to FASTQ.
-
-Subsequent PRs will continue to fill in the `mpileup` subcommand tail.
 
 `samtools` was a top early priority — the most widely-used CLI in genomics, with
 ~6.5M bioconda downloads over its lifetime.
@@ -51,6 +51,9 @@ samtools samples   [options] <input> [...]
 samtools fasta     [options] <in.sam|in.bam|in.cram>
 samtools bedcov    [options] <bed> <in1.bam|in1.cram> [...]
 samtools reset     [options] <in.sam|in.bam|in.cram>
+samtools checksum  [options] <input> [...]
+samtools ampliconclip -b intervals.bed [options] <input>
+samtools ampliconstats [options] intervals.bed <input> [...]
 samtools help
 samtools version
 ```
@@ -84,6 +87,27 @@ Convert padded alignments to ungapped coordinates. Use `-T padded.fa`
 to update dictionary lengths and translate mates on other contigs.
 Embedded reference records also work, but leave dictionary lengths
 unchanged. Output defaults to BAM on stdout. Use `-s` for SAM.
+
+### `samtools checksum`
+
+Compute checksums by read group. Use `-a` to include all fields, `-O` to
+check read order and `-m` to merge compatible reports. The checksum
+algorithm preserves upstream serialization for interoperability.
+
+### `samtools ampliconclip`
+
+Clip alignment ends at BED intervals. Output defaults to BAM on stdout.
+Use `--both-ends` for both ends, `--strand` for BED6 strand matching and
+`--hard-clip` to trim the sequence and qualities. The `-f` option saves
+the summary. Use `--primer-counts` and `--rejects-file` for per-interval
+counts and filtered records.
+
+### `samtools ampliconstats`
+
+Report per-file and combined statistics from strand-aware BED6 intervals
+and SAM, BAM or CRAM inputs. Group alternate forward entries before their
+reverse entries. Use `-d 1,10` to report multiple depth thresholds and
+`-s` to use read-group sample names.
 
 ### `samtools head`
 

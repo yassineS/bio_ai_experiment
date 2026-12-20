@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
-// AddOptionInputs creates synthetic array and classifier inputs in a private
+// AddOptionInputs creates synthetic alignment, array and classifier inputs in a private
 // run directory. Model arguments are prefixes without the .som suffix.
 func (m *Manifest) AddOptionInputs(dir string) error {
 	var array, vcf, table bytes.Buffer
@@ -48,7 +49,22 @@ func (m *Manifest) AddOptionInputs(dir string) error {
 			return err
 		}
 	}
-	for k, b := range map[string][]byte{"array": array.Bytes(), "somvcf": vcf.Bytes(), "somtable": table.Bytes(), "somgo": ours.Bytes(), "somup": up.Bytes(), "snps": []byte("chr1\t10\t.\tN\nchr2\t57\t.\tT\n")} {
+	// Paired BED6 intervals for ampliconclip and ampliconstats. Small
+	// contains reads spanning both ends, plus reads on unlisted contigs.
+	const primers = `chr1	5	30	amp1_L	0	+
+chr1	140	166	amp1_R	0	-
+chr1	400	430	amp2_L	0	+
+chr1	560	590	amp2_R	0	-
+chr2	300	330	amp3_L	0	+
+chr2	425	452	amp3_R	0	-
+`
+	for k, b := range map[string][]byte{
+		"array": array.Bytes(), "somvcf": vcf.Bytes(), "somtable": table.Bytes(),
+		"somgo": ours.Bytes(), "somup": up.Bytes(),
+		"snps":           []byte("chr1\t10\t.\tN\nchr2\t57\t.\tT\n"),
+		"primers":        []byte(primers),
+		"single_primers": []byte(primers[:strings.Index(primers, "chr2")]),
+	} {
 		path := filepath.Join(dir, k)
 		m.Files[k] = path
 		if k == "somgo" || k == "somup" {

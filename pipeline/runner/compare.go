@@ -101,6 +101,9 @@ func isProvenanceLine(ln []byte) bool {
 		return true
 	case bytes.HasPrefix(ln, []byte("##")) && isCommandHeader(ln):
 		return true
+	case bytes.HasPrefix(ln, []byte("SS\tSamtools version: ")), bytes.HasPrefix(ln, []byte("SS\tCommand line: ampliconstats ")):
+		// ampliconstats records executable metadata alongside the summary.
+		return true
 	case isStatsProvenance(ln):
 		return true
 	case bytes.HasPrefix(ln, []byte("INFO\tTime required")):

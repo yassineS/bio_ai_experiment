@@ -5,7 +5,6 @@ import (
 	"go/parser"
 	"go/token"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -92,7 +91,6 @@ quickcheck fastq fasta import reference reset
 bedcov coverage depth flagstat idxstats cram-size
 phase stats ampliconstats checksum flags head
 tview view depad samples`)
-	pending := strings.Fields(`ampliconclip ampliconstats checksum`)
 	seen := plannedFlags()
 	var gaps []string
 	for _, cmd := range commands {
@@ -100,8 +98,7 @@ tview view depad samples`)
 			gaps = append(gaps, cmd)
 		}
 	}
-	slices.Sort(gaps)
-	if !slices.Equal(gaps, pending) {
+	if len(gaps) > 0 {
 		t.Errorf("update samtools coverage and roadmap, missing %v", gaps)
 	}
 }

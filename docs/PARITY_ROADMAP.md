@@ -3121,15 +3121,19 @@ strong in-package unit tests. No full upstream-test-suite run yet.
 
 ### `samtools`
 
-**Open.** The Go CLI exposes 37 of the 40 functional commands listed by
-`samtools 1.25 --help`, excluding help and version. The remaining commands are
-`ampliconclip`, `ampliconstats` and `checksum`.
+**Open.** The Go CLI exposes all 40 functional commands listed by
+`samtools 1.25 --help`, excluding help and version. `TestSamtools125Inventory`
+requires a planned comparison for each command independently of the Go
+dispatch switch. The flag inventory now includes `faidx` and `fqidx`.
+The `flags` command accepts positional flag values.
 
-`TestSamtools125Inventory` tracks this upstream list separately from the
-Go command inventory. Command presence alone does not establish parity.
-The flag inventory still needs to cover every command, including `faidx`
-and `fqidx`. Check representative combinations, outputs and error paths
-against the upstream binary before closing each command.
+Use `go run ./pipeline/cmd/flagcompat -matrix` to inspect remaining option
+spellings. This counts explicit tokens in templates and misses bundled
+short flags. It does not verify that an option is effective. Coverage of
+format options, option combinations and error paths remains incomplete.
+In particular, exercise indexing and output format options on both FASTA
+and FASTQ extraction. See `docs/UPSTREAM_BUGS.md` for intentional differences
+in `bedcov`, `reference` and `ampliconclip`.
 
 Implementation notes for existing commands follow.
 

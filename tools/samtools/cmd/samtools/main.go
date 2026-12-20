@@ -39,6 +39,9 @@ Subcommands:
   reset         Restore primary reads to unaligned orientation.
   cram-size     Summarize CRAM block sizes and compression methods.
   depad         Convert padded alignments to unpadded coordinates.
+  checksum      Compute or merge alignment checksum reports.
+  ampliconclip  Clip alignments at intervals from a BED file.
+  ampliconstats Summarize per-interval alignment coverage and depth.
   depth         Per-position depth across one or more BAMs.
   fasta         Convert alignments to FASTA.
   fastq         Convert SAM/BAM to FASTQ.
@@ -104,6 +107,12 @@ func main() {
 		os.Exit(runCRAMSize(os.Args[2:]))
 	case "depad":
 		os.Exit(runDepad(os.Args[2:]))
+	case "checksum":
+		os.Exit(runChecksum(os.Args[2:]))
+	case "ampliconclip":
+		os.Exit(runAmpliconClip(os.Args[2:]))
+	case "ampliconstats":
+		os.Exit(runAmpliconStats(os.Args[2:]))
 	case "depth":
 		os.Exit(runDepth(os.Args[2:]))
 	case "fasta":

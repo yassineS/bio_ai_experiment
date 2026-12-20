@@ -1,36 +1,38 @@
 package matrix
 
-// This file registers the COMPREHENSIVE samtools matrix, spanning the 24 ported
-// subcommands. The smoke matrix (smoke.go) keeps a tiny `samtools view` slice
-// for the end-to-end loop; this file is the curated combinatorics layer on top.
-//
-// Comparison strategy (the recurring constraints):
-//
-//   - The runner runs ONE command per side and compares stdout (or output
-//     files written through an {out} prefix). It does NOT pipe or post-process,
-//     so a subcommand's parity has to be observable in a single command's text
-//     output.
-//   - Binary BGZF (BAM/CRAM) bytes are NOT byte-comparable: our klauspost
-//     deflate backend frames blocks differently from htslib though both decode
-//     identically (see the pipeline README). So every entry here that would
-//     otherwise emit BAM/CRAM is driven to emit TEXT instead — SAM via
-//     `-O sam` / `view`, pileup/coverage/depth tab text, or the FASTQ/FASTA
-//     conversions — and compared byte-exact on the decoded stream.
-//   - Several subcommands whose text-output path or upstream-faithful behaviour
-//     our port does not yet match are recorded as documented Skips (the same
-//     convention sickle/vcftools use): the divergence is real and surfaced for
-//     the samtools agent, not papered over.
-//
-// Subcommands compared byte-exact (text/decoded): view (BAM/CRAM, region,
-// -f/-F/-q/-c/-b/-h/-L bed), sort (name + coord via count), flagstat, idxstats,
-// stats, depth (-a/-b/-r), coverage, mpileup (documented Skip on a 0-depth
-// gap), calmd, consensus, dict, quickcheck, fastq/fasta, cat (count round-trip),
-// tview (text), and markdup / fixmate / addreplacerg / reheader / split /
-// import / merge (BAMDecoded; merge renames colliding @RG IDs under a fixed -s
-// seed) and phase (the full PS/M/FL/// + EV text report, byte-exact). Documented
-// Skip: subsample -s (RNG differs).
+// The matrix covers the 40 functional commands in samtools 1.25.
+// Compare text directly after provenance filtering and use the upstream
+// decoder for BAM output so compression choices do not affect the result.
 
 func init() {
+	Register(mkSam("ampliconstats", "ampliconstats_default", InputBAM, ByteExact, "{primers}", "{bam}"))
+	Register(mkSam("ampliconstats", "ampliconstats_combined", InputCRAM, ByteExact, "--min-depth", "1,2,10", "--pos-margin", "18", "--depth-bin", "0.1", "--tcoord-bin", "5", "--tcoord-min-count", "1", "--threads", "2", "--reference", "{fasta}", "--use-sample-name", "{primers}", "{bam}", "{cram}"))
+	report := mkSam("ampliconstats", "ampliconstats_single", InputCRAM, ByteExact, "--input-fmt", "cram", "--input-fmt-option", "reference={fasta}", "--single-ref", "--flag-filter", "UNMAP", "--flag-require", "0", "--max-amplicons", "2", "--max-amplicon-length", "500", "--tlen-adjust", "1", "-c", "1", "-o", "{out}.tsv", "{single_primers}", "{cram}")
+	report.OutputFiles = []string{".tsv"}
+	Register(report)
+
+	Register(mkSam("ampliconclip", "ampliconclip_default", InputBAM, BAMDecoded,
+		"-b", "{primers}", "--no-PG", "--output-fmt-option", "level=1", "{bam}"))
+	Register(mkSam("ampliconclip", "ampliconclip_both", InputCRAM, ByteExact,
+		"-b", "{primers}", "--no-PG", "--output-fmt", "sam", "--soft-clip", "--strand", "--both-ends",
+		"--original", "--keep-tag", "--tolerance", "8", "--clipped", "--no-excluded",
+		"--input-fmt-option", "reference={fasta}", "-@", "2", "{cram}"))
+	Register(mkSam("ampliconclip", "ampliconclip_hard", InputBAM, BAMDecoded,
+		"-b", "{primers}", "--no-PG", "--hard-clip", "--fail", "--fail-len", "136",
+		"--unmap-len", "125", "--threads", "2", "-u", "{bam}"))
+	// The CLI parity test compares -f statistics after stripping the
+	// invocation line, which contains per-run output paths.
+	clip := mkSam("ampliconclip", "ampliconclip_filtered", InputCRAM, ByteExact,
+		"-b", "{primers}", "--no-PG", "--strand", "--both-ends", "--filter-len", "115",
+		"-O", "sam", "-o", "{out}.sam", "--rejects-file", "{out}.reject.sam",
+		"--primer-counts", "{out}.counts", "-f", "{out}.stats", "--reference", "{fasta}", "--verbosity", "2", "{cram}")
+	clip.OutputFiles = []string{".sam", ".reject.sam", ".counts"}
+	Register(clip)
+
+	Register(mkSam("checksum", "checksum_default", InputBAM, ByteExact, "{bam}"))
+	Register(mkSam("checksum", "checksum_fields", InputBAM, ByteExact, "-PCMOqvT", "-N", "1000", "-t", "*", "-F", "SUPPLEMENTARY", "{bam}"))
+	Register(mkSam("checksum", "checksum_all", InputCRAM, ByteExact, "--all", "--threads", "2", "--input-fmt-option", "reference={fasta}", "{cram}"))
+	Register(mkSam("checksum", "checksum_legacy", InputBAM, ByteExact, "-VB", "-M", "--flag-mask", "0xfff", "{bam}"))
 	Register(mkSam("depad", "depad_bam", InputBAM, BAMDecoded, "--no-PG", "-1", "-T", "{fasta}", "{bam}"))
 	Register(mkSam("depad", "depad_text", InputBAM, ByteExact, "--no-PG", "-s", "--reference", "{fasta}", "{bam}"))
 	Register(mkSam("cram-size", "cram_size", InputCRAM, ByteExact, "{cram}"))

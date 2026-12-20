@@ -1792,3 +1792,13 @@ next MD operation without advancing the reference position. For a read
 starts with `ACGT`. The final two bases align at positions 8 and 9.
 The port emits `ACNNNNNGT` for the first nine positions, as checked by
 `TestReferenceSkippedBases`.
+
+## samtools ampliconclip drops aligned bases at a terminal deletion
+
+In samtools 1.25 a right trim ending inside a terminal deletion or reference
+skip can discard the preceding matches. A reverse read at position 100 with
+`10M5D` and ten sequence bases, clipped at BED interval `[112,114)`, yields
+`3D` with `--unmap-len -1`. This is inconsistent with the sequence length
+and upstream cannot read the resulting SAM. The Go implementation keeps
+`10M3D`. See `TestTrimAmplicon` in
+`tools/samtools/pkg/samtools/amplicon_trim_test.go`.

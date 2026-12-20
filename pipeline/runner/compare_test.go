@@ -478,3 +478,11 @@ func TestStreamDigestBoundedMemory(t *testing.T) {
 		t.Errorf("streamed digest %x != md5(stripProvenance(whole)) %x", sum, want)
 	}
 }
+
+func TestAmpliconStatsProvenance(t *testing.T) {
+	const data = "SS\tNumber of files:\t2\nSS\tReference length:\tchr1\t500\nFREADS\tfile\t9\n"
+	got := StripProvenance([]byte("SS\tSamtools version: 1.25\nSS\tCommand line: ampliconstats x.bed x.bam\n" + data))
+	if string(got) != data {
+		t.Errorf("summary after filtering = %q, want %q", got, data)
+	}
+}

@@ -160,6 +160,13 @@ samtools/mpileup A f r l q Q R C B d b o E G 6 O s x X a M rf ff incl-flags excl
                threads input-fmt input-fmt-option output-fmt output-fmt-option reference write-index verbosity
 samtools/idxstats @ X threads input-fmt input-fmt-option reference write-index verbosity
 samtools/head h headers n records input-fmt-option T reference @ threads verbosity
+samtools/faidx o output n length c continue r region-file i reverse-complement mark-strand fai-idx gzi-idx f fastq output-fmt-option @ threads write-index
+samtools/fqidx o output n length c continue r region-file i reverse-complement mark-strand fai-idx gzi-idx output-fmt-option @ threads write-index
+samtools/ampliconstats f flag-require F flag-filter a max-amplicons l max-amplicon-length d min-depth m pos-margin o output s use-sample-name t tlen-adjust b tcoord-bin c tcoord-min-count D depth-bin S single-ref I input-fmt input-fmt-option reference @ threads verbosity
+samtools/ampliconclip b o f u soft-clip hard-clip both-ends strand clipped fail filter-len fail-len unmap-len \
+               no-excluded rejects-file primer-counts original keep-tag tolerance no-PG input-fmt-option O \
+               output-fmt output-fmt-option reference @ threads write-index verbosity
+samtools/checksum f require-flags F exclude-flags b flag-mask c no-rev-comp t tags O in-order P check-pos C check-cigar M check-mate z sanitize N count o output q show-qc v verbose a all T tabs m merge B bamseqchksum V version-1 input-fmt-option @ threads
 samtools/depad s S u 1 C T reference o no-PG ? input-fmt-option output-fmt output-fmt-option write-index verbosity
 samtools/cram-size o output v verbose e encodings
 samtools/reference o output r region q quiet e embedded @ threads

@@ -1,6 +1,5 @@
 // Package samtools — minimal port of htslib's khash KHASH_MAP_INIT_INT64
-// hash table, just enough to reproduce upstream samtools `phase`
-// iteration order over the per-read fragment map.
+// hash table to reproduce samtools phase and ampliconstats iteration order.
 //
 // This is NOT a general khash port. It mirrors khash.h's bucket layout
 // and resize policy bit-for-bit so that the EV-line order emitted by
@@ -39,14 +38,18 @@ const (
 // fragKhash is the int64→frag table used by the upstream-style phase
 // emitter. Keys are X31_hash_string(QNAME) values, values are frag
 // structs allocated inline.
-type fragKhash struct {
+type fragKhash = int64Khash[frag]
+
+// int64Khash uses the same bucket order for all values. A zero-sized
+// value lets ampliconstats track only keys without allocating fragments.
+type int64Khash[V any] struct {
 	nBuckets   uint32
 	size       uint32
 	nOccupied  uint32
 	upperBound uint32
 	flags      []uint32 // 4 flag bits per byte ×4 ≈ 2 bits per bucket
 	keys       []uint64
-	vals       []frag
+	vals       []V
 }
 
 // newFragKhash returns an empty table; the first kh_put will allocate.
@@ -122,7 +125,7 @@ func khFlagSetIsDelTrue(flags []uint32, i uint32) {
 // bucket layout (and therefore the EV-line emit order, which is the
 // unstable ks_introsort_rseq permutation of equal-vpos frags) match
 // upstream samtools byte-for-byte even after the table grows.
-func (h *fragKhash) resize(newBuckets uint32) {
+func (h *int64Khash[V]) resize(newBuckets uint32) {
 	const hashUpper = 0.77
 	// kroundup32 first, then clamp to >=4 — matches khash.h order.
 	newBuckets = kroundup32(newBuckets)
@@ -143,7 +146,7 @@ func (h *fragKhash) resize(newBuckets uint32) {
 		newKeys := make([]uint64, newBuckets)
 		copy(newKeys, h.keys)
 		h.keys = newKeys
-		newVals := make([]frag, newBuckets)
+		newVals := make([]V, newBuckets)
 		copy(newVals, h.vals)
 		h.vals = newVals
 	}
@@ -196,7 +199,8 @@ func (h *fragKhash) resize(newBuckets uint32) {
 // h.vals[bucket].
 //
 // Matches kh_put_##name in khash.h.
-func (h *fragKhash) put(key uint64) (uint32, bool) {
+func (h *int64Khash[V]) put(key uint64) (uint32, bool) {
+	var zero V
 	// Resize check on every put.
 	if h.nOccupied >= h.upperBound {
 		if h.nBuckets > h.size*2 {
@@ -236,7 +240,7 @@ func (h *fragKhash) put(key uint64) (uint32, bool) {
 	if khFlagIsEmpty(h.flags, x) {
 		// brand new entry
 		h.keys[x] = key
-		h.vals[x] = frag{}
+		h.vals[x] = zero
 		khFlagSetIsBothFalse(h.flags, x)
 		h.size++
 		h.nOccupied++
@@ -245,7 +249,7 @@ func (h *fragKhash) put(key uint64) (uint32, bool) {
 	if khFlagIsDel(h.flags, x) {
 		// recycle deleted slot
 		h.keys[x] = key
-		h.vals[x] = frag{}
+		h.vals[x] = zero
 		khFlagSetIsBothFalse(h.flags, x)
 		h.size++
 		return x, true
@@ -257,7 +261,7 @@ func (h *fragKhash) put(key uint64) (uint32, bool) {
 // get looks up key without inserting. Returns the bucket index and
 // true when the key is present, or (nBuckets, false) when it isn't.
 // Matches kh_get_##name in khash.h.
-func (h *fragKhash) get(key uint64) (uint32, bool) {
+func (h *int64Khash[V]) get(key uint64) (uint32, bool) {
 	if h.nBuckets == 0 {
 		return 0, false
 	}
@@ -279,7 +283,7 @@ func (h *fragKhash) get(key uint64) (uint32, bool) {
 }
 
 // del marks bucket k as deleted. Matches kh_del_##name in khash.h.
-func (h *fragKhash) del(k uint32) {
+func (h *int64Khash[V]) del(k uint32) {
 	if k >= h.nBuckets || khFlagIsEither(h.flags, k) {
 		return
 	}
@@ -288,7 +292,7 @@ func (h *fragKhash) del(k uint32) {
 }
 
 // exist reports whether bucket k currently holds an entry.
-func (h *fragKhash) exist(k uint32) bool {
+func (h *int64Khash[V]) exist(k uint32) bool {
 	if k >= h.nBuckets {
 		return false
 	}
@@ -297,4 +301,4 @@ func (h *fragKhash) exist(k uint32) bool {
 
 // end returns kh_end(h) — the number of buckets, suitable as the
 // upper bound for an iteration `for k := 0; k < h.end(); k++`.
-func (h *fragKhash) end() uint32 { return h.nBuckets }
+func (h *int64Khash[V]) end() uint32 { return h.nBuckets }
