@@ -3,6 +3,7 @@ package samtools
 import (
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/alnio"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
@@ -183,6 +184,11 @@ func FlagstatThreaded(r io.Reader, w io.Writer, threads int) error {
 // path. Opening the raw file here (rather than a pre-decompressed stream) is
 // what lets the parallel BGZF reader engage.
 func FlagstatFile(path string, w io.Writer, threads int) error {
+	return FlagstatFileFormat(path, w, threads, "default")
+}
+
+// FlagstatFileFormat emits the requested text, JSON or TSV report.
+func FlagstatFileFormat(path string, w io.Writer, threads int, format string) error {
 	rd, err := alnio.OpenReaderThreaded(path, "", threads)
 	if err != nil {
 		return err
@@ -192,7 +198,73 @@ func FlagstatFile(path string, w io.Writer, threads int) error {
 	if err != nil {
 		return err
 	}
-	return c.Format(w)
+	switch format {
+	case "", "default":
+		return c.Format(w)
+	case "json", "tsv":
+		return c.formatTable(w, format == "json")
+	default:
+		return fmt.Errorf("unknown output format %q", format)
+	}
+}
+
+func (c *FlagstatCounts) formatTable(w io.Writer, json bool) error {
+	type row struct {
+		name  string
+		n     [2]int
+		denom *[2]int
+	}
+	rows := []row{
+		{"total", c.Total, nil}, {"primary", c.Primary, nil}, {"secondary", c.Secondary, nil}, {"supplementary", c.Supplementary, nil},
+		{"duplicates", c.Duplicates, nil}, {"primary duplicates", c.PrimaryDuplicates, nil},
+		{"mapped", c.Mapped, nil}, {"mapped %", c.Mapped, &c.Total},
+		{"primary mapped", c.PrimaryMapped, nil}, {"primary mapped %", c.PrimaryMapped, &c.Primary},
+		{"paired in sequencing", c.Paired, nil}, {"read1", c.Read1, nil}, {"read2", c.Read2, nil},
+		{"properly paired", c.ProperlyPaired, nil}, {"properly paired %", c.ProperlyPaired, &c.Paired},
+		{"with itself and mate mapped", c.WithItselfAndMate, nil}, {"singletons", c.Singletons, nil}, {"singletons %", c.Singletons, &c.Paired},
+		{"with mate mapped to a different chr", c.MateDiffChr, nil}, {"with mate mapped to a different chr (mapQ>=5)", c.MateDiffChrMapq5, nil},
+	}
+	value := func(r row, i int) string {
+		if r.denom == nil {
+			return fmt.Sprint(r.n[i])
+		}
+		if r.denom[i] == 0 {
+			if json {
+				return "null"
+			}
+			return "N/A"
+		}
+		v := fmt.Sprintf("%.2f", 100*float64(r.n[i])/float64(r.denom[i]))
+		if !json {
+			v += "%"
+		}
+		return v
+	}
+	var b strings.Builder
+	if json {
+		b.WriteString("{\n")
+		for i, label := range []string{"QC-passed reads", "QC-failed reads"} {
+			if i != 0 {
+				b.WriteString(",\n")
+			}
+			fmt.Fprintf(&b, " %q: { \n", label)
+			for j, r := range rows {
+				if j > 0 {
+					b.WriteString(", \n")
+				}
+				fmt.Fprintf(&b, "  %q: %s", strings.Replace(r.name, "mapQ>=5", "mapQ >= 5", 1), value(r, i))
+			}
+			b.WriteString(" \n }")
+		}
+		b.WriteString("\n}\n")
+	} else {
+		rows[0].name = "total (QC-passed reads + QC-failed reads)"
+		for _, r := range rows {
+			fmt.Fprintf(&b, "%s\t%s\t%s\n", value(r, 0), value(r, 1), r.name)
+		}
+	}
+	_, err := io.WriteString(w, b.String())
+	return err
 }
 
 // countFromReader tallies flagstat counts from rd, preferring the reader's

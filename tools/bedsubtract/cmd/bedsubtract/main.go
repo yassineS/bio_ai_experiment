@@ -82,7 +82,10 @@ func main() {
 	cliflag.BoolVar(fs, &sameStrand, "s", "strand", false, "Same-strand only")
 	fs.BoolVar(&oppositeStrand, "S", false, "Opposite-strand only")
 
-	var minFraction float64
+	var minFraction, fractionB float64
+	var either bool
+	cliflag.Float64Var(fs, &fractionB, "F", "fraction-b", 0, "Min overlap fraction of B")
+	cliflag.BoolVar(fs, &either, "e", "either", false, "Accept either overlap threshold")
 	cliflag.Float64Var(fs, &minFraction, "f", "min-fraction", 0, "Min overlap fraction of A")
 
 	var reciprocal bool
@@ -137,8 +140,8 @@ func main() {
 	defer writer.Close()
 
 	opts := bedsubtract.Options{
-		RemoveEntire:   removeEntire,
-		MinFraction:    minFraction,
+		RemoveEntire: removeEntire,
+		MinFraction:  minFraction, FractionB: fractionB, Either: either,
 		Reciprocal:     reciprocal,
 		RemoveSum:      removeSum,
 		SameStrand:     sameStrand,

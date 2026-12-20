@@ -219,6 +219,7 @@ func Polysomy(in io.Reader, out io.Writer, opts PolysomyOptions) (PolysomySummar
 	// Per-(sample, chrom) BAF accumulator.
 	type key struct{ sample, chrom string }
 	bafs := make(map[key][]float64)
+	hetBAFs := make(map[key][]float64)
 	chromOrder := []string{}
 	chromSeen := map[string]bool{}
 
@@ -239,7 +240,11 @@ func Polysomy(in io.Reader, out io.Writer, opts PolysomyOptions) (PolysomySummar
 			if !ok {
 				continue
 			}
-			bafs[key{sample: sn, chrom: v.Chrom}] = append(bafs[key{sample: sn, chrom: v.Chrom}], baf)
+			k := key{sn, v.Chrom}
+			bafs[k] = append(bafs[k], baf)
+			if gt, ok := v.Samples[idx].Data["GT"]; !ok || polysomyIsHet(gt) {
+				hetBAFs[k] = append(hetBAFs[k], baf)
+			}
 		}
 	}
 
@@ -251,8 +256,8 @@ func Polysomy(in io.Reader, out io.Writer, opts PolysomyOptions) (PolysomySummar
 	}
 	for _, sn := range samples {
 		for _, chrom := range chromOrder {
-			vs := bafs[key{sample: sn, chrom: chrom}]
-			cn, fit := polysomyCNCall(vs, opts)
+			vs := hetBAFs[key{sn, chrom}]
+			cn, fit := polysomyCNCall(bafs[key{sn, chrom}], opts)
 			res := PolysomyResult{
 				Sample:    sn,
 				Chrom:     chrom,
@@ -319,11 +324,8 @@ func buildPolysomyRegionSet(regions, targets []string, regionsFile, targetsFile 
 	return out
 }
 
-// readPolysomyBAF returns the heterozygous-site B-allele frequency for
-// the sample at idx. An explicit FORMAT/BAF field is preferred
-// (mirroring upstream's requirement); otherwise BAF is synthesised from
-// FORMAT/AD = REF,ALT counts. Returns (baf, false) for non-het sites,
-// missing data, or non-numeric fields.
+// readPolysomyBAF keeps all measured BAFs for the RR, RA and AA peaks.
+// Only the AD fallback and the summary statistics are restricted to hets.
 func readPolysomyBAF(v *vcf.Variant, idx int) (float64, bool) {
 	if idx < 0 || idx >= len(v.Samples) {
 		return 0, false
@@ -332,14 +334,14 @@ func readPolysomyBAF(v *vcf.Variant, idx int) (float64, bool) {
 	if data == nil {
 		return 0, false
 	}
-	if gt, ok := data["GT"]; ok {
-		if !polysomyIsHet(gt) {
-			return 0, false
-		}
-	}
 	if raw, ok := data["BAF"]; ok {
 		if f, ok := polysomyParseFloat(raw); ok {
 			return f, true
+		}
+	}
+	if gt, ok := data["GT"]; ok {
+		if !polysomyIsHet(gt) {
+			return 0, false
 		}
 	}
 	if raw, ok := data["AD"]; ok {
@@ -477,7 +479,7 @@ func buildBAFDist(bafs []float64, opts PolysomyOptions) *bafDist {
 		} else if b > 1 {
 			b = 1
 		}
-		bin := int(b * float64(nbins-1))
+		bin := int(float32(b) * float32(nbins-1))
 		if bin >= nbins {
 			bin = nbins - 1
 		}

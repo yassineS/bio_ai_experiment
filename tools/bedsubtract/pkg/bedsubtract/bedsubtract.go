@@ -9,6 +9,10 @@ import (
 
 // Options controls how Subtract processes intervals.
 type Options struct {
+	// FractionB sets the required fraction of each B interval.
+	FractionB float64
+	// Either accepts overlaps that meet either threshold.
+	Either bool
 	// RemoveEntire ("-A") drops any A interval that overlaps B at all,
 	// rather than splitting it.
 	RemoveEntire bool
@@ -41,6 +45,9 @@ type Options struct {
 func (o Options) Validate() error {
 	if o.SameStrand && o.OppositeStrand {
 		return fmt.Errorf("-s and -S are mutually exclusive")
+	}
+	if o.FractionB < 0 || o.FractionB > 1 || o.Reciprocal && o.FractionB > 0 {
+		return fmt.Errorf("invalid -F fraction or combination with -r")
 	}
 	if o.MinFraction < 0 || o.MinFraction > 1 {
 		return fmt.Errorf("min-fraction must be between 0 and 1, got %v", o.MinFraction)
@@ -137,20 +144,18 @@ func subtractOne(a *row, bs []*row, opts Options) (segs []*row, drop bool) {
 		// In -N (RemoveSum) mode every overlap is collected for the union
 		// coverage calculation; the per-B fraction filter does not apply
 		// (upstream sets the per-B overlap fraction to 1E-9).
-		if !opts.RemoveSum && opts.MinFraction > 0 {
-			if aLen > 0 && float64(ovLen)/float64(aLen) < opts.MinFraction {
+		thresholdB := opts.FractionB
+		if opts.Reciprocal {
+			thresholdB = opts.MinFraction
+		}
+		passA := opts.RemoveSum || float32(ovLen) >= float32(aLen)*float32(opts.MinFraction)
+		passB := float32(ovLen) >= float32(b.length())*float32(thresholdB)
+		if opts.Either {
+			if !passA && !passB {
 				continue
 			}
-			// -r (reciprocal): the overlap must additionally cover at least
-			// MinFraction of B. Upstream sets overlapFractionB =
-			// overlapFractionA when -f and -r are both given, so the same
-			// threshold applies to the B side.
-			if opts.Reciprocal {
-				bLen := b.length()
-				if bLen > 0 && float64(ovLen)/float64(bLen) < opts.MinFraction {
-					continue
-				}
-			}
+		} else if !passA || !passB {
+			continue
 		}
 		eligible = append(eligible, b)
 	}

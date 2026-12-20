@@ -1455,15 +1455,12 @@ func (s *statistics) outputMissingIndv(prefix string) error {
 
 	fmt.Fprintln(f, "INDV\tN_DATA\tN_GENOTYPES_FILTERED\tN_MISS\tF_MISS")
 
-	// Sort by individual name
-	var names []string
-	for name := range s.indvMissing {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	for _, name := range names {
-		stat := s.indvMissing[name]
+	// Preserve VCF column order, including after sample selection.
+	for _, name := range s.header.Samples {
+		stat, ok := s.indvMissing[name]
+		if !ok {
+			continue
+		}
 		// F_MISS = N_MISS / N_DATA. Upstream prints it via the C++ ostream
 		// default (six significant digits, %g style); N_DATA == 0 yields a
 		// 0/0 division whose libstdc++ output is "-nan"

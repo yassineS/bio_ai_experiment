@@ -308,3 +308,14 @@ func TestVCFFilterPassRecordWithEmptyFilterBecomesPASS(t *testing.T) {
 		t.Errorf("second record (failing): want FILTER=LowDP, line: %q", lines[1])
 	}
 }
+
+func TestSnpGapSharedPosition(t *testing.T) {
+	input := filterHeader + "chr1\t100\t.\tA\tT\t.\tPASS\tDP=20\tGT\t0/1\t0/1\n" + "chr1\t100\t.\tA\tAC\t.\tPASS\tDP=20\tGT\t0/1\t0/1\n"
+	var out bytes.Buffer
+	if _, err := VCFFilter(strings.NewReader(input), &out, VCFFilterOptions{SnpGap: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if rows := dataLines(out.String()); len(rows) != 1 || !strings.Contains(rows[0], "\tA\tAC\t") {
+		t.Fatalf("expected just the indel, got %v", rows)
+	}
+}

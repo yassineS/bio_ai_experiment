@@ -225,8 +225,8 @@ func TestRun_RNA(t *testing.T) {
 	if _, err := Run(strings.NewReader(bed), path, &buf, &warn, Options{RNA: true}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if !strings.Contains(buf.String(), "uggggggggg") {
-		t.Errorf("-rna should map t→u; got %q", buf.String())
+	if !strings.Contains(buf.String(), "tggggggggg") {
+		t.Errorf("-rna should preserve a forward strand; got %q", buf.String())
 	}
 }
 

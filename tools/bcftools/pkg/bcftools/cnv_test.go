@@ -121,7 +121,7 @@ func TestCNVCleanDiploidIsAllCN2(t *testing.T) {
 		t.Fatalf("clean diploid: expected 1 region, got %d:\n%s", len(rows), out.String())
 	}
 	f := strings.Split(rows[0], "\t")
-	if f[1] != "chr1" || f[4] != "CN2" {
+	if f[1] != "chr1" || f[4] != "2" {
 		t.Errorf("clean diploid: expected chr1 CN2, got %v", f)
 	}
 	if f[2] != "1000" || f[3] != itoa(n*1000) {
@@ -173,10 +173,10 @@ func TestCNVHomozygousDeletionIsCN0(t *testing.T) {
 	sawCN0 := false
 	for _, r := range rows {
 		f := strings.Split(r, "\t")
-		if f[4] == "CN0" {
+		if f[4] == "0" {
 			sawCN0 = true
 		}
-		if f[5] != "CN2" {
+		if f[5] != "2" {
 			t.Errorf("control should stay CN2, got %s in %v", f[5], f)
 		}
 	}
@@ -221,7 +221,7 @@ func TestCNVSingleCopyGainCN3(t *testing.T) {
 	rows := cnvRows(out.String())
 	gain := false
 	for _, r := range rows {
-		if strings.Contains(r, "\tCN3\t") {
+		if strings.Contains(r, "\t3\t") {
 			gain = true
 		}
 	}
@@ -333,7 +333,7 @@ func TestCNVPairedMode(t *testing.T) {
 	}
 	f := strings.Split(cnvRows(out.String())[0], "\t")
 	// RG chrom start end queryCN ctrlCN qual nsites nhets
-	if f[4] != "CN2" || f[5] != "CN2" {
+	if f[4] != "2" || f[5] != "2" {
 		t.Errorf("paired clean diploid: expected CN2/CN2, got %s/%s", f[4], f[5])
 	}
 }

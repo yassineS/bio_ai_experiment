@@ -103,6 +103,11 @@ func Comp(in io.Reader, w io.Writer) error {
 // computed over that interval (matching upstream's stk_comp). When regions is
 // nil the whole-record path is used and the leading columns are "name\tlen".
 func CompWithRegions(in io.Reader, w io.Writer, regions *regHash) error {
+	return CompFiltered(in, w, regions, false)
+}
+
+// CompFiltered optionally restricts composition counts to uppercase bases.
+func CompFiltered(in io.Reader, w io.Writer, regions *regHash, upperOnly bool) error {
 	br, isFastq := peekIsFastq(in)
 	bw := bufio.NewWriter(w)
 
@@ -117,6 +122,10 @@ func CompWithRegions(in io.Reader, w io.Writer, regions *regHash) error {
 		}
 		for i := beg; i < end; i++ {
 			b := int(seqNT16Table[seq[i]])
+			if upperOnly && (seq[i] < 'A' || seq[i] > 'Z') {
+				lb = b
+				continue
+			}
 			c := int(bitCntTable[b])
 			nb := -1
 			if i+1 < len(seq) {

@@ -180,3 +180,28 @@ func TestConsensusFileGCNeutral(t *testing.T) {
 		t.Errorf("ConsensusFile output depends on starting GC target:\n gc=400: %q\n gc=10:  %q", a, b)
 	}
 }
+
+func TestConsensusRegionHeaders(t *testing.T) {
+	bam := makeIndexedBAM(t, writeSAMFile(t, consensusIndexedSAM))
+	for _, tc := range []struct {
+		region, header string
+		fastq          bool
+	}{
+		{"chr1:1-45", ">chr1:1-45", false},
+		{"chr1:15-45", "@chr1:15-45", true},
+		{"chr1:1-120", ">chr1", false},
+		{"chr1", "@chr1", true},
+	} {
+		opts := ConsensusOptions{Input: bam, Regions: []string{tc.region}, Mode: ConsensusModeSimple}
+		if tc.fastq {
+			opts.Format = ConsensusFASTQ
+		}
+		var out bytes.Buffer
+		if err := ConsensusFile(opts, &out, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got, _, _ := bytes.Cut(out.Bytes(), []byte("\n")); string(got) != tc.header {
+			t.Errorf("%s: got %q, want %q", tc.region, got, tc.header)
+		}
+	}
+}

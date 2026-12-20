@@ -773,14 +773,17 @@ func (c *StatsCounters) observe(rec *sam.Record, opts StatsOptions) error {
 			c.lastPos = recPos
 		}
 	}
-	// CHK checksum — upstream's update_checksum (stats.c:755) runs for every
-	// record that passed the user flag filters, BEFORE the secondary/
-	// supplementary classification, so it must be folded in on all three
-	// record branches. Note: upstream applies the -F/-f/-l flag filters
-	// before update_checksum, whereas this code applies those filters only
-	// on the primary path below; computing CHK for every record is a known,
-	// pre-existing flag-ordering divergence that is correct for the default
-	// invocation (no flag filters) and is not addressed here.
+	// User flag filters precede checksumming and primary classification.
+	if opts.RequiredFlag != 0 && rec.Flag&opts.RequiredFlag != opts.RequiredFlag {
+		c.RawTotal++
+		c.FilteredOut++
+		return nil
+	}
+	if opts.FilteringFlag != 0 && rec.Flag&opts.FilteringFlag != 0 {
+		c.RawTotal++
+		c.FilteredOut++
+		return nil
+	}
 	c.updateChecksum(rec)
 
 	// Branch 1: classify non-primary reads first (they don't count toward
@@ -827,14 +830,6 @@ func (c *StatsCounters) observe(rec *sam.Record, opts StatsOptions) error {
 	// Apply user-specified flag filters BEFORE counting RawTotal so the
 	// "filtered sequences" delta is meaningful (matches upstream).
 	c.RawTotal++
-	if opts.RequiredFlag != 0 && rec.Flag&opts.RequiredFlag != opts.RequiredFlag {
-		c.FilteredOut++
-		return nil
-	}
-	if opts.FilteringFlag != 0 && rec.Flag&opts.FilteringFlag != 0 {
-		c.FilteredOut++
-		return nil
-	}
 	if opts.RemoveDups && rec.IsDuplicate() {
 		c.FilteredOut++
 		return nil

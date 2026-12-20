@@ -149,7 +149,18 @@ func Faidx(path string, regions []string, opts FaidxOptions, out io.Writer, errO
 		return 0
 	}
 
-	// Extraction mode.
+	// htslib builds a missing index on the first extraction. Never
+	// overwrite an existing but unreadable or malformed index.
+	fai := opts.FaiName
+	if fai == "" {
+		fai = path + ".fai"
+	}
+	if _, err := os.Stat(fai); os.IsNotExist(err) {
+		if err := FaidxBuild(path, opts); err != nil {
+			fmt.Fprintf(errOut, "[faidx] Could not build fai index %s: %v\n", fai, err)
+			return 1
+		}
+	}
 	ra, err := openFaidxRandomAccess(path, opts)
 	if err != nil {
 		faiName := opts.FaiName

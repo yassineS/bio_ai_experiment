@@ -151,7 +151,9 @@ Options:
   -f, --include-flags <int>   Require ALL bits set.
   -F, --exclude-flags <int>   Drop records with ANY bit set.
   -G, --exclude-flags-all <int>  Drop only when ALL bits set.
-  -q, --min-mapq <int>        Minimum MAPQ.
+  -q, --min-MQ <int>          Minimum MAPQ.
+  -m, --min-qlen <int>        Minimum query length including hard clipping.
+  -x, --remove-tag TAG        Remove aux tags after filtering.
   -r, --read-group <string>   Keep records with this RG.
   -R, --read-groups-file <f>  File of RG IDs (one per line).
   -L, --regions-file <f>      BED of regions to keep (linear scan).
@@ -272,6 +274,21 @@ func runView(args []string) int {
 	cliflag.IntVar(fs, &incFlags, "f", "include-flags", 0, "Required flags")
 	cliflag.IntVar(fs, &excFlags, "F", "exclude-flags", 0, "Forbidden flags")
 	cliflag.IntVar(fs, &excFlagsG, "G", "exclude-flags-all", 0, "Forbidden flags (all)")
+	var minQuery int
+	var removeTags []string
+	cliflag.IntVar(fs, &minQuery, "m", "min-qlen", 0, "Minimum query bases")
+	for _, flagName := range []string{"x", "remove-tag"} {
+		fs.Func(flagName, "Tags to remove", func(arg string) error {
+			for _, tag := range strings.Split(arg, ",") {
+				if len(tag) != 2 {
+					return fmt.Errorf("invalid tag %q", tag)
+				}
+				removeTags = append(removeTags, tag)
+			}
+			return nil
+		})
+	}
+	fs.IntVar(&minMAPQ, "min-MQ", 0, "Minimum MAPQ")
 	cliflag.IntVar(fs, &minMAPQ, "q", "min-mapq", 0, "Minimum MAPQ")
 	cliflag.StringVar(fs, &rg, "r", "read-group", "", "Read-group filter")
 	cliflag.StringVar(fs, &rgFile, "R", "read-groups-file", "", "File of read-group IDs")
@@ -399,17 +416,17 @@ func runView(args []string) int {
 	}
 
 	opts := samtools.ViewOptions{
-		OutputBAM:          outBAM,
-		OutputCRAM:         outCRAM,
-		Uncompressed:       outUncomp,
-		WithHeader:         withHdr,
-		HeaderOnly:         hdrOnly,
-		Count:              countOnly,
-		IncludeFlags:       uint16(incFlags),
-		ExcludeFlags:       uint16(excFlags),
-		ExcludeFlagsAll:    uint16(excFlagsG),
-		UseExcludeAll:      excFlagsG != 0,
-		MinMAPQ:            uint8(minMAPQ),
+		OutputBAM:       outBAM,
+		OutputCRAM:      outCRAM,
+		Uncompressed:    outUncomp,
+		WithHeader:      withHdr,
+		HeaderOnly:      hdrOnly,
+		Count:           countOnly,
+		IncludeFlags:    uint16(incFlags),
+		ExcludeFlags:    uint16(excFlags),
+		ExcludeFlagsAll: uint16(excFlagsG),
+		UseExcludeAll:   excFlagsG != 0,
+		MinMAPQ:         uint8(minMAPQ), MinQuery: minQuery, RemoveTags: removeTags,
 		ReadGroup:          rg,
 		Regions:            append([]string{}, regions...),
 		RegionsEnabled:     len(regions) > 0 || regFile != "",
@@ -536,7 +553,7 @@ func runView(args []string) int {
 const flagstatUsage = `samtools flagstat - print flag statistics for SAM/BAM.
 
 Usage:
-  samtools flagstat <in.bam|in.sam>
+  samtools flagstat [-@ threads] [-O default|json|tsv] <in.bam|in.sam>
 `
 
 func runFlagstat(args []string) int {
@@ -548,20 +565,19 @@ func runFlagstat(args []string) int {
 	fs.BoolVar(&showVer, "version", false, "")
 	// Upstream flagstat (bam_stat.c getopt "@:O:") accepts -@ (threads) and
 	// -O (output format). -@ now drives block-parallel BGZF *input* decode for
-	// BAM (the report is identical for any thread count); -O is accepted but the
-	// default text report is the only format this port emits.
+	// BAM. -O selects the report format.
 	var (
 		fsThreads int
 		fsOutFmt  string
 	)
 	cliflag.IntVar(fs, &fsThreads, "@", "threads", 0, "BGZF input decode worker count")
-	cliflag.StringVar(fs, &fsOutFmt, "O", "output-fmt", "", "Output format (accepted; default text)")
+	cliflag.StringVar(fs, &fsOutFmt, "O", "output-fmt", "", "Output format (default, json, tsv)")
 	if err := cliflag.Parse(fs, args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		fmt.Fprint(os.Stderr, flagstatUsage)
 		return 2
 	}
-	_ = fsOutFmt
+
 	if showHelp {
 		fmt.Print(flagstatUsage)
 		return 0
@@ -574,7 +590,7 @@ func runFlagstat(args []string) int {
 		fmt.Fprint(os.Stderr, flagstatUsage)
 		return 2
 	}
-	if err := samtools.FlagstatFile(fs.Arg(0), os.Stdout, fsThreads); err != nil {
+	if err := samtools.FlagstatFileFormat(fs.Arg(0), os.Stdout, fsThreads, fsOutFmt); err != nil {
 		fmt.Fprintf(os.Stderr, "samtools flagstat: %v\n", err)
 		return 1
 	}
@@ -948,7 +964,7 @@ func runDepth(args []string) int {
 	//       this port already counts coverage spans, so accepted no-op)
 	//   -s  remove overlapping mate bases (accepted no-op in v1)
 	//   -X  expect an explicit index-file argument (accepted no-op)
-	//   -H  emit a column header line (accepted no-op)
+
 	var (
 		depthInclDel   bool
 		depthRmOvl     bool
@@ -958,7 +974,9 @@ func runDepth(args []string) int {
 	fs.BoolVar(&depthInclDel, "J", false, "")
 	fs.BoolVar(&depthRmOvl, "s", false, "")
 	fs.BoolVar(&depthCustomIdx, "X", false, "")
-	fs.BoolVar(&depthHeader, "H", false, "")
+	fs.BoolVar(&depthHeader, "H", false, "Emit column names")
+	var addExclude int
+	fs.IntVar(&addExclude, "G", 0, "Additional flags to exclude")
 
 	if err := cliflag.Parse(fs, args); err != nil {
 		if err == flag.ErrHelp {
@@ -972,7 +990,7 @@ func runDepth(args []string) int {
 	_ = depthInclDel
 	_ = depthRmOvl
 	_ = depthCustomIdx
-	_ = depthHeader
+
 	if showHelp {
 		fmt.Print(depthUsage)
 		return 0
@@ -1015,6 +1033,7 @@ func runDepth(args []string) int {
 		Threads:           effThreads,
 	}
 
+	opts.ExcludeFlags |= uint16(addExclude)
 	paths := fs.Args()
 	readers := make([]io.Reader, 0, len(paths))
 	closers := make([]io.Closer, 0, len(paths))
@@ -1052,6 +1071,15 @@ func runDepth(args []string) int {
 	}
 	defer out.Close()
 
+	if depthHeader {
+		if _, err := fmt.Fprintln(out, "#CHROM\tPOS\t"+strings.Join(paths, "\t")); err != nil {
+			for _, c := range closers {
+				_ = c.Close()
+			}
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
 	// With an -r region query against on-disk inputs, DepthFile seeks straight
 	// to the indexed BGZF chunks (a sibling .csi / .bai) so only the region's
 	// blocks are inflated, falling back to the linear scan over the readers we
@@ -1118,7 +1146,7 @@ Options:
   -F, --exclude-flags N     Excluded flag bits (default 0x900).
   -G, --exclude-flags-all N Drop only when ALL bits match.
   -T, --add-tags TAGS       Comma-separated aux tags to append.
-  -t, --no-CO               Accepted for compatibility (no-op).
+  -t                        Append RG, BC and QT tags.
   -c, --compress-level N    Gzip level for .gz outputs.
   -O, --use-qq              Use OQ aux tag for quality when present.
       --threads N           Accepted; single-threaded.
@@ -1162,7 +1190,9 @@ func runFastq(args []string) int {
 	cliflag.IntVar(fs, &excFlags, "F", "exclude-flags", int(sam.FlagSecondary|sam.FlagSupplementary), "Excluded flags")
 	cliflag.IntVar(fs, &excFlagsG, "G", "exclude-flags-all", 0, "Drop if all of these set")
 	cliflag.StringVar(fs, &addTags, "T", "add-tags", "", "Aux tags to append (CSV)")
-	cliflag.BoolVar(fs, &noCO, "t", "no-CO", false, "No @CO emission (no-op)")
+	var copyTags bool
+	fs.BoolVar(&copyTags, "t", false, "Copy RG, BC and QT tags")
+	fs.BoolVar(&noCO, "no-CO", false, "Suppress comments")
 	cliflag.StringVar(fs, &compLevel, "c", "compress-level", "", "Gzip level for .gz outputs")
 	cliflag.BoolVar(fs, &useOQ, "O", "use-qq", false, "Use OQ aux tag for quality")
 	cliflag.IntVar(fs, &threads, "@", "threads", 0, "BGZF input decode worker count")
@@ -1220,6 +1250,9 @@ func runFastq(args []string) int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
+	}
+	if copyTags && addTags != "*" {
+		addTags = "RG,BC,QT," + addTags
 	}
 	opts := samtools.FastqOptions{
 		Read1Path:       r1Path,

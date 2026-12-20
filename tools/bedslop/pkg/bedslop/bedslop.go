@@ -18,13 +18,15 @@ import (
 	"bufio"
 	"fmt"
 	"io"
-	"math"
+
 	"strconv"
 	"strings"
 )
 
 // Options bundles the configuration for Slop.
 type Options struct {
+	// Header emits leading BED header lines.
+	Header bool
 	// LeftAdd is the amount to extend on the left ("upstream") side. Negative
 	// values shrink the interval. When Both is true LeftAdd is ignored.
 	LeftAdd float64
@@ -103,6 +105,7 @@ func Slop(in io.Reader, out io.Writer, warn io.Writer, sizes ChromSizes, opts Op
 	defer bw.Flush()
 
 	written := 0
+	inHeader := true
 	for scanner.Scan() {
 		raw := scanner.Text()
 		trimmed := strings.TrimSpace(raw)
@@ -112,8 +115,14 @@ func Slop(in io.Reader, out io.Writer, warn io.Writer, sizes ChromSizes, opts Op
 		if strings.HasPrefix(trimmed, "#") ||
 			strings.HasPrefix(trimmed, "track") ||
 			strings.HasPrefix(trimmed, "browser") {
+			if opts.Header && inHeader {
+				if _, err := fmt.Fprintln(bw, raw); err != nil {
+					return written, err
+				}
+			}
 			continue
 		}
+		inHeader = false
 		fields := strings.Split(raw, "\t")
 		if len(fields) < 3 {
 			return written, fmt.Errorf("BED record must have at least 3 fields, got %d: %q", len(fields), raw)
@@ -204,7 +213,7 @@ func Slop(in io.Reader, out io.Writer, warn io.Writer, sizes ChromSizes, opts Op
 // computeExtensions returns the integer number of bases to add to the left
 // and right of an interval given start/end/strand and opts. Negative results
 // indicate the interval should shrink. With Pct=true the amounts are scaled
-// by the interval length and rounded to the nearest integer.
+// by the interval length and truncated toward zero.
 func computeExtensions(start, end int, strand string, opts Options) (left, right int) {
 	length := end - start
 	var leftRaw, rightRaw float64
@@ -219,8 +228,8 @@ func computeExtensions(start, end int, strand string, opts Options) (left, right
 		leftRaw, rightRaw = rightRaw, leftRaw
 	}
 	if opts.Pct {
-		leftRaw = leftRaw * float64(length)
-		rightRaw = rightRaw * float64(length)
+		leftRaw = float64(float32(leftRaw) * float32(length))
+		rightRaw = float64(float32(rightRaw) * float32(length))
 	}
-	return int(math.Round(leftRaw)), int(math.Round(rightRaw))
+	return int(leftRaw), int(rightRaw)
 }

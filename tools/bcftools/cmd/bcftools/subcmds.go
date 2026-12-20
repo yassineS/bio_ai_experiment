@@ -348,6 +348,7 @@ Usage:
 
 Options:
   -h, --headers N            Print only the first N header lines.
+  -n, --records N            Print up to N variant rows after the header.
   -s, --samples              Print one sample-name per line and exit.
   -?, --help                 Show this help.
       --version              Show version.
@@ -362,6 +363,8 @@ func runHead(args []string) int {
 		showHelp    bool
 		showVer     bool
 	)
+	var records int
+	cliflag.IntVar(fs, &records, "n", "records", 0, "Number of variant records")
 	cliflag.IntVar(fs, &numLines, "h", "headers", 0, "Number of header lines to print")
 	cliflag.BoolVar(fs, &samplesOnly, "s", "samples", false, "Print sample names only")
 	fs.BoolVar(&showHelp, "?", false, "")
@@ -388,7 +391,7 @@ func runHead(args []string) int {
 		return 2
 	}
 	if err := bcftools.HeadFile(rest[0], os.Stdout, bcftools.HeadOptions{
-		NumLines:    numLines,
+		NumLines: numLines, Records: records,
 		SamplesOnly: samplesOnly,
 	}); err != nil {
 		fmt.Fprintf(os.Stderr, "bcftools head: %v\n", err)

@@ -64,7 +64,8 @@ bgzip -d [options] file.gz
 | `-l N`| `--compress-level N`  | Compression level 0-9. Default 6. |
 | `-t N`| `--threads N`         | Number of compression threads. Accepted; runs single-threaded in v1 (see "Deviations"). |
 | `-b N`| `--offset N`          | Print the uncompressed byte offset that corresponds to compressed offset N. |
-| `-s`  | `--size`              | Print the decompressed size of the file. |
+| `-s`  | `--size N`            | Decompress up to N bytes to stdout. |
+|       | `--decompressed-size` | Print the decompressed size of the file. |
 | `-r`  | `--reindex`           | Write a `.gzi` index alongside `file.gz`. |
 | `-i`  | `--index`             | Accepted; write a `.gzi` while compressing (use `-r` in v1). No-op. |
 | `-I F`| `--index-name F`      | Accepted; index file name. No-op. |
@@ -99,7 +100,7 @@ bgzip -d -c my.vcf.gz   # write to stdout, keep my.vcf.gz
 Query the index:
 
 ```bash
-bgzip -s my.vcf.gz                # decompressed size (in bytes)
+bgzip --decompressed-size my.vcf.gz                # decompressed size (in bytes)
 bgzip -b 65280 my.vcf.gz          # uncompressed offset at compressed offset
 bgzip -r my.vcf.gz                # write my.vcf.gz.gzi
 ```

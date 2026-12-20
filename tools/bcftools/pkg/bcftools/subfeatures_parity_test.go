@@ -270,9 +270,6 @@ func TestSubfeatCNVAFFileParity(t *testing.T) {
 	if len(upRG) == 0 {
 		t.Fatalf("upstream cnv produced no RG rows")
 	}
-	// Upstream encodes the copy number as a bare integer (2) in column 5;
-	// our port spells it "CN2". Normalise that single column before
-	// comparing the rest (chrom, start, end, quality, nSites, nHETs).
 	if !equalRGRows(upRG, ourRG) {
 		t.Fatalf("cnv --AF-file RG mismatch:\nupstream=%q\nours    =%q", upRG, ourRG)
 	}
@@ -304,9 +301,6 @@ func equalRGRows(up, ours [][]string) bool {
 		}
 		for j := range a {
 			av, bv := a[j], b[j]
-			if j == 4 { // copy-number column
-				av = "CN" + av
-			}
 			if av != bv {
 				return false
 			}

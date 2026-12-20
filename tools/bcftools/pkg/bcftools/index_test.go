@@ -251,3 +251,19 @@ chr1	1	.	A	T	.	PASS	.
 		t.Error("plain VCF should not detect as BCF")
 	}
 }
+
+func TestIndexStatsBCF(t *testing.T) {
+	path := writeBCFForIndex(t, "##fileformat=VCFv4.2\n##contig=<ID=z,length=100>\n##contig=<ID=a,length=300>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nz\t10\t.\tA\tC\t.\tPASS\t.\n")
+	if _, err := BuildIndex(path, IndexOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		total, all bool
+		want       string
+	}{{true, false, "1\n"}, {false, false, "z\t100\t1\n"}, {false, true, "z\t100\t1\na\t300\t.\n"}} {
+		var out bytes.Buffer
+		if err := IndexStats(path, &out, tc.total, tc.all); err != nil || out.String() != tc.want {
+			t.Fatalf("got %q, %v; want %q", out.String(), err, tc.want)
+		}
+	}
+}

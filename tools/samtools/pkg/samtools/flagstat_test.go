@@ -292,17 +292,18 @@ func TestFlagstatMateDiffChrUpstreamParity(t *testing.T) {
 		t.Fatalf("write fixture: %v", err)
 	}
 
-	want, err := exec.Command(bin, "flagstat", path).Output()
-	if err != nil {
-		t.Skipf("upstream samtools flagstat failed (binary may be incompatible): %v", err)
-	}
-
-	var got bytes.Buffer
-	if err := FlagstatFile(path, &got, 0); err != nil {
-		t.Fatalf("FlagstatFile: %v", err)
-	}
-	if got.String() != string(want) {
-		t.Errorf("flagstat output differs from upstream\n--- ours ---\n%s\n--- upstream ---\n%s", got.String(), want)
+	for _, format := range []string{"default", "json", "tsv"} {
+		want, err := exec.Command(bin, "flagstat", "-O", format, path).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got bytes.Buffer
+		if err := FlagstatFileFormat(path, &got, 0, format); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got.Bytes(), want) {
+			t.Errorf("flagstat %s differs: got %q, want %q", format, got.Bytes(), want)
+		}
 	}
 }
 

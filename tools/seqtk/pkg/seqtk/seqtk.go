@@ -352,8 +352,9 @@ func passesFilter(id string, length int, opts FilterOptions) bool {
 // for a particular sequence. A region with Start == 0 and End == -1 (a sentinel)
 // means "the whole sequence" — this is how name-list entries are represented.
 type subseqRegion struct {
-	Start int
-	End   int // -1 means "to the end of the sequence"
+	Reverse bool
+	Start   int
+	End     int // -1 means "to the end of the sequence"
 }
 
 // subseqSpec holds the parsed contents of a subseq region/name file: an ordered
@@ -431,7 +432,7 @@ func parseSubseqSpec(r io.Reader) (*subseqSpec, error) {
 			}
 			start, _ := strconv.Atoi(fields[1])
 			end, _ := strconv.Atoi(fields[2])
-			spec.add(fields[0], &subseqRegion{Start: start, End: end})
+			spec.add(fields[0], &subseqRegion{Start: start, End: end, Reverse: len(fields) >= 6 && fields[5] == "-"})
 		} else {
 			spec.add(fields[0], nil)
 		}
@@ -536,9 +537,13 @@ func writeFastqRecord(w *bufio.Writer, header string, seq, qual []byte, lineLen 
 // one FASTA record per region, named "name:start+1-end", clamping end to the
 // sequence length and skipping regions whose start is at or past the end. It
 // returns the number of records written.
-func emitSubseqRecord(w *bufio.Writer, spec *subseqSpec, name, header string, seq []byte, lineLen int) (int, error) {
+func emitSubseqRecord(w *bufio.Writer, spec *subseqSpec, name, header string, seq []byte, lineLen int, tab, strand bool) (int, error) {
 	regions := spec.regions[name]
 	if len(regions) == 0 {
+		if tab {
+			_, err := fmt.Fprintf(w, "%s\t1\t%s\n", name, seq)
+			return 1, err
+		}
 		// Name-list mode (or BED entry with no regions): emit the whole record.
 		if err := writeFastaRecord(w, header, seq, lineLen); err != nil {
 			return 0, err
@@ -560,7 +565,22 @@ func emitSubseqRecord(w *bufio.Writer, spec *subseqSpec, name, header string, se
 			continue
 		}
 		h := fmt.Sprintf("%s:%d-%d", name, start+1, end)
-		if err := writeFastaRecord(w, h, seq[start:end], lineLen); err != nil {
+		bases := seq[start:end]
+		if strand && reg.Reverse {
+			bases = append([]byte(nil), bases...)
+			reverseComplementInPlace(bases)
+		}
+		if tab {
+			if _, err := fmt.Fprintf(w, "%s\t%d\t%s\n", name, start+1, bases); err != nil {
+				return n, err
+			}
+			n++
+			continue
+		}
+		if strand {
+			lineLen = 0
+		}
+		if err := writeFastaRecord(w, h, bases, lineLen); err != nil {
 			return n, err
 		}
 		n++
@@ -576,6 +596,11 @@ func emitSubseqRecord(w *bufio.Writer, spec *subseqSpec, name, header string, se
 // regions that fall outside their sequence, produce a warning on stderr and are
 // skipped rather than causing an error.
 func Subseq(in io.Reader, regionSpec io.Reader, w io.Writer, lineLen int) error {
+	return SubseqOptions(in, regionSpec, w, lineLen, false, false)
+}
+
+// SubseqOptions extracts regions with optional tabular or strand-aware output.
+func SubseqOptions(in io.Reader, regionSpec io.Reader, w io.Writer, lineLen int, tab, strand bool) error {
 	spec, err := parseSubseqSpec(regionSpec)
 	if err != nil {
 		return err
@@ -599,7 +624,7 @@ func Subseq(in io.Reader, regionSpec io.Reader, w io.Writer, lineLen int) error 
 			if !spec.seen[rec.ID] {
 				continue
 			}
-			if _, err := emitSubseqRecord(bw, spec, rec.ID, rec.Description, rec.Sequence, lineLen); err != nil {
+			if _, err := emitSubseqRecord(bw, spec, rec.ID, rec.Description, rec.Sequence, lineLen, tab, strand); err != nil {
 				return err
 			}
 			emitted[rec.ID] = true
@@ -617,7 +642,7 @@ func Subseq(in io.Reader, regionSpec io.Reader, w io.Writer, lineLen int) error 
 			if !spec.seen[rec.ID] {
 				continue
 			}
-			if _, err := emitSubseqRecord(bw, spec, rec.ID, rec.Description, rec.Sequence, lineLen); err != nil {
+			if _, err := emitSubseqRecord(bw, spec, rec.ID, rec.Description, rec.Sequence, lineLen, tab, strand); err != nil {
 				return err
 			}
 			emitted[rec.ID] = true

@@ -28,6 +28,10 @@ Options:
     -o, --out1 FILE           Read 1 output (or single-end output; --output alias)
     -O, --out2 FILE           Read 2 output (paired-end)
 
+  Fixed trimming:
+    -f, --trim_front1 INT     Remove bases at the front of each read
+    -t, --trim_tail1 INT      Remove bases at the tail of each read
+
   Adapter Trimming:
     -x, --adapter3 SEQ        3' adapter sequence
     -y, --adapter5 SEQ        5' adapter sequence
@@ -118,7 +122,7 @@ Options:
     -2, --detect_adapter_for_pe   Overlap-based adapter detection for PE reads
 
   Other:
-    -t, --qual-type TYPE      Quality type: sanger, illumina (default: sanger)
+        --qual-type TYPE      Quality type: sanger, illumina (default: sanger)
     -?, --help                Show this help and exit (-h is the HTML report)
     -v, --version             Show version information and exit
     --quiet                   Don't print statistics
@@ -371,7 +375,10 @@ func main() {
 	cliflag.BoolVar(fs, &detectAdapterForPE, "2", "detect_adapter_for_pe", false, "Enable overlap-based adapter detection for paired-end")
 
 	// Other
-	cliflag.StringVar(fs, &qualType, "t", "qual-type", "sanger", "Quality type: sanger, illumina (default: sanger)")
+	var trimFront, trimTail int
+	cliflag.IntVar(fs, &trimFront, "f", "trim_front1", 0, "Bases to trim at the front")
+	cliflag.IntVar(fs, &trimTail, "t", "trim_tail1", 0, "Bases to trim at the tail")
+	cliflag.StringVar(fs, &qualType, "", "qual-type", "sanger", "Quality type: sanger, illumina (default: sanger)")
 	cliflag.BoolVar(fs, &quiet, "", "quiet", false, "Don't print statistics")
 
 	fs.Usage = func() {
@@ -426,6 +433,10 @@ func main() {
 	}
 
 	// Determine quality encoding
+	if trimFront < 0 || trimTail < 0 {
+		fmt.Fprintln(os.Stderr, "trim counts cannot be negative")
+		os.Exit(2)
+	}
 	encoding := getQualityEncoding(qualType)
 
 	// Load --adapter_fasta sequences if requested. Sequences shorter than
@@ -459,7 +470,7 @@ func main() {
 		Merge:                   merge,
 		IncludeUnmerged:         includeUnmerged,
 		QualThreshold:           qualThreshold,
-		MinLength:               minLength,
+		MinLength:               minLength, TrimFront: trimFront, TrimTail: trimTail,
 		MaxLength:               maxLength,
 		QualPercent:             qualPercent,
 		LowComplexity:           lowComplexity,

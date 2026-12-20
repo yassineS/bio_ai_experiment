@@ -34,7 +34,7 @@ Options:
   -F FRACTION          Minimum fraction of B overlapped
   -r, --reciprocal     Require -f to apply to BOTH A and B (same threshold)
   -s, --strand         Same-strand overlaps only
-  -S, --opposite-strand Opposite-strand overlaps only
+  -S +|-                Require same-strand overlaps
   -m, --merge          Merge overlapping A records before the test
   -h, --help           Show this help message
   -v, --version        Show version information
@@ -66,7 +66,16 @@ func run(argv []string, stdout, stderr *os.File) error {
 	cliflag.Float64Var(fs, &fractionB, "F", "fraction-b", 0.0, "Fraction of B overlapped")
 	cliflag.BoolVar(fs, &reciprocal, "r", "reciprocal", false, "Reciprocal -f")
 	cliflag.BoolVar(fs, &same, "s", "strand", false, "Same-strand overlaps only")
-	cliflag.BoolVar(fs, &opposite, "S", "opposite-strand", false, "Opposite-strand overlaps only")
+	fs.BoolVar(&opposite, "opposite-strand", false, "Opposite-strand overlaps only")
+	// ContextJaccard::handle_S consumes a direction and enables same-strand
+	// overlaps in the unmerged Fisher sweep.
+	fs.Func("S", "Required strand (+ or -)", func(v string) error {
+		if v != "+" && v != "-" {
+			return fmt.Errorf("-S expects + or -")
+		}
+		same = true
+		return nil
+	})
 	cliflag.BoolVar(fs, &mergeA, "m", "merge", false, "Pre-merge A")
 	cliflag.BoolVar(fs, &help, "h", "help", false, "Show help")
 	cliflag.BoolVar(fs, &showVer, "v", "version", false, "Show version")

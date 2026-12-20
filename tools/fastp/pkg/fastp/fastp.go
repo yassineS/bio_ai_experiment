@@ -22,6 +22,8 @@ var CommonAdapters = map[string]string{
 
 // ProcessOptions contains all preprocessing parameters.
 type ProcessOptions struct {
+	// TrimFront and TrimTail remove a fixed number of bases before quality cutting.
+	TrimFront, TrimTail int
 	// Adapter trimming
 	Adapter3      string
 	Adapter5      string
@@ -546,8 +548,8 @@ func ProcessPairedEndMerge(input1, input2 io.Reader, output1, output2, mergeOutp
 	// deterministic per-record view, so we fall back to single-threaded
 	// mode when either is active.
 	if opts.Threads > 1 && !opts.UMI && opts.UMILength == 0 && dupTracker == nil &&
-		!opts.Correction && !opts.OverrepAnalysis && !opts.Merge {
-		return processPairedEndParallel(reader1, reader2, writer1, writer2, encoding, opts, stats)
+		!opts.Correction && !opts.OverrepAnalysis && !opts.Merge && !opts.MergeOverlap && opts.DisableAdapterTrimming {
+		return processOrdered([]*fastq.Reader{reader1, reader2}, []*fastq.Writer{writer1, writer2}, encoding, opts, stats)
 	}
 
 	// Buffer the first batch of reads so we can run overlap-based PE
@@ -1002,7 +1004,7 @@ func ProcessSingleEnd(input io.Reader, output io.Writer, encoding fastq.QualityE
 	// deterministic per-record view, so we fall back to single-threaded
 	// mode when either is active.
 	if opts.Threads > 1 && !opts.UMI && opts.UMILength == 0 && dupTracker == nil && !opts.OverrepAnalysis {
-		return processSingleEndParallel(reader, writer, encoding, opts, stats)
+		return processOrdered([]*fastq.Reader{reader}, []*fastq.Writer{writer}, encoding, opts, stats)
 	}
 
 	if err := runSingleEnd(reader, writer, encoding, opts, stats, dupTracker); err != nil {
@@ -1194,8 +1196,8 @@ func trimRecord(record *fastq.Record, opts ProcessOptions, stats *ProcessStats, 
 	seq := string(record.Sequence)
 	qual := record.Quality
 
-	start := 0
-	end := len(seq)
+	start := min(len(seq), max(0, opts.TrimFront))
+	end := max(start, len(seq)-max(0, opts.TrimTail))
 
 	// Step 0: Base correction if enabled
 	if opts.BaseCorrection {
@@ -1956,170 +1958,102 @@ func reverseSlice(s []byte) []byte {
 	return result
 }
 
-// processPairedEndParallel processes paired-end reads in parallel
-func processPairedEndParallel(reader1, reader2 *fastq.Reader, writer1, writer2 *fastq.Writer, encoding fastq.QualityEncoding, opts ProcessOptions, stats *ProcessStats) (*ProcessStats, error) {
-	type readPair struct {
-		record1 *fastq.Record
-		record2 *fastq.Record
+// processOrdered bounds outstanding input and writes each batch in input
+// order, even when an earlier read takes longer to process. Readers and
+// writers stay on the calling goroutine so I/O failures cannot strand workers.
+func processOrdered(readers []*fastq.Reader, writers []*fastq.Writer, encoding fastq.QualityEncoding, opts ProcessOptions, stats *ProcessStats) (*ProcessStats, error) {
+	type pair struct {
+		reads [2]*fastq.Record
+		pass  bool
 	}
-
-	type resultPair struct {
-		processed1 *fastq.Record
-		processed2 *fastq.Record
-		pass       bool
-	}
-
-	inputChan := make(chan readPair, opts.Threads*2)
-	outputChan := make(chan resultPair, opts.Threads*2)
-
-	var wg sync.WaitGroup
-	var statsMu sync.Mutex
-
-	// Start worker goroutines
-	for i := 0; i < opts.Threads; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			localStats := &ProcessStats{}
-
-			for pair := range inputChan {
-				processed1, pass1 := processRecord(pair.record1, opts, localStats, encoding)
-				processed2, pass2 := processRecord(pair.record2, opts, localStats, encoding)
-
-				outputChan <- resultPair{
-					processed1: processed1,
-					processed2: processed2,
-					pass:       pass1 && pass2,
+	batch := make([]pair, 1024)
+	workers := min(len(batch), opts.Threads)
+	local := make([]ProcessStats, workers)
+	for {
+		n := 0
+		for ; n < len(batch); n++ {
+			eof := 0
+			for mate, r := range readers {
+				rec, err := r.Read()
+				if err == io.EOF {
+					eof++
+					continue
 				}
+				if err != nil {
+					return stats, err
+				}
+				batch[n].reads[mate] = rec
 			}
-
-			statsMu.Lock()
-			stats.LowQualityReads += localStats.LowQualityReads
-			stats.TooShortReads += localStats.TooShortReads
-			stats.TooLongReads += localStats.TooLongReads
-			stats.TooManyNReads += localStats.TooManyNReads
-			statsMu.Unlock()
-		}()
-	}
-
-	// Reader goroutine
-	go func() {
-		for {
-			record1, err1 := reader1.Read()
-			record2, err2 := reader2.Read()
-
-			if err1 == io.EOF && err2 == io.EOF {
+			if eof == len(readers) {
 				break
 			}
-			if err1 != nil || err2 != nil {
-				break
+			if eof > 0 {
+				return stats, fmt.Errorf("paired FASTQ files contain different numbers of reads")
 			}
-
-			stats.TotalReads += 2
-			stats.TotalBases += int64(len(record1.Sequence) + len(record2.Sequence))
-			stats.recordBefore(record1, 0, encoding)
-			stats.recordBefore(record2, 1, encoding)
-
-			inputChan <- readPair{record1: record1, record2: record2}
+			for mate := range readers {
+				rec := batch[n].reads[mate]
+				stats.TotalReads++
+				stats.TotalBases += int64(len(rec.Sequence))
+				stats.recordBefore(rec, mate, encoding)
+			}
+			if len(readers) == 2 {
+				stats.statInsertSize(batch[n].reads[0], batch[n].reads[1], opts, 0, 0)
+			}
 		}
-		close(inputChan)
-	}()
-
-	// Wait for workers to finish
-	go func() {
+		if n == 0 {
+			break
+		}
+		var wg sync.WaitGroup
+		for worker := 0; worker < min(n, workers); worker++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := worker; i < n; i += workers {
+					b := &batch[i]
+					b.pass = true
+					for mate := range readers {
+						processed, pass := processRecord(b.reads[mate], opts, &local[worker], encoding)
+						b.reads[mate] = processed
+						b.pass = b.pass && pass
+					}
+				}
+			}()
+		}
 		wg.Wait()
-		close(outputChan)
-	}()
-
-	// Writer goroutine
-	for result := range outputChan {
-		if result.pass {
-			if err := writer1.Write(result.processed1); err != nil {
-				return stats, fmt.Errorf("error writing read1: %w", err)
+		for i := range batch[:n] {
+			if !batch[i].pass {
+				continue
 			}
-			if err := writer2.Write(result.processed2); err != nil {
-				return stats, fmt.Errorf("error writing read2: %w", err)
+			for mate, w := range writers {
+				rec := batch[i].reads[mate]
+				if err := w.Write(rec); err != nil {
+					return stats, err
+				}
+				stats.CleanReads++
+				stats.CleanBases += int64(len(rec.Sequence))
+				stats.recordAfter(rec, mate, encoding)
 			}
-			stats.CleanReads += 2
-			stats.CleanBases += int64(len(result.processed1.Sequence) + len(result.processed2.Sequence))
-			stats.recordAfter(result.processed1, 0, encoding)
-			stats.recordAfter(result.processed2, 1, encoding)
 		}
 	}
-
-	return stats, nil
-}
-
-// processSingleEndParallel processes single-end reads in parallel
-func processSingleEndParallel(reader *fastq.Reader, writer *fastq.Writer, encoding fastq.QualityEncoding, opts ProcessOptions, stats *ProcessStats) (*ProcessStats, error) {
-	type result struct {
-		processed *fastq.Record
-		pass      bool
+	for i := range local {
+		l := &local[i]
+		stats.LowQualityReads += l.LowQualityReads
+		stats.TooShortReads += l.TooShortReads
+		stats.TooLongReads += l.TooLongReads
+		stats.TooManyNReads += l.TooManyNReads
+		stats.LowComplexityReads += l.LowComplexityReads
+		stats.AdapterTrimmedReads += l.AdapterTrimmedReads
+		stats.AdapterTrimmedBases += l.AdapterTrimmedBases
+		stats.PolyGTrimmedReads += l.PolyGTrimmedReads
+		stats.PolyGTrimmedBases += l.PolyGTrimmedBases
+		stats.QualityCutReads += l.QualityCutReads
+		stats.QualityCutBases += l.QualityCutBases
+		stats.BasesCorrected += l.BasesCorrected
 	}
-
-	inputChan := make(chan *fastq.Record, opts.Threads*2)
-	outputChan := make(chan result, opts.Threads*2)
-
-	var wg sync.WaitGroup
-	var statsMu sync.Mutex
-
-	// Start worker goroutines
-	for i := 0; i < opts.Threads; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			localStats := &ProcessStats{}
-
-			for record := range inputChan {
-				processed, pass := processRecord(record, opts, localStats, encoding)
-				outputChan <- result{processed: processed, pass: pass}
-			}
-
-			statsMu.Lock()
-			stats.LowQualityReads += localStats.LowQualityReads
-			stats.TooShortReads += localStats.TooShortReads
-			stats.TooLongReads += localStats.TooLongReads
-			stats.TooManyNReads += localStats.TooManyNReads
-			statsMu.Unlock()
-		}()
-	}
-
-	// Reader goroutine
-	go func() {
-		for {
-			record, err := reader.Read()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				break
-			}
-
-			stats.TotalReads++
-			stats.TotalBases += int64(len(record.Sequence))
-			stats.recordBefore(record, 0, encoding)
-			inputChan <- record
-		}
-		close(inputChan)
-	}()
-
-	// Wait for workers to finish
-	go func() {
-		wg.Wait()
-		close(outputChan)
-	}()
-
-	// Writer goroutine
-	for res := range outputChan {
-		if res.pass {
-			if err := writer.Write(res.processed); err != nil {
-				return stats, fmt.Errorf("error writing FASTQ: %w", err)
-			}
-			stats.CleanReads++
-			stats.CleanBases += int64(len(res.processed.Sequence))
-			stats.recordAfter(res.processed, 0, encoding)
+	for _, w := range writers {
+		if err := w.Flush(); err != nil {
+			return stats, err
 		}
 	}
-
 	return stats, nil
 }

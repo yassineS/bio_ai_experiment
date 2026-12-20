@@ -29,6 +29,9 @@ import (
 // has the decoded Record those predicates require. The output bytes are
 // identical either way; only the per-record work differs.
 func samFastPathEligible(opts *ViewOptions) bool {
+	if opts.MinQuery > 0 || len(opts.RemoveTags) > 0 {
+		return false
+	}
 	if opts.OutputBAM || opts.OutputCRAM {
 		return false
 	}
@@ -60,6 +63,9 @@ func samFastPathEligible(opts *ViewOptions) bool {
 // unchanged. The mode is a no-op for non-CRAM input (the BAM/SAM readers never
 // set RawAux), so this only ever engages on the CRAM→BAM path.
 func rawAuxBAMSinkEligible(opts *ViewOptions) bool {
+	if opts.MinQuery > 0 || len(opts.RemoveTags) > 0 {
+		return false
+	}
 	if opts.OutputCRAM {
 		return false
 	}

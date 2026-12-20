@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +35,10 @@ func openSeekable(path string) (hfile.SeekHandle, error) {
 // ViewOptions configures the behaviour of View. Zero values disable the
 // corresponding filter.
 type ViewOptions struct {
+	// MinQuery filters on query-consuming CIGAR operations plus hard clips.
+	MinQuery int
+	// RemoveTags lists aux fields to remove after filtering.
+	RemoveTags []string
 	// OutputBAM forces BAM output. When false, output is text SAM unless the
 	// caller pre-wraps the output writer in a BAM writer.
 	OutputBAM bool
@@ -253,6 +258,7 @@ func View(in io.Reader, out io.Writer, opts ViewOptions) (int, error) {
 		if opts.Count {
 			continue
 		}
+		opts.stripTags(rec)
 		if err := w.Write(rec); err != nil {
 			return matched, err
 		}
@@ -497,6 +503,7 @@ func viewCRAMIndexed(inPath string, out io.Writer, opts ViewOptions, warnW io.Wr
 			if opts.Count {
 				continue
 			}
+			opts.stripTags(rec)
 			if err := w.Write(rec); err != nil {
 				return matched, err
 			}
@@ -716,6 +723,7 @@ func scanChunksDecode(f io.ReadSeeker, chunks []bam.BAIChunk, hdr *sam.Header, o
 			if opts.Count {
 				continue
 			}
+			opts.stripTags(rec)
 			if err := w.Write(rec); err != nil {
 				return matched, err
 			}
@@ -989,6 +997,17 @@ func keepRecord(rec *sam.Record, opts *ViewOptions, sub *subsampler) bool {
 	}
 	if opts.UseExcludeAll && rec.Flag&opts.ExcludeFlagsAll == opts.ExcludeFlagsAll {
 		return false
+	}
+	if opts.MinQuery > 0 {
+		length := rec.Cigar.QueryLength()
+		for _, op := range rec.Cigar {
+			if op.Op() == sam.CigarHardClip {
+				length += int(op.Length())
+			}
+		}
+		if length < opts.MinQuery {
+			return false
+		}
 	}
 	if opts.MinMAPQ > 0 && rec.MapQ < opts.MinMAPQ {
 		return false
@@ -1369,4 +1388,17 @@ func ParseSubsample(s string) (frac float64, seed int64, err error) {
 		return 0, 0, fmt.Errorf("samtools view: subsample fraction out of range: %f", f)
 	}
 	return f, seed, nil
+}
+
+// stripTags runs after selection so a tag can both filter a read and be removed.
+func (opts *ViewOptions) stripTags(rec *sam.Record) {
+	if len(opts.RemoveTags) > 0 {
+		kept := rec.Aux[:0]
+		for _, a := range rec.Aux {
+			if !slices.Contains(opts.RemoveTags, a.Tag) {
+				kept = append(kept, a)
+			}
+		}
+		rec.Aux = kept
+	}
 }

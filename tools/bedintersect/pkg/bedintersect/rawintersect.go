@@ -215,7 +215,7 @@ func intersectRaw(readerA io.Reader, readersB []io.Reader, writer io.Writer, opt
 	em := &emitter{bw: bw, dbType: dbType, dbFields: dbFields, opts: opts}
 	for _, a := range aRecords {
 		hits := finder.overlaps(a, opts)
-		if !opts.SortOut {
+		if !opts.SortOut && !opts.Sorted {
 			orderHitsByBin(hits)
 		}
 		if err := em.emit(a, hits); err != nil {
@@ -258,7 +258,7 @@ func intersectRawWithStats(readerA io.Reader, readersB []io.Reader, writer io.Wr
 	for _, a := range aRecords {
 		stats.IntervalsA++
 		hits := finder.overlaps(a, opts)
-		if !opts.SortOut {
+		if !opts.SortOut && !opts.Sorted {
 			orderHitsByBin(hits)
 		}
 		if len(hits) > 0 {

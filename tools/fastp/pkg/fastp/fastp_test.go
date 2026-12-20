@@ -2,6 +2,7 @@ package fastp
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -851,5 +852,45 @@ func TestSlidingWindowCut_LastWindowNotScanned(t *testing.T) {
 	// stopping at q[8]<20. rlen=8.
 	if gotLo != 0 || gotHi != 8 {
 		t.Errorf("cut_right boundary = (%d, %d), want (0, 8)", gotLo, gotHi)
+	}
+}
+
+func TestOrderedWorkerBatches(t *testing.T) {
+	var input strings.Builder
+	for i := 0; i < 2101; i++ {
+		fmt.Fprintf(&input, "@r%d\nACGTTTAGCGGGGGGACGTATCGATCGTA\n+\nIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n", i)
+	}
+	for _, paired := range []bool{false, true} {
+		var want [2]bytes.Buffer
+		for _, workers := range []int{1, 4} {
+			opts := DefaultProcessOptions()
+			opts.Threads = workers
+			opts.DupCalcAccuracy = 0
+			opts.DisableAdapterTrimming = true
+			opts.DisableQualityFiltering = true
+			opts.TrimFront, opts.TrimTail = 2, 3
+			var got [2]bytes.Buffer
+			var err error
+			if paired {
+				_, err = ProcessPairedEnd(strings.NewReader(input.String()), strings.NewReader(input.String()), &got[0], &got[1], fastq.Phred33, opts)
+			} else {
+				_, err = ProcessSingleEnd(strings.NewReader(input.String()), &got[0], fastq.Phred33, opts)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if workers == 1 {
+				want = got
+				if !strings.Contains(got[0].String(), "@r2100\n") {
+					t.Fatal("missing final read")
+				}
+				continue
+			}
+			for mate := range got {
+				if !bytes.Equal(got[mate].Bytes(), want[mate].Bytes()) {
+					t.Fatalf("paired=%v mate=%d output changed", paired, mate)
+				}
+			}
+		}
 	}
 }

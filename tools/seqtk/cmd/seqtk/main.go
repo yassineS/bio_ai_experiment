@@ -350,6 +350,9 @@ func subseqCommand() {
 	hv.register(fs, true)
 	var output string
 	var lineLen int
+	var tab, strand bool
+	fs.BoolVar(&tab, "t", false, "Tabular output")
+	fs.BoolVar(&strand, "s", false, "Respect BED strand")
 
 	cliflag.StringVar(fs, &output, "o", "output", "", "Output file (default: stdout)")
 	cliflag.IntVar(fs, &lineLen, "l", "line-length", 0, "Wrap output sequence lines at INT characters (0 = no wrap)")
@@ -421,7 +424,7 @@ Examples:
 	}
 	defer out.Close()
 
-	if err := seqtk.Subseq(input, spec, out, lineLen); err != nil {
+	if err := seqtk.SubseqOptions(input, spec, out, lineLen, tab, strand); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
@@ -851,6 +854,8 @@ func compCommand() {
 	hv.register(fs, true)
 	var phred64, summary bool
 	var regionFile string
+	var upperOnly bool
+	fs.BoolVar(&upperOnly, "u", false, "Count uppercase bases only")
 
 	cliflag.BoolVar(fs, &phred64, "6", "phred64", false, "Use Phred+64 quality encoding for FASTQ (default: Phred+33)")
 	cliflag.BoolVar(fs, &summary, "", "summary", false, "Emit summary statistics (legacy) instead of upstream per-record output")
@@ -926,7 +931,7 @@ Options:
 				os.Exit(1)
 			}
 		}
-		if err := seqtk.CompWithRegions(input, os.Stdout, regions); err != nil {
+		if err := seqtk.CompFiltered(input, os.Stdout, regions, upperOnly); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}

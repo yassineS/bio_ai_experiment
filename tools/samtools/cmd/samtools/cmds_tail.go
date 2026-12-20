@@ -1651,7 +1651,7 @@ Options:
   -s FILE             Paired input from one file (with /1 /2 in QNAME).
   -r STRING           Full @RG line (or "ID:rgX\tSM:s1" without leading @RG).
   -R STRING           Build @RG with just this ID (shorthand for -r ID:STRING).
-  -N, --name2         Keep /1 /2 suffix in QNAME (default strips it).
+  -N, --name2         Use the second FASTQ header field as the SRA read name.
   -T TAGS             Aux-tag list. "*" = all, "" = none, "BC,QT" = explicit.
   --order TAG         Per-record counter aux. "TAG" = int, "TAG:N" = zero-pad N.
   -o FILE             Output path (default stdout).
@@ -1758,11 +1758,11 @@ func runImport(args []string) int {
 		ReadGroupLine:   rgLine,
 		AuxTags:         auxTags,
 		OrderTag:        orderTag,
-		StripPairSuffix: !name2,
-		OutputBAM:       outBAM,
-		Uncompressed:    uncomp,
-		NoPG:            noPG,
-		Threads:         threads,
+		StripPairSuffix: true, Name2: name2,
+		OutputBAM:    outBAM,
+		Uncompressed: uncomp,
+		NoPG:         noPG,
+		Threads:      threads,
 	}
 	_ = i1Path
 	_ = i2Path

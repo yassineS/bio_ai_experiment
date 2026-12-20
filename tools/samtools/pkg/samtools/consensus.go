@@ -1632,7 +1632,16 @@ func emitConsensusContig(bw *bufio.Writer, chrom string, refLen int, windows [][
 				}
 			}
 		}
-		writeFastaFastqRecord(bw, chrom, seqBuf, qualBuf, opts)
+		// Upstream names partial records by the requested reference span,
+		// independent of coverage trimming and insertion/deletion calls.
+		name := chrom
+		if len(windows) == 1 && len(opts.Regions) != 0 {
+			beg, end := max(0, windows[0][0]), min(refLen, windows[0][1])
+			if beg != 0 || end != refLen {
+				name = fmt.Sprintf("%s:%d-%d", chrom, beg+1, end)
+			}
+		}
+		writeFastaFastqRecord(bw, name, seqBuf, qualBuf, opts)
 	}
 	return nil
 }
@@ -1708,6 +1717,8 @@ func callConsensus(evs []pileupEvent, opts ConsensusOptions) (consensusCall, int
 			if opts.UseQual {
 				q = uint64(e.qual)
 				if q == 0 {
+					// A zero-weight observation still counts toward minimum depth.
+					totDepth++
 					continue
 				}
 			}

@@ -205,10 +205,6 @@ func runFilter(args []string) int {
 		return 2
 	}
 
-	if setGTsMode != bcftools.SetGTsOff && softFilter == "" {
-		fmt.Fprintln(os.Stderr, "bcftools filter: -S/--set-GTs requires -s/--soft-filter")
-		return 2
-	}
 	if mode&bcftools.FilterModeAdd != 0 && softFilter == "" {
 		// -m + on its own with no -s makes no sense.
 		fmt.Fprintln(os.Stderr, "bcftools filter: -m + requires -s/--soft-filter")

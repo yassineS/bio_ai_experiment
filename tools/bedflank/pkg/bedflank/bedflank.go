@@ -28,6 +28,8 @@ import (
 
 // Options configures Flank.
 type Options struct {
+	// Header emits leading BED header lines.
+	Header bool
 	// LeftAdd is the size of the left ("upstream") flank.
 	LeftAdd float64
 	// RightAdd is the size of the right ("downstream") flank.
@@ -91,6 +93,7 @@ func Flank(in io.Reader, out io.Writer, warn io.Writer, sizes ChromSizes, opts O
 	defer bw.Flush()
 
 	written := 0
+	inHeader := true
 	for scanner.Scan() {
 		raw := scanner.Text()
 		trimmed := strings.TrimSpace(raw)
@@ -100,8 +103,14 @@ func Flank(in io.Reader, out io.Writer, warn io.Writer, sizes ChromSizes, opts O
 		if strings.HasPrefix(trimmed, "#") ||
 			strings.HasPrefix(trimmed, "track") ||
 			strings.HasPrefix(trimmed, "browser") {
+			if opts.Header && inHeader {
+				if _, err := fmt.Fprintln(bw, raw); err != nil {
+					return written, err
+				}
+			}
 			continue
 		}
+		inHeader = false
 		fields := strings.Split(raw, "\t")
 		if len(fields) < 3 {
 			return written, fmt.Errorf("BED record must have at least 3 fields, got %d: %q", len(fields), raw)

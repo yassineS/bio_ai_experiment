@@ -24,8 +24,7 @@
 //     never decompresses more than the first BGZF block.
 //   - The "--copy" mode (`-C`) raw byte copy is not implemented.
 //   - -h/-v stay bound to help/version (project CLI convention), so
-//     upstream's -h/--header-only / -H/--no-header view modifiers are
-//     not offered.
+//     upstream's -h/--header-only modifier is unavailable.
 
 package main
 
@@ -49,6 +48,8 @@ as a filename the input is read from stdin (still sniffed, but the
 output prefix becomes "<stdin>:").
 
 Flags:
+  -c, --view      Write canonical text
+  -H, --no-header Omit the header in view mode
   -h, --help     show this help
   -v, --version  print version and exit
 `
@@ -65,10 +66,10 @@ func run(args []string) int {
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 
 	var (
-		helpFlag     bool
-		versionFlag  bool
-		copyMode     bool
-		copyNoDecode bool
+		helpFlag           bool
+		versionFlag        bool
+		copyMode, noHeader bool
+		copyNoDecode       bool
 	)
 	cliflag.BoolVar(fs, &helpFlag, "h", "help", false, "show help")
 	cliflag.BoolVar(fs, &versionFlag, "v", "version", false, "show version")
@@ -76,7 +77,8 @@ func run(args []string) int {
 	// matching format reader and re-serialised (a VCF/BCF becomes canonical VCF
 	// text), NOT raw-decompressed. -C ("--copy") is the raw byte copy. Our -h/-v
 	// stay bound to help/version per the project CLI convention, so upstream's
-	// -h/--header-only / -H/--no-header view modifiers are not offered.
+	// -h/--header-only is reserved for help.
+	cliflag.BoolVar(fs, &noHeader, "H", "no-header", false, "Suppress the header in view mode")
 	cliflag.BoolVar(fs, &copyMode, "c", "view", false, "Write the textual (format-aware) form of FILEs to stdout")
 	cliflag.BoolVar(fs, &copyNoDecode, "C", "copy", false, "Ignored: raw copy mode not implemented (legacy)")
 
@@ -109,7 +111,7 @@ func run(args []string) int {
 	for _, path := range rest {
 		var err error
 		if copyMode {
-			err = viewOne(path)
+			err = viewOne(path, noHeader)
 		} else {
 			err = runOne(path)
 		}
@@ -126,7 +128,7 @@ func run(args []string) int {
 
 // viewOne identifies path and writes its canonical textual form to stdout,
 // implementing `htsfile -c`.
-func viewOne(path string) error {
+func viewOne(path string, noHeader bool) error {
 	var (
 		f   *htsfile.Format
 		err error
@@ -140,7 +142,7 @@ func viewOne(path string) error {
 	if err != nil {
 		return err
 	}
-	return htsfile.View(path, f, os.Stdout)
+	return htsfile.ViewWithHeader(path, f, os.Stdout, !noHeader)
 }
 
 func runOne(path string) error {

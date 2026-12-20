@@ -46,6 +46,8 @@ func readTabixLines(path string, regs []region) ([][]byte, error) {
 
 // QueryOptions controls the behaviour of Query / QueryFile.
 type QueryOptions struct {
+	// AllowUndefined prints dots for unknown tags (-u).
+	AllowUndefined bool
 	// Format is the bcftools-style format string. Tokens supported:
 	//   %CHROM %POS %POS0 %END %END0 %REF %ALT %FIRST_ALT %QUAL %ID
 	//   %FILTER %TYPE %IS_TS %TGT %GT
@@ -55,7 +57,7 @@ type QueryOptions struct {
 	//   \n \t                                    — newline / tab
 	// Anything else is emitted verbatim.
 	Format string
-	// PrintHeader emits a "# " prefixed header row derived from the format
+	// PrintHeader emits a "#" prefixed header row derived from the format
 	// string (the `-H` / `--print-header` flag).
 	PrintHeader bool
 	// ListSamples short-circuits formatting and emits one sample name per
@@ -199,7 +201,7 @@ func queryVCFStream(in io.Reader, out io.Writer, opts QueryOptions, applyTargets
 	if err != nil {
 		return 0, err
 	}
-	if err := validateFormatTokens(tokens, hdr); err != nil {
+	if err := validateFormatTokens(tokens, hdr); !opts.AllowUndefined && err != nil {
 		return 0, err
 	}
 	includeF, excludeF, err := compileQueryExpressions(opts, hdr)
@@ -251,7 +253,7 @@ func queryBCFStream(in io.Reader, out io.Writer, opts QueryOptions, applyTargets
 	if err != nil {
 		return 0, err
 	}
-	if err := validateFormatTokens(tokens, hdr.VCF); err != nil {
+	if err := validateFormatTokens(tokens, hdr.VCF); !opts.AllowUndefined && err != nil {
 		return 0, err
 	}
 	includeF, excludeF, err := compileQueryExpressions(opts, hdr.VCF)
@@ -301,7 +303,7 @@ func queryBCFRegions(path string, out io.Writer, opts QueryOptions) (int, error)
 	if err != nil {
 		return 0, err
 	}
-	if err := validateFormatTokens(tokens, hdr.VCF); err != nil {
+	if err := validateFormatTokens(tokens, hdr.VCF); !opts.AllowUndefined && err != nil {
 		return 0, err
 	}
 	includeF, excludeF, err := compileQueryExpressions(opts, hdr.VCF)
@@ -350,7 +352,7 @@ func queryVCFRegions(path string, out io.Writer, opts QueryOptions, stderr io.Wr
 	if err != nil {
 		return 0, err
 	}
-	if err := validateFormatTokens(tokens, hdr); err != nil {
+	if err := validateFormatTokens(tokens, hdr); !opts.AllowUndefined && err != nil {
 		return 0, err
 	}
 	includeF, excludeF, err := compileQueryExpressions(opts, hdr)
@@ -772,10 +774,10 @@ func writeHeaderRow(w io.Writer, tokens []FormatToken, requested, headerSamples 
 }
 
 // writeHeaderColumn appends one column header to sb, prefixing the first
-// column with the conventional "# " marker.
+// column with the conventional "#" marker.
 func writeHeaderColumn(sb *strings.Builder, name string, col *int) {
 	if *col == 1 {
-		sb.WriteString("# [1]" + name)
+		sb.WriteString("#[1]" + name)
 	} else {
 		sb.WriteString("[" + strconv.Itoa(*col) + "]" + name)
 	}

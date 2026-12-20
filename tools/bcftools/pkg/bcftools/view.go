@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -47,6 +48,12 @@ func ParseOutputFormat(s string) (OutputFormat, error) {
 
 // ViewOptions controls the behaviour of View / ViewFile.
 type ViewOptions struct {
+	// MinAlleles and MaxAlleles count the reference and non-missing alternate alleles.
+	MinAlleles, MaxAlleles int
+	// Phased and ExcludePhased select or reject sites with all genotypes phased.
+	Phased, ExcludePhased bool
+	// Genotype selects hom, het or miss, optionally prefixed with ^.
+	Genotype       string
 	OutputFormat   OutputFormat
 	HeaderOnly     bool
 	NoHeader       bool
@@ -893,7 +900,7 @@ func viewRegions(path string, out io.Writer, opts ViewOptions, stderr io.Writer)
 			return count, qerr
 		}
 		for _, line := range lines {
-			v, perr := parseVCFLine(line, hdr)
+			v, perr := parseVCFLine(line, inputHdr)
 			if perr != nil {
 				if stderr != nil {
 					fmt.Fprintf(stderr, "bcftools view: skipping bad record: %v\n", perr)
@@ -947,6 +954,15 @@ func parseVCFLine(line []byte, hdr *vcf.Header) (*vcf.Variant, error) {
 // should be emitted.
 func keepVariant(v *vcf.Variant, opts ViewOptions, includeF, excludeF *Filter, applyTargets bool, targets []region) bool {
 	if applyTargets && len(targets) > 0 && !overlapsAny(v, targets) {
+		return false
+	}
+	n := 1
+	for _, a := range v.Alt {
+		if a != "." && a != "" {
+			n++
+		}
+	}
+	if n < opts.MinAlleles || opts.MaxAlleles > 0 && n > opts.MaxAlleles || !opts.matchGenotypes(v) {
 		return false
 	}
 	if !opts.applyFilterColumnFilters(v) {
@@ -1324,4 +1340,55 @@ func SplitCommaList(s string) []string {
 		parts[i] = strings.TrimSpace(parts[i])
 	}
 	return parts
+}
+
+// matchGenotypes evaluates -g on the original samples and -p/-P on
+// the selected samples. Haploid calls are phased by definition.
+func (o ViewOptions) matchGenotypes(v *vcf.Variant) bool {
+	if o.Genotype == "" && !o.Phased && !o.ExcludePhased {
+		return true
+	}
+	want := strings.TrimPrefix(o.Genotype, "^")
+	anyGT, found, allPhased := false, false, true
+	for _, s := range v.Samples {
+		gt, ok := s.Data["GT"]
+		if !ok {
+			continue
+		}
+		anyGT = true
+		kind := "hom"
+		if strings.Contains(gt, ".") {
+			kind = "miss"
+		} else {
+			first, _, _ := strings.Cut(strings.ReplaceAll(gt, "|", "/"), "/")
+			for _, a := range strings.FieldsFunc(gt, func(r rune) bool { return r == '/' || r == '|' }) {
+				if a != first {
+					kind = "het"
+					break
+				}
+			}
+		}
+		if kind == want {
+			found = true
+		}
+		if len(o.Samples) > 0 && !slices.Contains(o.Samples, s.Name) {
+			continue
+		}
+		if strings.ContainsAny(gt, "/|") {
+			phased := false
+			for i := 0; i+1 < len(gt); i++ {
+				if gt[i] == '|' && gt[i+1] != '.' {
+					phased = true
+					break
+				}
+			}
+			if !phased {
+				allPhased = false
+			}
+		}
+	}
+	if anyGT && want != "" && found == strings.HasPrefix(o.Genotype, "^") {
+		return false
+	}
+	return (!o.Phased || allPhased) && (!o.ExcludePhased || !allPhased)
 }

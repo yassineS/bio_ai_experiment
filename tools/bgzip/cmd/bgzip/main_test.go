@@ -233,7 +233,7 @@ func TestThreadsMustBePositive(t *testing.T) {
 	}
 }
 
-// TestQuerySubcommands exercises -s (size), -r (reindex), and -b (offset) on a
+// TestQuerySubcommands exercises --decompressed-size, -r (reindex), and -b (offset) on a
 // real compressed file.
 func TestQuerySubcommands(t *testing.T) {
 	dir := t.TempDir()
@@ -248,8 +248,8 @@ func TestQuerySubcommands(t *testing.T) {
 		t.Fatalf("compress -o exit=%d %s", code, stderr)
 	}
 
-	// -s prints the decompressed size.
-	code, stdout, stderr := runCLI(t, []string{"-s", gz}, nil)
+	// Check the whole-file size and the bounded decompression path.
+	code, stdout, stderr := runCLI(t, []string{"--decompressed-size", gz}, nil)
 	if code != 0 {
 		t.Fatalf("size exit=%d %s", code, stderr)
 	}
@@ -257,6 +257,10 @@ func TestQuerySubcommands(t *testing.T) {
 		t.Fatalf("size = %q, want %d", stdout, len(content))
 	}
 
+	code, stdout, stderr = runCLI(t, []string{"-d", "-c", "-b", "9", "-s", "17", gz}, nil)
+	if code != 0 || !bytes.Equal(stdout, content[9:26]) {
+		t.Fatalf("range: %q %s", stdout, stderr)
+	}
 	// -r writes a .gzi index.
 	if code, _, stderr := runCLI(t, []string{"-r", gz}, nil); code != 0 {
 		t.Fatalf("reindex exit=%d %s", code, stderr)

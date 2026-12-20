@@ -81,6 +81,8 @@ func main() {
 	fs.Float64Var(&rightVal, "r", math.NaN(), "Extend NUM bases on the right")
 
 	var strandSpec bool
+	var header bool
+	fs.BoolVar(&header, "header", false, "Print input header")
 	cliflag.BoolVar(fs, &strandSpec, "s", "strand", false, "Respect strand")
 
 	var pct bool
@@ -112,6 +114,7 @@ func main() {
 	}
 
 	opts, err := buildOptions(bothVal, leftVal, rightVal, strandSpec, pct)
+	opts.Header = header
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(2)

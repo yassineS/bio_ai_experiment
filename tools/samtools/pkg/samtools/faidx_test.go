@@ -773,3 +773,14 @@ func TestFqidxUpstreamParity(t *testing.T) {
 		})
 	}
 }
+
+func TestFqidxBuildOnFirstFetch(t *testing.T) {
+	path := writeTempFasta(t, "@r1\nACGT\n+\nIJKL\n")
+	var out, diag bytes.Buffer
+	if rc := Faidx(path, []string{"r1:2-3"}, DefaultFaidxOptions(FaidxFASTQ), &out, &diag); rc != 0 || out.String() != "@r1:2-3\nCG\n+\nJK\n" {
+		t.Fatalf("got %d %q %s", rc, out.String(), diag.String())
+	}
+	if data, err := os.ReadFile(path + ".fai"); err != nil || string(data) != "r1\t4\t4\t4\t5\t11\n" {
+		t.Fatalf("index %q: %v", data, err)
+	}
+}

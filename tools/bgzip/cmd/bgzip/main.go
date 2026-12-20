@@ -39,7 +39,8 @@ Options:
                             Blocks are compressed in parallel; output and the
                             .gzi index stay correct regardless of thread count.
   -b, --offset N            Print uncompressed offset at compressed offset N.
-  -s, --size                Print the decompressed size of the file.
+  -s, --size N              Decompress up to N bytes to stdout.
+      --decompressed-size   Print the decompressed size of the file.
   -r, --reindex             Write a .gzi index alongside file.gz.
       --test                Test the integrity of a BGZF file: decompress it
                             fully, write nothing, and exit non-zero on any
@@ -71,6 +72,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		offset      int64
 		offsetSet   bool
 		showSize    bool
+		byteLimit   int64
 		reindex     bool
 		test        bool
 		showHelp    bool
@@ -93,7 +95,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.Func("offset", "Print uncompressed offset at compressed offset N", func(s string) error {
 		return parseInt64Flag(s, &offset, &offsetSet)
 	})
-	cliflag.BoolVar(fs, &showSize, "s", "size", false, "Print decompressed size")
+	fs.BoolVar(&showSize, "decompressed-size", false, "Print decompressed size")
+	fs.Int64Var(&byteLimit, "s", -1, "Decompress this many bytes")
+	fs.Int64Var(&byteLimit, "size", -1, "Decompress this many bytes")
 	cliflag.BoolVar(fs, &reindex, "r", "reindex", false, "Write .gzi index")
 	// Upstream's integrity check is -t/--test, but this port already binds -t
 	// to --threads, so --test is registered as a long-only flag (documented
@@ -174,6 +178,31 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch {
 	case test:
 		return runTest(input, stdin, stderr)
+	case byteLimit >= 0:
+		if offset < 0 {
+			return 2
+		}
+		in, closeIn, err := openInputBinary(input, stdin)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		defer closeIn()
+		br, err := bgzip.NewReader(in)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		defer br.Close()
+		if _, err := io.CopyN(io.Discard, br, offset); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if _, err := io.Copy(stdout, io.LimitReader(br, byteLimit)); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
 	case offsetSet:
 		return runOffset(input, offset, stdout, stderr)
 	case showSize:

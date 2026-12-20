@@ -83,6 +83,8 @@ func run(argv []string, stdout, stderr *os.File) error {
 
 	cliflag.BoolVar(fs, &same, "s", "strand", false, "Same-strand overlaps only")
 	fs.StringVar(&strandFilter, "S", "", "Restrict both inputs to the given strand (+ or -)")
+	var reciprocal bool
+	cliflag.BoolVar(fs, &reciprocal, "r", "reciprocal", false, "Require reciprocal overlap")
 	cliflag.Float64Var(fs, &fractionA, "f", "fraction-a", 0.0, "Fraction of A overlapped (0..1)")
 	cliflag.Float64Var(fs, &fractionB, "F", "fraction-b", 0.0, "Fraction of B overlapped (0..1)")
 	cliflag.BoolVar(fs, &split, "", "split", false, "Treat BED12 records as their blocks (exon-aware)")
@@ -125,6 +127,12 @@ func run(argv []string, stdout, stderr *os.File) error {
 	}
 	defer w.Close()
 
+	if reciprocal {
+		if fractionB != 0 {
+			return fmt.Errorf("-r and -F are incompatible")
+		}
+		fractionB = fractionA
+	}
 	opts := bedjaccard.Options{
 		SameStrand:   same,
 		StrandFilter: strandFilter,

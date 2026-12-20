@@ -485,6 +485,8 @@ func applyFilterDecision(v *vcf.Variant, fails bool, filterName string, opts VCF
 		if opts.SetGTs != SetGTsOff {
 			rewriteFailingGTs(v, opts.SetGTs)
 		}
+	case fails && opts.SetGTs != SetGTsOff:
+		rewriteFailingGTs(v, opts.SetGTs)
 	case !fails && opts.Mode&FilterModeReset != 0:
 		// Reset on pass: force PASS.
 		v.Filter = []string{"PASS"}
@@ -600,8 +602,9 @@ func violatesGap(v *vcf.Variant, indels map[string][]int, snpGap, indelGap int) 
 		candidates = append(candidates, positions[lo-1])
 	}
 	for _, p := range candidates {
-		if p == v.Pos {
-			// Same record; skip.
+		if p == v.Pos && isIndel(v) {
+			// Only an indel can match itself in this index. A SNP sharing
+			// its coordinate with a separate indel has distance zero.
 			continue
 		}
 		d := p - v.Pos

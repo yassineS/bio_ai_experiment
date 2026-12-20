@@ -162,11 +162,11 @@ func setRecordRG(rec *sam.Record, id string, mode AddReplaceRGMode) {
 		}
 	}
 	if idx >= 0 {
-		if mode == AddReplaceRGOverwriteAll {
-			rec.Aux[idx].Value = id
-			rec.Aux[idx].Type = 'Z'
+		if mode != AddReplaceRGOverwriteAll {
+			return
 		}
-		return
+		// bam_aux_del followed by bam_aux_append preserves the other tags' order.
+		rec.Aux = append(rec.Aux[:idx], rec.Aux[idx+1:]...)
 	}
 	rec.Aux = append(rec.Aux, sam.Aux{Tag: "RG", Type: 'Z', Value: id})
 }

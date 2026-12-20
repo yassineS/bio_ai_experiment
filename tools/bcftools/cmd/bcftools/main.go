@@ -138,7 +138,10 @@ Usage:
 Options:
   -c, --csi                Emit CSI (default; required for BCF).
   -t, --tbi                Emit .tbi (VCF.gz only).
-      --csi-min-shift N    Use a non-default min_shift for the CSI bin scheme (default 14).
+  -s, --stats              Print indexed counts by contig.
+  -a, --all                Include contigs without records in stats.
+  -n, --nrecords           Print total indexed records.
+  -m, --min-shift N    Use a non-default min_shift for the CSI bin scheme (default 14).
   -o, --output PATH        Output index path (default <in>.csi or <in>.tbi).
   -f, --force              Overwrite an existing index file.
   -@, --threads N          Accepted; v1 is single-threaded.
@@ -151,17 +154,22 @@ func runIndex(args []string) int {
 	fs.SetOutput(io.Discard)
 
 	var (
-		csiFlag     bool
-		tbiFlag     bool
-		minShift    int
-		outPath     string
-		force       bool
-		threads     int
-		showHelp    bool
-		showVersion bool
+		stats, total, all bool
+		csiFlag           bool
+		tbiFlag           bool
+		minShift          int
+		outPath           string
+		force             bool
+		threads           int
+		showHelp          bool
+		showVersion       bool
 	)
 	cliflag.BoolVar(fs, &csiFlag, "c", "csi", false, "Emit CSI")
 	cliflag.BoolVar(fs, &tbiFlag, "t", "tbi", false, "Emit TBI (VCF.gz only)")
+	cliflag.BoolVar(fs, &stats, "s", "stats", false, "Print contig statistics")
+	cliflag.BoolVar(fs, &total, "n", "nrecords", false, "Print record count")
+	cliflag.BoolVar(fs, &all, "a", "all", false, "Include empty contigs")
+	cliflag.IntVar(fs, &minShift, "m", "min-shift", 0, "CSI min_shift")
 	fs.IntVar(&minShift, "csi-min-shift", 0, "CSI min_shift")
 	cliflag.StringVar(fs, &outPath, "o", "output", "", "Output index path")
 	cliflag.BoolVar(fs, &force, "f", "force", false, "Overwrite existing index")
@@ -192,6 +200,17 @@ func runIndex(args []string) int {
 	}
 	input := rest[0]
 
+	if total && (stats || all) {
+		fmt.Fprintln(os.Stderr, "bcftools index: expected only one of --stats or --nrecords options")
+		return 1
+	}
+	if stats || total || all {
+		if err := bcftools.IndexStats(input, os.Stdout, total, all); err != nil {
+			fmt.Fprintln(os.Stderr, "bcftools index:", err)
+			return 1
+		}
+		return 0
+	}
 	format := bcftools.IndexCSI
 	if tbiFlag && !csiFlag {
 		format = bcftools.IndexTBI
@@ -223,6 +242,11 @@ Options:
   -h, --header-only               Emit only the header.
   -H, --no-header                 Drop the header.
   -G, --drop-genotypes            Drop FORMAT and per-sample columns.
+  -m, --min-alleles N             Minimum number of alleles including REF.
+  -M, --max-alleles N             Maximum number of alleles including REF.
+  -g, --genotype [^]hom|het|miss  Include or exclude sites with a matching genotype.
+  -p, --phased                    Require all selected samples phased.
+  -P, --exclude-phased            Exclude sites with all selected samples phased.
   -c, --min-ac N                  Minimum allele count.
   -C, --max-ac N                  Maximum allele count.
   -q, --min-af FLOAT              Minimum allele frequency.
@@ -290,6 +314,14 @@ func runView(args []string) int {
 	cliflag.BoolVar(fs, &headerOnly, "h", "header-only", false, "Header only")
 	cliflag.BoolVar(fs, &noHeader, "H", "no-header", false, "Drop header")
 	cliflag.BoolVar(fs, &dropGT, "G", "drop-genotypes", false, "Drop genotypes")
+	var minN, maxN int
+	var phased, unphased bool
+	var genotype string
+	cliflag.IntVar(fs, &minN, "m", "min-alleles", 0, "Minimum alleles including REF")
+	cliflag.IntVar(fs, &maxN, "M", "max-alleles", 0, "Maximum alleles including REF")
+	cliflag.BoolVar(fs, &phased, "p", "phased", false, "Require all samples phased")
+	cliflag.BoolVar(fs, &unphased, "P", "exclude-phased", false, "Exclude all-phased sites")
+	cliflag.StringVar(fs, &genotype, "g", "genotype", "", "Require hom, het or miss (prefix ^ to exclude)")
 	cliflag.IntVar(fs, &minAC, "c", "min-ac", 0, "Min allele count")
 	cliflag.IntVar(fs, &maxAC, "C", "max-ac", 0, "Max allele count")
 	cliflag.Float64Var(fs, &minAF, "q", "min-af", 0, "Min allele frequency")
@@ -343,7 +375,18 @@ func runView(args []string) int {
 		return 2
 	}
 
+	switch strings.TrimPrefix(genotype, "^") {
+	case "", "hom", "het", "miss":
+	default:
+		fmt.Fprintln(os.Stderr, "bcftools view: invalid genotype", genotype)
+		return 2
+	}
+	if phased && unphased || genotype == "^" || minN < 0 || maxN < 0 {
+		fmt.Fprintln(os.Stderr, "bcftools view: invalid filter options")
+		return 2
+	}
 	opts := bcftools.ViewOptions{
+		MinAlleles: minN, MaxAlleles: maxN, Phased: phased, ExcludePhased: unphased, Genotype: genotype,
 		OutputFormat:   format,
 		HeaderOnly:     headerOnly,
 		NoHeader:       noHeader,
@@ -643,6 +686,7 @@ Options:
                                %TYPE %TGT %GT %INFO/<TAG> %FMT/<TAG>
                                [%TOKEN ...] for per-sample expansion
                                \n \t literal newline / tab
+  -u, --allow-undef-tags     Emit dots for unknown tags.
   -H, --print-header         Emit a header row derived from the format string.
   -l, --list-samples         Print one sample name per line and exit.
   -s, --samples LIST         Restrict per-sample expansion to these names.
@@ -684,6 +728,8 @@ func runQuery(args []string) int {
 		showVer      bool
 	)
 	cliflag.StringVar(fs, &format, "f", "format", "", "Format string")
+	var allowUndefined bool
+	cliflag.BoolVar(fs, &allowUndefined, "u", "allow-undef-tags", false, "Print missing values for undefined tags")
 	cliflag.BoolVar(fs, &printHeader, "H", "print-header", false, "Print header row")
 	cliflag.BoolVar(fs, &listSamples, "l", "list-samples", false, "List samples and exit")
 	cliflag.StringVar(fs, &samples, "s", "samples", "", "Sample list")
@@ -726,8 +772,8 @@ func runQuery(args []string) int {
 	}
 
 	opts := bcftools.QueryOptions{
-		Format:       format,
-		PrintHeader:  printHeader,
+		Format:      format,
+		PrintHeader: printHeader, AllowUndefined: allowUndefined,
 		ListSamples:  listSamples,
 		IncludeExpr:  includeExpr,
 		ExcludeExpr:  excludeExpr,

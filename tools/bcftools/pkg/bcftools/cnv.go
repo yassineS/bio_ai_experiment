@@ -636,10 +636,10 @@ func (w *cnvTSVWriter) WriteRow(r CNVRow) error {
 	var err error
 	if w.paired {
 		_, err = fmt.Fprintf(w.w, "RG\t%s\t%d\t%d\t%s\t%s\t%.1f\t%d\t%d\n",
-			r.Chrom, r.Start, r.End, r.CNCall, r.ControlCNCall, r.Quality, r.NSites, r.NHets)
+			r.Chrom, r.Start, r.End, strings.TrimPrefix(r.CNCall, "CN"), strings.TrimPrefix(r.ControlCNCall, "CN"), r.Quality, r.NSites, r.NHets)
 	} else {
 		_, err = fmt.Fprintf(w.w, "RG\t%s\t%d\t%d\t%s\t%.1f\t%d\t%d\n",
-			r.Chrom, r.Start, r.End, r.CNCall, r.Quality, r.NSites, r.NHets)
+			r.Chrom, r.Start, r.End, strings.TrimPrefix(r.CNCall, "CN"), r.Quality, r.NSites, r.NHets)
 	}
 	return err
 }

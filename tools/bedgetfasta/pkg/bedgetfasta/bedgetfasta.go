@@ -25,7 +25,7 @@
 //     concatenation of its blocks. With Strand on a `-` record, the
 //     blocks are concatenated in genomic order and the whole sequence is
 //     then reverse-complemented (matching upstream's ReportSeq).
-//   - RNA    — emit the sequence with `T → U` (uppercase) / `t → u`
+//   - RNA    — reverse-complement with `T → U` (uppercase) / `t → u`
 //     (lowercase). For -s on reverse strand, the complement is
 //     computed first and then T→U applied.
 //
@@ -66,7 +66,7 @@ type Options struct {
 	//                                output (`useFasta=false`) for this mode.
 	Strand     bool // -s             — reverse-complement '-' strand intervals
 	Split      bool // -split         — concatenate BED12 blocks
-	RNA        bool // -rna           — emit U instead of T (case-preserved)
+	RNA        bool // -rna           — use U in reverse complements
 	FullHeader bool // -fullHeader    — index contigs by the full FASTA header
 	//                                  line (whitespace included), matching
 	//                                  upstream `bedtools getfasta -fullHeader`.
@@ -180,9 +180,9 @@ func Run(bedR io.Reader, fastaPath string, out io.Writer, warn io.Writer, opts O
 		// revcomp first (matching the block order upstream produces), then T->U.
 		if opts.Strand && strand == "-" {
 			seq = reverseComplement(seq)
-		}
-		if opts.RNA {
-			seq = dnaToRNA(seq)
+			if opts.RNA {
+				seq = dnaToRNA(seq)
+			}
 		}
 
 		if opts.BedOut {

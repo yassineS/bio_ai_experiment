@@ -70,6 +70,8 @@ type FastqImportOptions struct {
 	// emission. The CLI default (matching upstream behaviour) is true; set
 	// to false to match `-N` semantics, which keep the suffix.
 	StripPairSuffix bool
+	// Name2 uses the second FASTQ header field as the SRA read name.
+	Name2 bool
 	// OutputBAM (default) emits BGZF-wrapped BAM. Setting to false emits
 	// text SAM.
 	OutputBAM bool
@@ -247,6 +249,12 @@ type recordEmitter struct {
 // singleton flag flips happen there).
 func (e *recordEmitter) emit(name, desc string, seq, qual []byte, flag uint16) error {
 	qname := name
+	if e.opts.Name2 {
+		if fields := strings.Fields(desc); len(fields) > 0 {
+			qname = fields[0]
+			desc = strings.TrimSpace(strings.TrimSpace(desc)[len(qname):])
+		}
+	}
 	if e.strip {
 		qname = stripPairSuffix(qname)
 	}

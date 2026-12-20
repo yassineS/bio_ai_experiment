@@ -126,11 +126,10 @@ func TestSlopPercentageMode(t *testing.T) {
 
 func TestSlopPercentageRounding(t *testing.T) {
 	sizes := ChromSizes{"chr1": 10000}
-	// 10bp interval, -b 0.25 -> 2.5, rounds to 2 or 3 (math.Round rounds to even? actually away from zero in Go).
+	// bedtools casts the scaled 2.5 bp extension to integer coordinates.
 	input := "chr1\t100\t110\n"
 	got, _ := runSlop(t, input, sizes, Options{Both: true, BothAdd: 0.25, Pct: true})
-	// math.Round(2.5) -> 3 in Go (round half away from zero).
-	want := "chr1\t97\t113\n"
+	want := "chr1\t98\t112\n"
 	if got != want {
 		t.Errorf("got %q want %q", got, want)
 	}
