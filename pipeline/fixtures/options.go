@@ -75,6 +75,7 @@ chr2	425	452	amp3_R	0	-
 		return err
 	}
 	for k, b := range map[string][]byte{
+		"bedcov_regions":    []byte("#chrom\tstart\tend\tname\nchr2\t500\t2310\tshort\nchr1\t10\t6000\tlong\nchr1\t200\t700\tnested\nchr3\t1500\t6000\tthird\n"),
 		"dict_alt":          []byte("@HD\tVN:1.6\nchr2\t0\tchr1\nchr3\nchr2\n"),
 		"sample_references": []byte(m.Path("fasta") + "\n"),
 		"long_fastq_bgzf":   compressed.Bytes(),

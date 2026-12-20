@@ -68,6 +68,8 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_fasta", "fasta -n", NeedBAM, "fasta", "-n", phBAM),
 		stdout(t, "samtools_reset", "reset --no-PG", NeedBAM, "reset", "--no-PG", phBAM),
 		stdout(t, "samtools_bedcov", "bedcov -c -j", NeedBAM|NeedBED, "bedcov", "-c", "-j", phBED, phBAM),
+		stdout(t, "samtools_bedcov_depth", "bedcov filtered depth", NeedBAM|NeedBED, "bedcov", "-H", "-d", "4", "--max-depth", "2", "--min-mq", "20", "-c", "-g", "DUP", "-G", "SECONDARY", phBED, phBAM),
+		stdout(t, "samtools_bedcov_filter", "bedcov alignment filter", NeedBAM|NeedBED, "bedcov", "--input-fmt-option", "filter=mapq>=20 && !flag.dup", "-j", "-c", phBED, phBAM),
 		stdout(t, "samtools_collate", "collate -O", NeedBAM, "collate", "-O", "--no-PG", "--output-fmt", "sam", "-n", "16", phBAM),
 		stdout(t, "samtools_reference", "reference -q", NeedBAM, "reference", "-q", phBAM),
 		stdout(t, "samtools_reference_cram", "reference -@2", NeedCRAM, "reference", "-@2", phCRAM),

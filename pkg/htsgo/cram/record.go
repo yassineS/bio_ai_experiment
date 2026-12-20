@@ -53,11 +53,12 @@ const (
 // SeriesSource that holds the decompressed blocks and cursors, and the
 // reference metadata a record needs to resolve its coordinates.
 type recordDecoder struct {
-	h          *CompressionHeader
-	src        *SeriesSource
-	slice      *SliceHeader
-	refNames   []string // SAM @SQ names indexed by reference id.
-	readGroups []string // SAM @RG IDs indexed by the CRAM RG series value.
+	requiredFields *int
+	h              *CompressionHeader
+	src            *SeriesSource
+	slice          *SliceHeader
+	refNames       []string // SAM @SQ names indexed by reference id.
+	readGroups     []string // SAM @RG IDs indexed by the CRAM RG series value.
 
 	// prevAlignmentStart carries the running alignment start for the
 	// AP-delta encoding: when the preservation map's AP entry is true,
@@ -811,6 +812,12 @@ func (rd *recordDecoder) decodeSliceRecords(nRecords int32) ([]*sam.Record, []md
 		if rd.flagstat != nil {
 			rd.flagstat.prepare(dr)
 		}
+		// TLEN for linked mates depends on their decoded CIGAR spans.
+		// Apply the mask before resolving mates to get point spans when
+		// none of the requested series requires a CIGAR.
+		if rd.requiredFields != nil && *rd.requiredFields&cramCigarFields == 0 {
+			dr.rec.Cigar = nil
+		}
 		decoded = append(decoded, dr)
 		// Every record must consume series input. If one did not, the
 		// declared count has outrun the data — stop rather than loop to
@@ -837,6 +844,8 @@ func (rd *recordDecoder) decodeSliceRecords(nRecords int32) ([]*sam.Record, []md
 			dr.rec.Flag = dr.rawFlags
 		} else if rd.flagstat != nil {
 			finishFlagstatRecord(dr)
+		} else if rd.requiredFields != nil {
+			projectRegionRecord(dr, *rd.requiredFields)
 		}
 		suppress[i] = mdnmSuppress{md: dr.suppressMD, nm: dr.suppressNM}
 	}

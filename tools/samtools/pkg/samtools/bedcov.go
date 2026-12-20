@@ -3,14 +3,15 @@ package samtools
 import (
 	"bufio"
 	"cmp"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
-	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/alnio"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bed"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/iohelper"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
@@ -22,6 +23,11 @@ type BedcovOptions struct {
 	Exclude                              uint16
 	SkipGaps, Header, Count, CustomIndex bool
 	Reference                            string
+	Filter                               *string
+	RequiredFields                       *int
+	DecodeMD                             *bool
+	IgnoreMD5                            bool
+	SuppressHTSErrors                    bool
 }
 
 type covSpan struct{ start, end int }
@@ -111,47 +117,58 @@ func (row *covRow) add(rec *sam.Record, file, start, end int, o BedcovOptions) {
 	}
 }
 
-func scanCoverage(path, index string, file int, byChrom map[string][]*covRow, o BedcovOptions) error {
-	path, inline, _ := strings.Cut(path, "##idx##")
-	if !o.CustomIndex {
-		index = inline
+// ErrBedcovReported means the command has already emitted diagnostics.
+var ErrBedcovReported = errors.New("bedcov failed")
+
+type bedcovSource struct {
+	path string
+	idx  referenceIndex
+}
+
+func bedcovIOError(err error) string {
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		err = pe.Err
 	}
-	isCRAM, err := pathIsCRAM(path)
+	msg := err.Error()
+	return strings.ToUpper(msg[:1]) + msg[1:]
+}
+
+func openBedcovSource(name, index string, diag io.Writer, o BedcovOptions) (bedcovSource, *sam.Header, error) {
+	path, _, _ := strings.Cut(name, "##idx##")
+	indexed := name
+	if o.CustomIndex {
+		indexed = path + "##idx##" + index
+	}
+	hts := diag
+	if o.SuppressHTSErrors {
+		hts = io.Discard
+	}
+	hdr, isCRAM, err := bedcovHeaderFromPath(path)
 	if err != nil {
-		return err
+		var pe *os.PathError
+		if errors.As(err, &pe) {
+			fmt.Fprintf(hts, "[E::hts_open_format] Failed to open file \"%s\" : %s\n", path, bedcovIOError(err))
+		}
+		fmt.Fprintf(diag, "ERROR: fail to open index BAM file '%s'\n", name)
+		return bedcovSource{}, nil, ErrBedcovReported
 	}
-	idx, err := openAlignmentIndex(path, index, isCRAM)
+	idx, err := loadReferenceIndex(indexed, isCRAM, hts)
 	if err != nil {
-		return err
+		fmt.Fprintf(diag, "ERROR: fail to open index BAM file '%s'\n", name)
+		return bedcovSource{}, nil, ErrBedcovReported
 	}
-	defer idx.Close()
-	add := func(rec *sam.Record) {
-		if rec.Flag&(o.Exclude|sam.FlagUnmapped) != 0 || int(rec.MapQ) < o.MinMQ {
-			return
-		}
-		rows := byChrom[rec.RName]
-		if len(rows) == 0 {
-			return
-		}
-		start := int(rec.Pos) - 1
-		end := start + rec.Cigar.ReferenceLength()
-		i := sort.Search(len(rows), func(i int) bool { return rows[i].prefixEnd > start })
-		for ; i < len(rows) && rows[i].ChromStart < max(end, start+1); i++ {
-			row := rows[i]
-			if row.ChromEnd > start && row.ChromEnd > row.ChromStart {
-				row.add(rec, file, start, end, o)
-			}
-		}
-	}
-	if isCRAM {
-		err = scanBedCRAM(path, o.Reference, idx, byChrom, add)
-	} else {
-		err = scanBedBAM(path, idx, byChrom, add)
-	}
-	if err != nil {
-		return err
-	}
-	for _, rows := range byChrom {
+	return bedcovSource{path, idx}, hdr, nil
+}
+
+func scanCoverage(src bedcovSource, file int, byChrom map[string][]*covRow, o BedcovOptions) error {
+	// Indexed streams advance in coordinate order within a contig. Once
+	// the read start reaches the end of a BED interval, later reads can
+	// no longer contribute. Release the spans before scanning the next
+	// intervals, keeping only the output values and any joint -d 0 union.
+	var active []*covRow
+	var chrom string
+	finish := func(rows []*covRow) {
 		for _, row := range rows {
 			c := &row.results[file]
 			if o.Threshold > 0 {
@@ -161,6 +178,44 @@ func scanCoverage(path, index string, file int, byChrom map[string][]*covRow, o 
 			c.ends = nil
 		}
 	}
+	add := func(rec *sam.Record) {
+		if rec.Flag&(o.Exclude|sam.FlagUnmapped) != 0 || int(rec.MapQ) < o.MinMQ {
+			return
+		}
+		if rec.RName != chrom {
+			finish(active)
+			chrom = rec.RName
+			active = byChrom[chrom]
+		}
+		if len(active) == 0 {
+			return
+		}
+		start := int(rec.Pos) - 1
+		end := start + rec.Cigar.ReferenceLength()
+		if active[0].prefixEnd <= start {
+			i := sort.Search(len(active), func(i int) bool { return active[i].prefixEnd > start })
+			finish(active[:i])
+			active = active[i:]
+		}
+		for _, row := range active {
+			if row.ChromStart >= max(end, start+1) {
+				break
+			}
+			if row.ChromEnd > start && row.ChromEnd > row.ChromStart {
+				row.add(rec, file, start, end, o)
+			}
+		}
+	}
+	var err error
+	if src.idx.crai != nil {
+		err = scanBedCRAM(src.path, src.idx.crai, byChrom, o, add)
+	} else {
+		err = scanBedBAM(src.path, src.idx, byChrom, o, add)
+	}
+	if err != nil {
+		return err
+	}
+	finish(active)
 	return nil
 }
 
@@ -184,6 +239,19 @@ func bedcovHeader(raw string, paths []string, o BedcovOptions) string {
 	return raw
 }
 
+func bedcovCoord(s string) (int, string, bool) {
+	s = strings.TrimLeft(s, " \t\v\f\r")
+	i := 0
+	if len(s) > 0 && (s[0] == '+' || s[0] == '-') {
+		i++
+	}
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	n, err := strconv.Atoi(s[:i])
+	return n, s[i:], err == nil
+}
+
 // Bedcov accumulates coverage for overlapping intervals while preserving
 // BED input order and all original fields, including nonstandard columns.
 func Bedcov(bedPath string, paths []string, out, diag io.Writer, o BedcovOptions) error {
@@ -198,16 +266,26 @@ func Bedcov(bedPath string, paths []string, out, diag io.Writer, o BedcovOptions
 	if len(paths) == 0 {
 		return fmt.Errorf("no alignment inputs")
 	}
-	firstPath, _, _ := strings.Cut(paths[0], "##idx##")
-	first, err := alnio.OpenReader(firstPath, "")
-	if err != nil {
-		return err
+	// Validate alignments and indexes before consuming any BED records.
+	var hdr *sam.Header
+	sources := make([]bedcovSource, len(paths))
+	for i, path := range paths {
+		idx := ""
+		if o.CustomIndex {
+			idx = indexes[i]
+		}
+		src, h, err := openBedcovSource(path, idx, diag, o)
+		if err != nil {
+			return err
+		}
+		sources[i] = src
+		if i == 0 {
+			hdr = h
+		}
 	}
-	hdr := first.Header()
-	first.Close()
 	f, err := iohelper.OpenReader(bedPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("can't open BED file '%s': %s", bedPath, bedcovIOError(err))
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
@@ -230,12 +308,14 @@ func Bedcov(bedPath string, paths []string, out, diag io.Writer, o BedcovOptions
 		if line[0] == '#' {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) >= 3 {
-			lo, a := strconv.Atoi(fields[1])
-			hi, b := strconv.Atoi(fields[2])
-			if a == nil && b == nil && hi >= lo && hdr.RefIndex(fields[0]) >= 0 {
-				row := &covRow{Record: bed.Record{Chrom: fields[0], ChromStart: lo, ChromEnd: hi}, line: line, results: make([]covResult, len(paths))}
+		// The first field starts in column one. Upstream reads two signed
+		// decimals with sscanf and preserves all trailing text verbatim.
+		if i := strings.IndexAny(line, " \t\v\f\r"); i > 0 {
+			chrom := line[:i]
+			lo, rest, ok := bedcovCoord(line[i:])
+			hi, _, okEnd := bedcovCoord(rest)
+			if ok && okEnd && hi >= lo && hdr.RefIndex(chrom) >= 0 {
+				row := &covRow{Record: bed.Record{Chrom: chrom, ChromStart: lo, ChromEnd: hi}, line: line, results: make([]covResult, len(paths))}
 				rows = append(rows, row)
 				byChrom[row.Chrom] = append(byChrom[row.Chrom], row)
 				continue
@@ -255,19 +335,22 @@ func Bedcov(bedPath string, paths []string, out, diag io.Writer, o BedcovOptions
 			row.prefixEnd = end
 		}
 	}
-	for i, path := range paths {
-		idx := ""
-		if o.CustomIndex {
-			idx = indexes[i]
-		}
-		if err := scanCoverage(path, idx, i, byChrom, o); err != nil {
+	if header != "" {
+		if _, err := fmt.Fprintln(out, header); err != nil {
 			return err
 		}
 	}
-	w := bufio.NewWriter(out)
-	if header != "" {
-		fmt.Fprintln(w, header)
+	if len(rows) > 0 {
+		for i, src := range sources {
+			if err := scanCoverage(src, i, byChrom, o); err != nil {
+				if errors.Is(err, ErrBedcovFilter) && !o.SuppressHTSErrors {
+					fmt.Fprintln(diag, "[E::sam_passes_filter]", ErrBedcovFilter)
+				}
+				return err
+			}
+		}
 	}
+	w := bufio.NewWriter(out)
 	for _, row := range rows {
 		w.WriteString(row.line)
 		for _, c := range row.results {
@@ -293,7 +376,7 @@ func Bedcov(bedPath string, paths []string, out, diag io.Writer, o BedcovOptions
 		return err
 	}
 	if bad > 0 {
-		return fmt.Errorf("%d invalid BED lines", bad)
+		return ErrBedcovReported
 	}
 	return nil
 }

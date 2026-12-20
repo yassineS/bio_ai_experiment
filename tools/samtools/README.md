@@ -162,7 +162,10 @@ preserving BED row order and original fields. `-d` adds covered base counts at
 the requested depth threshold, `-c` adds alignment counts, `-j` excludes
 deletions and skipped regions, and `-Q` sets the minimum mapping quality.
 `-H` emits a column header. With `-X`, supply one index path per alignment
-after all alignment paths.
+after all alignment paths. Use `--input-fmt-option 'filter=mapq>=20'`
+to filter alignments before counting. Indexed BGZF SAM, BAM and CRAM
+can be combined. The port matches contigs by name across inputs and
+counts zero reads for empty BED intervals in every format.
 
 ### `samtools reset`
 

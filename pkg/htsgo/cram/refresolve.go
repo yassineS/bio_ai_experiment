@@ -15,6 +15,7 @@ import (
 // then falls back to the C4b behaviour of filling reference-derived
 // bases with 'N' and setting NeedsReference.
 type referenceResolver struct {
+	ignoreMD5 bool
 	// fasta is the explicit --reference FASTA, or nil.
 	fasta *FASTAReference
 	// cache is the REF_CACHE local cache, or nil.
@@ -64,11 +65,15 @@ func (rr *referenceResolver) hasSource() bool {
 // header's M5 tag (contigMD5), the key htslib's reference cache uses —
 // falling back to the slice header's own MD5 when no M5 tag is present.
 // Whichever source supplies the bases, the slice header's MD5 (when
-// non-zero) is verified against the span — a mismatch is always a hard
-// error.
+// non-zero) is verified against the span unless explicitly disabled.
 func (rr *referenceResolver) sliceReference(sh *SliceHeader, contig, contigMD5 string) ([]byte, error) {
 	if !rr.hasSource() {
 		return nil, nil
+	}
+	expected := sh.ReferenceMD5
+	if rr.ignoreMD5 {
+		// Keep the original digest for cache lookups.
+		expected = [16]byte{}
 	}
 	start := sh.AlignmentStart
 	span := sh.AlignmentSpan
@@ -89,7 +94,7 @@ func (rr *referenceResolver) sliceReference(sh *SliceHeader, contig, contigMD5 s
 	if rr.fasta != nil {
 		bases, err := rr.fastaSpan(contig, start, span)
 		if err == nil {
-			if verr := verifyReferenceMD5(bases, sh.ReferenceMD5, contig, start, span); verr != nil {
+			if verr := verifyReferenceMD5(bases, expected, contig, start, span); verr != nil {
 				return nil, verr
 			}
 			return bases, nil
@@ -107,7 +112,7 @@ func (rr *referenceResolver) sliceReference(sh *SliceHeader, contig, contigMD5 s
 		bases, err := rr.custom.Fetch(contig, int64(start-1), int64(start-1)+int64(span))
 		if err == nil {
 			bases = normalizeReferenceBases(bases)
-			if verr := verifyReferenceMD5(bases, sh.ReferenceMD5, contig, start, span); verr != nil {
+			if verr := verifyReferenceMD5(bases, expected, contig, start, span); verr != nil {
 				return nil, verr
 			}
 			return bases, nil
@@ -138,7 +143,7 @@ func (rr *referenceResolver) sliceReference(sh *SliceHeader, contig, contigMD5 s
 		spanBases := whole[start-1 : end]
 		// The cache key proved the whole sequence; the slice-span MD5
 		// still must verify that the slice header agrees on the span.
-		if verr := verifyReferenceMD5(spanBases, sh.ReferenceMD5, contig, start, sh.AlignmentSpan); verr != nil {
+		if verr := verifyReferenceMD5(spanBases, expected, contig, start, sh.AlignmentSpan); verr != nil {
 			return nil, verr
 		}
 		return spanBases, nil
@@ -162,7 +167,7 @@ func (rr *referenceResolver) sliceReference(sh *SliceHeader, contig, contigMD5 s
 				formatMD5(key), len(whole), start, start+span-1)
 		}
 		spanBases := whole[start-1 : end]
-		if verr := verifyReferenceMD5(spanBases, sh.ReferenceMD5, contig, start, sh.AlignmentSpan); verr != nil {
+		if verr := verifyReferenceMD5(spanBases, expected, contig, start, sh.AlignmentSpan); verr != nil {
 			return nil, verr
 		}
 		return spanBases, nil

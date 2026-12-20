@@ -96,10 +96,11 @@ type RecordReader struct {
 	// writer that emits RawAux verbatim. Default false: the eager aux path is
 	// then used unchanged, byte-identical to the prior behaviour, for every
 	// other consumer (mpileup/stats/calmd/markdup/sort -t/SAM+CRAM writers).
-	rawAuxBAMSink bool
-	skipMDNM      bool
-	mappingOnly   bool
-	flagstatOnly  bool
+	rawAuxBAMSink  bool
+	skipMDNM       bool
+	mappingOnly    bool
+	flagstatOnly   bool
+	requiredFields *int // nil unless set by an indexed region reader
 }
 
 // SetRawAuxBAMSink toggles the memory-lean raw-aux decode mode. When enabled
@@ -421,7 +422,10 @@ func (rr *RecordReader) decodeSlice(h *CompressionHeader, sl *Slice, containerId
 	}
 	var refBases []byte
 	var refStart int32
-	if !rr.mappingOnly && !rr.flagstatOnly {
+	// Embedded references are available even when a region scan does
+	// not request SEQ. External references are loaded only for SEQ.
+	needSeq := rr.requiredFields == nil || *rr.requiredFields&cramSeq != 0
+	if !rr.mappingOnly && !rr.flagstatOnly && (needSeq || sl.HasEmbeddedReference()) {
 		refBases, refStart, err = rr.resolveSliceReference(sl, h.Preservation.ReferenceRequired)
 		if err != nil {
 			return nil, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
@@ -435,6 +439,7 @@ func (rr *RecordReader) decodeSlice(h *CompressionHeader, sl *Slice, containerId
 	dec.rawAuxBAMSink = rr.rawAuxBAMSink && !rr.flagstatOnly
 	dec.mappingOnly = rr.mappingOnly
 	dec.flagstat = flagstat
+	dec.requiredFields = rr.requiredFields
 	if dec.rawAuxBAMSink {
 		// Reuse the RecordReader's persistent arena across slices: it is created
 		// once and its backing buffers are rewound (not reallocated) per slice, so
@@ -499,8 +504,12 @@ func (rr *RecordReader) decodeSlice(h *CompressionHeader, sl *Slice, containerId
 	// (cram_decode.c:2117-2122). regenerateMDNM honours those bits so a
 	// reduced-reference CRAM whose reads carried no MD/NM stays byte-identical
 	// to `samtools view`.
-	if !rr.skipMDNM {
-		regenerateMDNM(recs, suppress, refBases, refStart)
+	if !rr.skipMDNM && (rr.requiredFields == nil || *rr.requiredFields&cramAux != 0) {
+		omitCigar := rr.requiredFields != nil && *rr.requiredFields&cramCigarFields == 0
+		regenerateMDNMFields(recs, suppress, refBases, refStart, omitCigar)
+	}
+	if !needSeq {
+		projectRegionSequence(recs, *rr.requiredFields, refBases == nil && h.Preservation.ReferenceRequired)
 	}
 	return recs, nil
 }
@@ -547,6 +556,13 @@ type mdnmSuppress struct {
 // the same by forcing has_MD/has_NM at cram_decode.c:2117-2122. A nil suppress
 // (the common case, no cF bits) regenerates every eligible record.
 func regenerateMDNM(recs []*sam.Record, suppress []mdnmSuppress, refBases []byte, refStart int32) {
+	regenerateMDNMFields(recs, suppress, refBases, refStart, false)
+}
+
+// A required_fields projection can suppress the read features that produce
+// CIGAR. An embedded reference still enables MD and NM in that case, with
+// no decoded operations contributing to either value.
+func regenerateMDNMFields(recs []*sam.Record, suppress []mdnmSuppress, refBases []byte, refStart int32, omitCigar bool) {
 	if refBases == nil {
 		return
 	}
@@ -559,7 +575,7 @@ func regenerateMDNM(recs []*sam.Record, suppress []mdnmSuppress, refBases []byte
 	// makes for every mapped record of every slice.
 	var mdScratch []byte
 	for i, rec := range recs {
-		if rec.IsUnmapped() || rec.RName == "" || rec.RName == "*" || len(rec.Cigar) == 0 {
+		if rec.IsUnmapped() || rec.RName == "" || rec.RName == "*" || !omitCigar && len(rec.Cigar) == 0 {
 			continue
 		}
 		var sup mdnmSuppress
@@ -595,8 +611,11 @@ func regenerateMDNM(recs []*sam.Record, suppress []mdnmSuppress, refBases []byte
 		if !wantMD && !wantNM {
 			continue
 		}
-		md, nm, buf := mdnm.ComputeInto(rec, refBases, refOffset, mdScratch)
-		mdScratch = buf
+		var md string
+		var nm int
+		if !omitCigar {
+			md, nm, mdScratch = mdnm.ComputeInto(rec, refBases, refOffset, mdScratch)
+		}
 		// A fixed two-slot backing (MD, NM) kept on the stack: insertBeforeTrailingRG
 		// only copies from add, never retains it, so this never escapes — replacing
 		// the per-record append-grown scratch slice that allocated once for every

@@ -1784,6 +1784,13 @@ input. The regression in `tools/samtools/pkg/samtools/bedcov_index_test.go`
 checks that reads on `d` contribute zero to an interval on `c` even when
 both contigs occupy the first slot in different dictionaries.
 
+## samtools bedcov counts CRAM reads in empty intervals
+
+For a BED row with equal start and end, samtools 1.25 `bedcov -c` can count
+reads spanning that point in CRAM while reporting zero reads in BAM. Both
+formats report zero covered bases. The port treats the interval as empty
+for both metrics, as checked in `tools/samtools/cmd/samtools/bedcov_parity_test.go`.
+
 ## samtools reference loses genomic offsets after CIGAR skips
 
 In samtools 1.25, `reference.c` skips a CIGAR `N` while looking for the

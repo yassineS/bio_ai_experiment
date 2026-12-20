@@ -7,49 +7,51 @@ import (
 	"sort"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bam"
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bgzf"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/cram"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/region"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
-	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/tabix"
 )
+
+func bedcovHeaderFromPath(path string) (*sam.Header, bool, error) {
+	f, err := openSeekable(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	r, closeReader, err := newCountReader(f, CountOptions{}, byReference)
+	if err != nil {
+		return nil, false, err
+	}
+	defer closeReader()
+	_, isCRAM := r.(*cram.RecordReader)
+	return r.Header(), isCRAM, nil
+}
 
 // scanBedBAM visits the union of BGZF chunks once. Adjacent BED rows may
 // use the same blocks, and overlapping rows must see each record only once.
-func scanBedBAM(path string, idx io.Reader, rows map[string][]*covRow, add func(*sam.Record)) error {
-	br := bufio.NewReader(idx)
-	magic, err := br.Peek(4)
-	if err != nil {
-		return err
-	}
-	var chunks func([]region.ResolvedRegion) []bam.BAIChunk
-	switch string(magic) {
-	case "BAI\x01":
-		bai, err := bam.ReadBAI(br)
-		if err != nil {
-			return err
-		}
-		chunks = func(regions []region.ResolvedRegion) []bam.BAIChunk { return bam.UnionChunks(bai, regions) }
-	case "CSI\x01":
-		csi, err := tabix.ReadCSI(br)
-		if err != nil {
-			return err
-		}
-		chunks = func(regions []region.ResolvedRegion) []bam.BAIChunk {
-			return bam.UnionChunksCSI(&bam.CSIIndex{CSI: csi}, regions)
-		}
-	default:
-		return fmt.Errorf("unsupported alignment index for %s", path)
-	}
+func scanBedBAM(path string, idx referenceIndex, rows map[string][]*covRow, o BedcovOptions, add func(*sam.Record)) error {
 	f, err := openSeekable(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	reader, err := sam.NewBAMReader(f)
+	// The same BAI/CSI layout indexes both BGZF SAM and BAM. Detect
+	// the alignment format after inflating the header block.
+	z, err := bgzf.NewReader(f)
+	if err != nil {
+		return err
+	}
+	defer z.Close()
+	reader, err := sam.NewReader(z)
 	if err != nil {
 		return err
 	}
 	hdr := reader.Header()
+	visit, err := bedcovVisitor(hdr, o.Filter, add)
+	if err != nil {
+		return err
+	}
 	var regions []region.ResolvedRegion
 	for chrom, group := range rows {
 		id := hdr.RefIndex(chrom)
@@ -71,11 +73,37 @@ func scanBedBAM(path string, idx io.Reader, rows map[string][]*covRow, add func(
 			regions = append(regions, region.ResolvedRegion{RefID: id, Beg0: lo, End0: hi})
 		}
 	}
-	scan := chunkScanReader{f: f, hdr: hdr, chunks: chunks(regions), idx: -1}
+	var union []bam.BAIChunk
+	switch index := idx.bam.(type) {
+	case *bam.BAIIndex:
+		union = bam.UnionChunks(index, regions)
+	case *bam.CSIIndex:
+		union = bam.UnionChunksCSI(index, regions)
+	default:
+		return fmt.Errorf("unsupported alignment index for %s", path)
+	}
+	if _, text := reader.(*sam.SAMReader); text {
+		ids, _, err := samIndexReferences(hdr)
+		if err != nil {
+			return err
+		}
+		for _, chunk := range union {
+			if err := scanBedSAMChunk(f, chunk, hdr, ids, visit); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	scan := chunkScanReader{f: f, hdr: hdr, chunks: union, idx: -1}
 	defer scan.closeChunk()
 	var rec sam.Record
 	for {
-		err := scan.ReadDepthInto(&rec, false)
+		if o.Filter == nil {
+			err = scan.ReadDepthInto(&rec, false)
+		} else {
+			// Filters can inspect names, sequence, qualities and aux fields.
+			err = scan.ReadInto(&rec)
+		}
 		if err == io.EOF {
 			if scan.idx < len(scan.chunks) {
 				return fmt.Errorf("could not seek to index chunk in %s", path)
@@ -85,17 +113,54 @@ func scanBedBAM(path string, idx io.Reader, rows map[string][]*covRow, add func(
 		if err != nil {
 			return err
 		}
-		add(&rec)
+		if err := visit(&rec); err != nil {
+			return err
+		}
 	}
 }
 
-// scanBedCRAM limits the region reader's working set to one container at a
-// time. Querying a whole contig in one call would retain every decoded read.
-func scanBedCRAM(path, ref string, idx io.Reader, rows map[string][]*covRow, add func(*sam.Record)) error {
-	index, err := cram.ReadCRAIText(idx)
+// The SAM parser reads ahead, so compare the next record's virtual offset
+// with the end of the chunk, not the offset of the underlying BGZF reader.
+func scanBedSAMChunk(f io.ReadSeeker, chunk bam.BAIChunk, hdr *sam.Header, ids map[string]int, visit func(*sam.Record) error) error {
+	block := int64(chunk.Beg >> 16)
+	if _, err := f.Seek(block, io.SeekStart); err != nil {
+		return err
+	}
+	z, err := bgzf.NewReaderAt(f, block)
 	if err != nil {
 		return err
 	}
+	defer z.Close()
+	if _, err := io.CopyN(io.Discard, z, int64(chunk.Beg&0xffff)); err != nil {
+		return err
+	}
+	offsets := samIndexOffsets{source: z, end: chunk.Beg}
+	offsets.text = bufio.NewReader(&offsets)
+	r, err := sam.NewSAMReader(offsets.text)
+	if err != nil {
+		return err
+	}
+	for offsets.virtualOffset() < chunk.End {
+		rec, err := r.Read()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := normalizeCountSAM(rec, hdr, ids, CountOptions{}); err != nil {
+			return err
+		}
+		if err := visit(rec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Skip containers between disjoint BED intervals and decode each selected
+// container only once per contig, even if several CRAI entries overlap.
+func scanBedCRAM(path string, index *cram.CRAIIndex, rows map[string][]*covRow, o BedcovOptions, add func(*sam.Record)) error {
 	f, err := openSeekable(path)
 	if err != nil {
 		return err
@@ -107,13 +172,22 @@ func scanBedCRAM(path, ref string, idx io.Reader, rows map[string][]*covRow, add
 		return err
 	}
 	defer rr.Close()
-	if ref != "" {
-		if err := rr.SetReferenceFASTA(ref); err != nil {
-			return err
-		}
+	if err := configureBedcovCRAM(rr, o); err != nil {
+		return err
 	}
-	rr.UseRefCacheFromEnv()
-	rr.UseRefPathFromEnv()
+	// htslib evaluates a CRAM filter only after the indexed iterator
+	// returns a record. An empty query must not evaluate the expression.
+	var apply func(*sam.Record) error
+	visit := func(rec *sam.Record) error {
+		if apply == nil {
+			fn, err := bedcovVisitor(rr.Header(), o.Filter, add)
+			if err != nil {
+				return err
+			}
+			apply = fn
+		}
+		return apply(rec)
+	}
 	for chrom, group := range rows {
 		id := rr.Header().RefIndex(chrom)
 		if id < 0 {
@@ -137,12 +211,8 @@ func scanBedCRAM(path, ref string, idx io.Reader, rows map[string][]*covRow, add
 			}
 			last = e.ContainerOffset
 			current.Entries = hits[i : i+1]
-			recs, err := rr.Query(reg)
-			if err != nil {
+			if err := rr.ForEach(reg, visit); err != nil {
 				return err
-			}
-			for _, rec := range recs {
-				add(rec)
 			}
 		}
 	}

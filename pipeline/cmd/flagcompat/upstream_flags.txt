@@ -175,7 +175,7 @@ samtools/cram-size o output v verbose e encodings input-fmt-option verbosity wri
 samtools/reference o output r region q quiet e embedded @ threads verbosity write-index
 samtools/collate O o u f r l n T no-PG input-fmt-option output-fmt output-fmt-option reference @ threads verbosity
 samtools/reset o x remove-tag keep-tag reject-PG no-RG no-PG dupflag input-fmt-option O output-fmt output-fmt-option T reference @ threads
-samtools/bedcov Q min-MQ X g G j max-depth d c H input-fmt-option reference verbosity
+samtools/bedcov Q min-MQ min-mq X g G j max-depth d c H input-fmt-option reference verbosity write-index
 samtools/fasta 0 1 2 o d tag D tag-file f require-flags F excl-flags exclude-flags rf incl-flags include-flags G n N no-sc sc-aux no-sc-bkp s t T i U UMI UMI-tag c i1 i2 barcode-tag index-format input-fmt-option reference @ threads verbosity
 samtools/samples ? h i X T f F o
 samtools/quickcheck v q u
