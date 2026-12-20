@@ -65,31 +65,7 @@ func runAmpliconClip(args []string) int {
 	flags := reportFlags{verbosity: 3}
 	var o samtools.AmpliconClipOptions
 	alignmentOutputFlags(fs, &o.AlignmentOutput)
-	fs.Func("input-fmt-option", "Input option", func(arg string) error {
-		key, value, err := parseCountFormat(arg)
-		if err != nil {
-			flags.diagnostic = err.Error()
-			return err
-		}
-		switch key {
-		case "reference":
-			o.Reference = value
-		case "filter":
-			o.Filter = &value
-		case "nthreads":
-			if o.Threads == 0 {
-				o.Threads, _ = strconv.Atoi(value)
-			}
-		case "decode_md":
-			o.DisableMDNM = value == "0"
-		case "ignore_md5":
-			o.IgnoreMD5 = value == "1"
-		case "required_fields":
-			mask, _ := strconv.Atoi(value)
-			o.RequiredFields = &mask
-		}
-		return nil
-	})
+	alignmentInputFlags(fs, &flags, &o.AlignmentInput, &o.AlignmentOutput)
 	cliflag.StringVar(fs, &o.BED, "b", "bed", "", "BED intervals used for clipping")
 	cliflag.StringVar(fs, &o.Path, "o", "output", "", "Alignment output file (default stdout)")
 	cliflag.StringVar(fs, &o.Stats, "f", "stats", "", "Statistics output file (default stderr)")
@@ -153,7 +129,8 @@ func runAmpliconClip(args []string) int {
 		o.Tolerance = defaultTolerance
 	}
 	if uncompressed {
-		o.FormatOptions = append(o.FormatOptions, "level=0")
+		level := 0
+		o.BAMLevel = &level
 	}
 	o.Invocation = strings.ReplaceAll(strings.Join(append([]string{os.Args[0], "ampliconclip"}, args...), " "), "\t", " ")
 	if !noPG {

@@ -175,6 +175,21 @@ func init() {
 	Register(mkSam("reference", "reference_embedded_all", InputCRAM, ByteExact, "-e", "-r", ".", "{embedded_cram}"))
 	Register(mkSam("collate", "collate_standard", InputBAM, BAMDecoded, "-O", "--no-PG", "-n", "4", "-@2", "{bam}"))
 	Register(mkSam("collate", "collate_text", InputCRAM, ByteExact, "-O", "--no-PG", "--output-fmt", "sam", "--reference", "{fasta}", "-n", "7", "{cram}"))
+	Register(mkSam("reset", "reset_bgzf_sam", InputSAM, BGZFDecoded, "-O", "sam.gz", "--no-PG", "--threads", "2", "--keep-tag", "RG", "{sam}"))
+	resetFile := mkSam("reset", "reset_filtered_file", InputCRAM, BAMDecoded, "--no-PG", "--input-fmt-option", "filter=mapq>=20 && !flag.unmap", "--reference", "{fasta}", "--threads", "2", "--remove-tag", "BC,", "--output-fmt", "bam,level=1", "-o", "{out}.bam", "{cram}")
+	resetFile.OutputFiles = []string{".bam"}
+	Register(resetFile)
+	Register(mkSam("reset", "reset_mask", InputCRAM, ByteExact, "--no-PG", "--input-fmt-option", "required_fields=1539", "--input-fmt-option", "nthreads=2", "--input-fmt-option", "reference={fasta}", "-x", "^", "{cram}"))
+	Register(mkSam("reset", "reset_no_md", InputCRAM, ByteExact, "--no-PG", "--input-fmt-option", "decode_md=0", "--reference", "{fasta}", "--keep-tag", "NM,MD,RG", "{cram}"))
+	Register(mkSam("reset", "reset_cram", InputBAM, BAMDecoded, "--no-PG", "--output-fmt", "cram", "--output-fmt-option", "no_ref=1", "--dupflag", "--no-RG", "{bam}"))
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{{"duplicate", []string{"--no-PG", "--no-PG"}}, {"invalid_tag", []string{"-x", "XYZ"}}} {
+		e := mkSam("reset", "reset_"+tc.name, InputBAM, ByteExact, append(tc.args, "{bam}")...)
+		e.ExpectedExit = 1
+		Register(e)
+	}
 	Register(mkSam("reset", "reset_plain", InputBAM, ByteExact, "--no-PG", "{bam}"))
 	Register(mkSam("reset", "reset_tags", InputCRAM, ByteExact, "--no-PG", "--reject-PG", "samtools", "--keep-tag", "RG,NM", "--dupflag", "-T", "{fasta}", "-@2", "{cram}"))
 	Register(mkSam("reset", "reset_bam", InputBAM, BAMDecoded, "--no-PG", "--no-RG", "-x", "BC", "-O", "bam", "--output-fmt-option", "level=1", "{bam}"))

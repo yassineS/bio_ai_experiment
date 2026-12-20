@@ -7,8 +7,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/alnio"
@@ -112,7 +110,7 @@ func (o ReheaderOptions) replace(orig *sam.Header) (*sam.Header, error) {
 		return nil, fmt.Errorf("new @SQ count %d < original %d (record refIDs could become invalid)", len(h.Refs), len(orig.Refs))
 	}
 	if !o.NoPG {
-		o.addProgram(h)
+		addAlignmentProgram(h, o.CommandLine, o.Version)
 	}
 	return h, nil
 }
@@ -126,63 +124,6 @@ func readReplacement(src io.Reader) (*sam.Header, error) {
 		defer c.Close()
 	}
 	return r.Header(), nil
-}
-
-// Extend each linked @PG chain. If all programs are standalone, htslib
-// attaches the new record to the last one. Preserve intervening comments.
-func (o ReheaderOptions) addProgram(h *sam.Header) {
-	parents := map[string]bool{}
-	ids := map[string]bool{}
-	var programs []sam.HeaderLine
-	at := len(h.Lines)
-	for i, line := range h.Lines {
-		if line.Tag != "PG" {
-			continue
-		}
-		at = i + 1
-		id, _ := line.Get("ID")
-		ids[id] = true
-		if pp, ok := line.Get("PP"); ok {
-			parents[pp] = true
-		}
-		programs = append(programs, line)
-	}
-	var ends []string
-	for _, p := range programs {
-		id, _ := p.Get("ID")
-		if pp, ok := p.Get("PP"); ok && ids[pp] && !parents[id] {
-			ends = append(ends, id)
-		}
-	}
-	if len(ends) == 0 {
-		last := ""
-		if len(programs) > 0 {
-			last, _ = programs[len(programs)-1].Get("ID")
-		}
-		ends = []string{last}
-	}
-	suffix := 1
-	for _, pp := range ends {
-		id := "samtools"
-		for ids[id] {
-			id = "samtools." + strconv.Itoa(suffix)
-			suffix++
-		}
-		ids[id] = true
-		fields := []sam.HeaderField{{Tag: "ID", Value: id}, {Tag: "PN", Value: "samtools"}}
-		if pp != "" {
-			fields = append(fields, sam.HeaderField{Tag: "PP", Value: pp})
-		}
-		if o.Version != "" {
-			fields = append(fields, sam.HeaderField{Tag: "VN", Value: o.Version})
-		}
-		if o.CommandLine != "" {
-			fields = append(fields, sam.HeaderField{Tag: "CL", Value: strings.NewReplacer("\n", " ", "\t", " ", "\r", " ").Replace(o.CommandLine)})
-		}
-		h.Lines = slices.Insert(h.Lines, at, sam.HeaderLine{Tag: "PG", Fields: fields})
-		h.Programs = append(h.Programs, sam.Program{ID: id, Extra: fields[1:]})
-		at++
-	}
 }
 
 // ReheaderFile opens the input and destination, or edits a CRAM file in place.

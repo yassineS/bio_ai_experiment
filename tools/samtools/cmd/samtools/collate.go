@@ -58,7 +58,7 @@ func runCollate(args []string) int {
 	if *plain {
 		*level = 0
 	}
-	o.FormatOptions = append([]string{fmt.Sprintf("level=%d", *level)}, o.FormatOptions...)
+	o.BAMLevel = level
 	if !*noPG {
 		o.Command = "samtools collate " + strings.Join(args, " ")
 		o.Version = version

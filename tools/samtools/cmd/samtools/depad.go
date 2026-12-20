@@ -56,9 +56,11 @@ func runDepad(args []string) int {
 		}
 	}
 	if *raw {
-		o.FormatOptions = append(o.FormatOptions, "level=0")
+		level := 0
+		o.BAMLevel = &level
 	} else if *fast {
-		o.FormatOptions = append(o.FormatOptions, "level=1")
+		level := 1
+		o.BAMLevel = &level
 	}
 	if !*noPG {
 		o.Command = "samtools depad " + strings.Join(args, " ")

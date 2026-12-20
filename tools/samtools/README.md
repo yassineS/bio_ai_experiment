@@ -192,7 +192,10 @@ unaligned records. Secondary and supplementary records are skipped. By default
 read groups are retained, common alignment-derived tags are removed, duplicates
 are cleared, and a program record is added. `-o` selects output, `--no-RG`
 removes read groups, `--dupflag` retains duplicate flags, `--keep-tag` retains
-only named tags, and `-x/--remove-tag` removes named tags.
+only named tags, and `-x/--remove-tag` removes named tags. An empty keep list
+(`-x ^`) drops every tag. `--reject-PG ID` drops the named program and all
+following programs. `--input-fmt-option filter=EXPR` selects records before
+resetting flags or removing tags. Use `-O sam.gz` for BGZF-compressed SAM.
 
 ### `samtools view`
 

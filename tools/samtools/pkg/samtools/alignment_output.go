@@ -6,9 +6,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bgzf"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
 )
 
@@ -17,46 +19,72 @@ type AlignmentOutput struct {
 	Path, Format, Reference, Command, Version string
 	Threads                                   int
 	FormatOptions                             []string
+	// BAMLevel sets the BAM compression default. Unlike an explicit HTS
+	// level option, a BAM-specific switch must not compress SAM text.
+	BAMLevel *int
 }
 
 func (o AlignmentOutput) addProgram(h *sam.Header) {
 	if o.Command == "" {
 		return
 	}
-	used := map[string]bool{}
+	addAlignmentProgram(h, o.Command, o.Version)
+}
+
+// Extend each linked @PG chain. If all programs are standalone, htslib
+// attaches the new record to the last one. Preserve intervening comments.
+func addAlignmentProgram(h *sam.Header, command, version string) {
 	parents := map[string]bool{}
-	var ids []string
-	for _, l := range h.Lines {
-		if l.Tag != "PG" {
+	ids := map[string]bool{}
+	var programs []sam.HeaderLine
+	at := len(h.Lines)
+	for i, line := range h.Lines {
+		if line.Tag != "PG" {
 			continue
 		}
-		id, _ := l.Get("ID")
-		used[id] = true
-		ids = append(ids, id)
-		if pp, ok := l.Get("PP"); ok {
+		at = i + 1
+		id, _ := line.Get("ID")
+		ids[id] = true
+		if pp, ok := line.Get("PP"); ok {
 			parents[pp] = true
 		}
+		programs = append(programs, line)
 	}
-	if len(ids) == 0 {
-		ids = []string{""}
-	}
-	index := 0
-	for _, parent := range ids {
-		if parents[parent] {
-			continue
+	var ends []string
+	for _, p := range programs {
+		id, _ := p.Get("ID")
+		if pp, ok := p.Get("PP"); ok && ids[pp] && !parents[id] {
+			ends = append(ends, id)
 		}
+	}
+	if len(ends) == 0 {
+		last := ""
+		if len(programs) > 0 {
+			last, _ = programs[len(programs)-1].Get("ID")
+		}
+		ends = []string{last}
+	}
+	suffix := 1
+	for _, pp := range ends {
 		id := "samtools"
-		for used[id] {
-			index++
-			id = "samtools." + strconv.Itoa(index)
+		for ids[id] {
+			id = "samtools." + strconv.Itoa(suffix)
+			suffix++
 		}
-		used[id] = true
+		ids[id] = true
 		fields := []sam.HeaderField{{Tag: "ID", Value: id}, {Tag: "PN", Value: "samtools"}}
-		if parent != "" {
-			fields = append(fields, sam.HeaderField{Tag: "PP", Value: parent})
+		if pp != "" {
+			fields = append(fields, sam.HeaderField{Tag: "PP", Value: pp})
 		}
-		fields = append(fields, sam.HeaderField{Tag: "VN", Value: o.Version}, sam.HeaderField{Tag: "CL", Value: o.Command})
-		h.Lines = append(h.Lines, sam.HeaderLine{Tag: "PG", Fields: fields})
+		if version != "" {
+			fields = append(fields, sam.HeaderField{Tag: "VN", Value: version})
+		}
+		if command != "" {
+			fields = append(fields, sam.HeaderField{Tag: "CL", Value: strings.NewReplacer("\n", " ", "\t", " ", "\r", " ").Replace(command)})
+		}
+		h.Lines = slices.Insert(h.Lines, at, sam.HeaderLine{Tag: "PG", Fields: fields})
+		h.Programs = append(h.Programs, sam.Program{ID: id, Extra: fields[1:]})
+		at++
 	}
 }
 
@@ -85,17 +113,38 @@ func (o AlignmentOutput) withDestination(use func(alignmentDestination) error) (
 			format = "sam"
 		}
 	}
+	compressSAM := format == "sam.gz" || strings.HasSuffix(strings.ToLower(o.Path), ".sam.gz")
+	if format == "sam.gz" {
+		format = "sam"
+	}
 	if format != "sam" && format != "bam" && format != "cram" {
 		return fmt.Errorf("unknown alignment format %q", format)
 	}
 	level := -1
+	if format == "bam" && o.BAMLevel != nil {
+		level = *o.BAMLevel
+	}
 	for _, s := range append(options[1:], o.FormatOptions...) {
 		k, v, _ := strings.Cut(s, "=")
 		switch k {
 		case "level":
 			level, err = strconv.Atoi(v)
-			if err != nil || level < 0 || level > 9 {
+			if err != nil || level < -1 || level > 2147483647 {
 				return fmt.Errorf("invalid compression level %q", v)
+			}
+			// htslib only enables BGZF for a level on explicitly selected SAM.
+			if options[0] != "" {
+				compressSAM = true
+			}
+			// The Go DEFLATE backend stops at level 9.
+			level = min(level, 9)
+		case "nthreads":
+			n, e := strconv.Atoi(v)
+			if e != nil || n < 0 {
+				return fmt.Errorf("invalid thread count %q", v)
+			}
+			if o.Threads == 0 {
+				o.Threads = n
 			}
 		case "reference":
 			o.Reference = v
@@ -115,6 +164,19 @@ func (o AlignmentOutput) withDestination(use func(alignmentDestination) error) (
 		}
 		defer func() { err = errors.Join(err, f.Close()) }()
 		dst = f
+	}
+	if format == "sam" && compressSAM {
+		var z io.WriteCloser
+		if o.Threads > 1 {
+			z, err = bgzf.NewMultiWriter(dst, level, o.Threads)
+		} else {
+			z, err = bgzf.NewWriterLevel(dst, level)
+		}
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, z.Close()) }()
+		dst = z
 	}
 	return use(alignmentDestination{dst: dst, format: format, level: level, threads: o.Threads, reference: o.Reference})
 }

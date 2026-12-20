@@ -68,6 +68,8 @@ func samtoolsCells() []CellSpec {
 			OurArgs: []string{"cram-size", "-ve", "--output", phOut, phCRAM}},
 		stdout(t, "samtools_cram_size", "cram-size -v", NeedCRAM, "cram-size", "-v", phCRAM),
 		stdout(t, "samtools_fasta", "fasta -n", NeedBAM, "fasta", "-n", phBAM),
+		{Tool: t, Name: "samtools_reset_cram", Subcommand: "reset filtered CRAM", Need: NeedCRAM | NeedRef, NeedsCRAMEnv: true, OurArgs: []string{"reset", "--no-PG", "--reference", phRef, "--threads", "3", "--input-fmt-option", "filter=mapq>=30 && !flag.dup", "--keep-tag", "RG,MD,NM", "--reject-PG", "samtools", phCRAM}},
+		{Tool: t, Name: "samtools_reset_bam", Subcommand: "reset BAM output", Need: NeedBAM, Post: PostViewSAM, WriteOut: ".bam", OurArgs: []string{"reset", "--no-PG", "--dupflag", "--no-RG", "--remove-tag", "BC,", "-@", "2", "--output-fmt", "bam,level=1", "-o", phOut, phBAM}},
 		stdout(t, "samtools_reset", "reset --no-PG", NeedBAM, "reset", "--no-PG", phBAM),
 		stdout(t, "samtools_ampliconclip_bam", "ampliconclip retained soft clips", NeedBAM|NeedBED, "ampliconclip", "--no-PG", "-b", phBED, "--clipped", "--no-excluded", "--both-ends", "--filter-len", "100", "--original", "-O", "sam", phBAM),
 		stdout(t, "samtools_ampliconclip_cram", "ampliconclip filtered hard clips", NeedCRAM|NeedBED, "ampliconclip", "--no-PG", "-b", phBED, "--hard-clip", "--clipped", "--no-excluded", "--filter-len", "80", "--input-fmt-option", "filter=mapq>30", "-O", "sam", phCRAM),

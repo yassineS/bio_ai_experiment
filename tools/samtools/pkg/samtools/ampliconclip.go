@@ -10,16 +10,13 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/alnio"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
 )
 
 // AmpliconClipOptions selects clipping, filtering and report destinations.
 type AmpliconClipOptions struct {
 	AlignmentOutput
-	Filter                                                           *string
-	RequiredFields                                                   *int
-	DisableMDNM, IgnoreMD5                                           bool
+	AlignmentInput
 	BED, Stats, Rejects, Counts, Invocation                          string
 	Hard, Both, Strand, Clipped, Fail, NoExcluded, Original, KeepTag bool
 	Tolerance, FilterLen, FailLen, UnmapLen                          int
@@ -199,33 +196,11 @@ func AmpliconClip(input string, o AmpliconClipOptions) error {
 			longest[name] = max(longest[name], p.end-p.start)
 		}
 	}
-	rd, err := alnio.OpenReaderThreaded(input, o.Reference, o.Threads)
+	rd, err := o.AlignmentInput.open(input, o.Reference, o.Threads)
 	if err != nil {
 		return err
 	}
 	defer rd.Close()
-	if o.Reference == "" {
-		if err := attachLocalReference(rd); err != nil {
-			return err
-		}
-	}
-	if cr, ok := rd.(interface {
-		SetRequiredFields(int) error
-		SetIgnoreMD5(bool)
-		DisableMDNM()
-	}); ok {
-		if o.RequiredFields != nil {
-			if err := cr.SetRequiredFields(*o.RequiredFields); err != nil {
-				return err
-			}
-		}
-		if o.DisableMDNM {
-			cr.DisableMDNM()
-		}
-		if o.IgnoreMD5 {
-			cr.SetIgnoreMD5(true)
-		}
-	}
 	h := rd.Header()
 	for _, line := range h.Lines {
 		if line.Tag == "HD" {
@@ -239,31 +214,17 @@ func AmpliconClip(input string, o AmpliconClipOptions) error {
 	o.addProgram(h)
 	var c clipReport
 	process := func(w, reject sam.Writer) error {
-		var keep func(*sam.Record) (bool, error)
+
 		for {
 			r, err := rd.Read()
+			if errors.Is(err, ErrAlignmentFilter) {
+				return fmt.Errorf("%w: %w", ErrAmpliconClipFilter, err)
+			}
 			if err == io.EOF {
 				return nil
 			}
 			if err != nil {
 				return err
-			}
-			// The input filter runs before clipping, including before totals
-			// and routing to the rejected-read output.
-			if o.Filter != nil {
-				if keep == nil {
-					keep, err = compileRecordFilter(*o.Filter, h)
-					if err != nil {
-						return fmt.Errorf("%w: %w", ErrAmpliconClipFilter, err)
-					}
-				}
-				pass, err := keep(r)
-				if err != nil {
-					return fmt.Errorf("%w: %w", ErrAmpliconClipFilter, err)
-				}
-				if !pass {
-					continue
-				}
 			}
 			drop, err := o.clipRecord(r, bed.sites[r.RName], longest[r.RName], &c)
 			if err != nil {
