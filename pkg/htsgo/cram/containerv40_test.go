@@ -51,6 +51,18 @@ func TestParseV4ContainerHeader(t *testing.T) {
 	}
 }
 
+func TestParseV4ContainerHeaderRetainsWideStart(t *testing.T) {
+	const start = 1<<32 + 10
+	raw := buildV4ContainerHeader(509, 0, start, 678, 7, 100, 4000, 2, []int32{0, 332})
+	h, err := parseContainerHeader(bytes.NewReader(raw), FileDefinition{Major: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.wideStartPos != start {
+		t.Errorf("wide container start = %d, want %d", h.wideStartPos, start)
+	}
+}
+
 // TestParseV4ContainerHeaderNegativeRef confirms a v4 container with a
 // signed ref id of -1 (unmapped) round-trips via the zig-zag varint, where
 // the v3 ITF-8 reader would mis-interpret the sign.

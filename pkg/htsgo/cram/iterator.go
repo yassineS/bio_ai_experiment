@@ -98,6 +98,7 @@ type RecordReader struct {
 	// other consumer (mpileup/stats/calmd/markdup/sort -t/SAM+CRAM writers).
 	rawAuxBAMSink bool
 	skipMDNM      bool
+	mappingOnly   bool
 }
 
 // SetRawAuxBAMSink toggles the memory-lean raw-aux decode mode. When enabled
@@ -393,13 +394,26 @@ func (rr *RecordReader) decodeSlice(h *CompressionHeader, sl *Slice, containerId
 		return nil, errFormat("container %d slice %d declares a negative record count %d",
 			containerIdx, sliceIdx, sl.Header.NumRecords)
 	}
+	if rr.mappingOnly {
+		recs, used, err := rr.decodeMappingSlice(h, sl)
+		if err != nil {
+			return nil, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
+		}
+		if used {
+			return recs, nil
+		}
+	}
 	src, err := sl.NewSource()
 	if err != nil {
 		return nil, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
 	}
-	refBases, refStart, err := rr.resolveSliceReference(sl, h.Preservation.ReferenceRequired)
-	if err != nil {
-		return nil, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
+	var refBases []byte
+	var refStart int32
+	if !rr.mappingOnly {
+		refBases, refStart, err = rr.resolveSliceReference(sl, h.Preservation.ReferenceRequired)
+		if err != nil {
+			return nil, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
+		}
 	}
 	dec, err := newRecordDecoder(h, sl.Header, src, rr.refNames, rr.readGroups, refBases, refStart)
 	if err != nil {
@@ -407,6 +421,7 @@ func (rr *RecordReader) decodeSlice(h *CompressionHeader, sl *Slice, containerId
 	}
 	dec.namePrefix = rr.namePrefix
 	dec.rawAuxBAMSink = rr.rawAuxBAMSink
+	dec.mappingOnly = rr.mappingOnly
 	if dec.rawAuxBAMSink {
 		// Reuse the RecordReader's persistent arena across slices: it is created
 		// once and its backing buffers are rewound (not reallocated) per slice, so
@@ -442,6 +457,10 @@ func (rr *RecordReader) decodeSlice(h *CompressionHeader, sl *Slice, containerId
 	recs, suppress, err := dec.decodeSliceRecords(sl.Header.NumRecords)
 	if err != nil {
 		return nil, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
+	}
+	if rr.mappingOnly {
+		retainMappingFields(recs, sl.containerStart)
+		return recs, nil
 	}
 	if dec.needsReference {
 		rr.needsReference = true

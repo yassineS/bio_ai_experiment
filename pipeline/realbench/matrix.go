@@ -69,6 +69,8 @@ func samtoolsCells() []CellSpec {
 
 		// reporting / streaming-text.
 		stdout(t, "samtools_flagstat", "flagstat", NeedBAM, "flagstat", phBAM),
+		stdout(t, "samtools_idxstats_cram_filter", "idxstats CRAM filter", NeedCRAM, "idxstats", "--threads", "3", "--input-fmt-option", "filter=flag.unmap || mapq>40", phCRAM),
+		stdout(t, "samtools_idxstats_cram", "idxstats CRAM", NeedCRAM, "idxstats", "-@", "3", "--input-fmt-option", "required_fields=6", phCRAM),
 		stdout(t, "samtools_idxstats", "idxstats", NeedBAM, "idxstats", phBAM),
 		stdout(t, "samtools_stats", "stats", NeedBAM, "stats", phBAM),
 		stdout(t, "samtools_depth_a", "depth -a", NeedBAM, "depth", "-a", phBAM),

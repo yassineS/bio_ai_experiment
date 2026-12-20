@@ -232,6 +232,18 @@ samtools sort -t NM -o by-nm.bam in.bam    # sort by NM tag value
 The output's `@HD SO:` field is rewritten to match the chosen order
 (`coordinate`, `queryname`, or `unknown` for tag-sorted output).
 
+### `samtools idxstats`
+
+Count mapped and unmapped records by reference. BAM input uses a CSI or
+BAI index when available. Use `-X reads.bam custom.bai` to select an index.
+If the index cannot be loaded, the command warns and scans the BAM.
+SAM and CRAM inputs are scanned directly. Scans require contiguous records
+for each reference and accept `-@` for threaded decompression.
+An input filter such as `--input-fmt-option 'filter=flag.unmap'` applies
+during scans. Indexed BAM counts come directly from the index. For CRAM
+scans, upstream requests only reference names and flags, so a filter sees
+MAPQ 40 for mapped reads and 0 for unmapped reads.
+
 ### `samtools index`
 
 Index a sorted BAM, BGZF-compressed SAM or CRAM file. Each reference

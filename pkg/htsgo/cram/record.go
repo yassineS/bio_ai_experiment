@@ -127,6 +127,9 @@ type recordDecoder struct {
 	// bytes (rec.RawAux) and leaves rec.Aux nil, the memory-lean CRAM→BAM view
 	// passthrough. Default false keeps the eager []sam.Aux path unchanged.
 	rawAuxBAMSink bool
+	// mappingOnly retains the stored BF flags through full traversal of
+	// a slice whose mapping data interleaves with other fields.
+	mappingOnly bool
 
 	// arena is the per-slice record-field allocation arena, used only on the
 	// rawAuxBAMSink (view -b -T) path. It collapses the per-record make() of a
@@ -469,6 +472,8 @@ func (rd *recordDecoder) refName(id int32) (string, error) {
 // mate-related SAM fields for non-detached pairs.
 type decodedRecord struct {
 	rec *sam.Record
+	// rawFlags holds BF before mate resolution, for the mapping projection.
+	rawFlags uint16
 	// mateDownstream is true when the CRAM flags marked this record as
 	// having its mate stored later in the same slice.
 	mateDownstream bool
@@ -529,6 +534,12 @@ func (rd *recordDecoder) decodeRecord(index int) (*decodedRecord, error) {
 		return nil, wrapf(err, "record %d bit flags", index)
 	}
 	rec.Flag = uint16(bf)
+	if rd.mappingOnly {
+		if bf < 0 || bf >= 1<<12 {
+			return nil, errFormat("record %d has invalid BF flags %d", index, bf)
+		}
+		dr.rawFlags = rec.Flag
+	}
 
 	cf, err := rd.intSeries("CF")
 	if err != nil {
@@ -809,6 +820,9 @@ func (rd *recordDecoder) decodeSliceRecords(nRecords int32) ([]*sam.Record, []md
 	suppress := make([]mdnmSuppress, len(decoded))
 	for i, dr := range decoded {
 		out[i] = dr.rec
+		if rd.mappingOnly {
+			dr.rec.Flag = dr.rawFlags
+		}
 		suppress[i] = mdnmSuppress{md: dr.suppressMD, nm: dr.suppressNM}
 	}
 	return out, suppress, nil

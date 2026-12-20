@@ -5,6 +5,15 @@ package matrix
 // decoder for BAM output so compression choices do not affect the result.
 
 func init() {
+	Register(mkSam("idxstats", "idxstats_custom", InputBAM, ByteExact, "-X", "--verbosity", "1", "--write-index", "{bam}", "{bam}.bai"))
+	Register(mkSam("idxstats", "idxstats_cram", InputCRAM, ByteExact, "--threads", "2", "--input-fmt-option", "reference={fasta}", "--input-fmt-option", "required_fields=6", "{cram}"))
+	scan := mkSam("idxstats", "idxstats_scan", InputBAM, ByteExact, "-@", "3", "{out}.bam")
+	scan.CopyToOut = map[string]string{"bam": ".bam"}
+	Register(scan)
+	filtered := mkSam("idxstats", "idxstats_filter", InputBAM, ByteExact, "--input-fmt-option", "nthreads=2", "--input-fmt-option", "filter=mapq>=30 && !flag.unmap", "{out}.bam")
+	filtered.CopyToOut = map[string]string{"bam": ".bam"}
+	Register(filtered)
+
 	for _, tc := range []struct {
 		name, suffix string
 		args         []string

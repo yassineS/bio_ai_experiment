@@ -23,57 +23,98 @@ import (
 
 // ----- idxstats ---------------------------------------------------------
 
-const idxstatsUsage = `samtools idxstats - per-reference read counts.
+const idxstatsUsage = `Usage: samtools idxstats [options] <in.bam>
+  -X           Include customized index file
+      --input-fmt-option OPT[=VAL]
+               Specify a single input file format option in the form
+               of OPTION or OPTION=VALUE
+  -@, --threads INT
+               Number of additional threads to use [0]
+      --verbosity INT
+               Set level of verbosity
 
-Usage:
-  samtools idxstats <in.sorted.bam>
-
-Reads the BAI index next to the BAM (<in>.bam.bai) and emits one line
-per reference: name<TAB>length<TAB>mapped<TAB>unmapped, plus a final
-"*<TAB>0<TAB>0<TAB>n_no_coor" row covering unplaced reads.
-
-Options:
-  -h, --help     Show this help.
-  -v, --version  Show version.
+See https://www.htslib.org/doc/samtools.html#GLOBAL_COMMAND_OPTIONS
+for more details.
 `
 
 func runIdxstats(args []string) int {
 	fs := flag.NewFlagSet("samtools idxstats", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var showHelp, showVer bool
-	fs.BoolVar(&showHelp, "h", false, "")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "v", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-	// Upstream idxstats (bam_index.c getopt "@:X") accepts -@ (threads) and
-	// -X (explicit index-file argument). The index path is read single-threaded
-	// (it does not decode the BAM body); -@ drives block-parallel BGZF decode for
-	// the no-index fallback scan. -X is accepted for compatibility.
-	var (
-		idxThreads   int
-		idxCustomIdx bool
-	)
-	cliflag.IntVar(fs, &idxThreads, "@", "threads", 0, "BGZF input decode worker count (no-index scan)")
-	fs.BoolVar(&idxCustomIdx, "X", false, "")
+	var help, ver, custom bool
+	opts := samtools.IdxstatsOptions{Diagnostics: os.Stderr}
+	cliflag.BoolVar(fs, &help, "h", "help", false, "Show usage")
+	cliflag.BoolVar(fs, &ver, "v", "version", false, "Show version")
+	var diagnostic string
+	integer := func(dst *int, label string) func(string) error {
+		return func(v string) error {
+			n, err := strconv.ParseInt(v, 10, 32)
+			if err != nil {
+				diagnostic = "Invalid " + label + " value."
+				return err
+			}
+			*dst = int(n)
+			return nil
+		}
+	}
+	for _, name := range []string{"@", "threads"} {
+		fs.Func(name, "Additional threads", integer(&opts.Threads, "threads"))
+	}
+	fs.BoolVar(&custom, "X", false, "Use a custom index")
+	opts.Verbosity = 3
+	fs.Func("verbosity", "Diagnostic level", integer(&opts.Verbosity, "verbosity"))
+	// The global write-index option has no effect on a text report.
+	fs.Bool("write-index", false, "Accepted for compatibility with the global output options")
+	fs.Func("input-fmt-option", "Alignment input option", func(arg string) error {
+		key, value, err := parseCountFormat(arg)
+		if err != nil {
+			diagnostic = err.Error()
+			return err
+		}
+		switch key {
+		case "filter":
+			opts.Filter = &value
+		case "reference":
+			opts.Reference = value
+		case "nthreads":
+			if opts.Threads == 0 {
+				opts.Threads, _ = strconv.Atoi(value)
+			}
+		}
+		return nil
+	})
 	if err := cliflag.Parse(fs, args); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		if diagnostic != "" {
+			fmt.Fprintln(os.Stderr, diagnostic)
+		}
 		fmt.Fprint(os.Stderr, idxstatsUsage)
-		return 2
+		return 1
 	}
-	_ = idxCustomIdx
-	if showHelp {
-		fmt.Print(idxstatsUsage)
-		return 0
-	}
-	if showVer {
+	if ver {
 		fmt.Println(version)
 		return 0
 	}
-	if fs.NArg() == 0 {
-		fmt.Fprint(os.Stderr, idxstatsUsage)
-		return 2
+	if help || fs.NArg() == 0 {
+		fmt.Print(idxstatsUsage)
+		return 0
 	}
-	if err := samtools.IdxstatsFile(fs.Arg(0), os.Stdout, idxThreads); err != nil {
+	n := 1
+	if custom {
+		n = 2
+	}
+	if fs.NArg() != n {
+		fmt.Fprint(os.Stderr, idxstatsUsage)
+		return 1
+	}
+	// htslib compares its logging level as an unsigned enum.
+	if opts.Verbosity < 0 {
+		opts.Verbosity = 5
+	}
+	opts.Index = fs.Arg(1)
+	rows, err := samtools.IdxstatsWithOptions(fs.Arg(0), opts)
+	if err == nil {
+		err = samtools.WriteIdxstats(os.Stdout, rows)
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "samtools idxstats: %v\n", err)
 		return 1
 	}

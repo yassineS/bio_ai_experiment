@@ -74,6 +74,9 @@ type ContainerHeader struct {
 	// overflow this header field but not the per-record decode, which is
 	// what produces sam.Record.Pos).
 	StartPos int32
+	// wideStartPos preserves the CRAM v4 wire value for mapping projection.
+	// StartPos remains the legacy coordinate for existing callers.
+	wideStartPos int64
 	// AlignmentSpan is the number of reference bases the container's
 	// records span. As with StartPos, CRAM v4 stores it as a 64-bit
 	// varint, narrowed to int32 here.
@@ -208,6 +211,7 @@ func parseContainerHeader(r io.Reader, def FileDefinition) (ContainerHeader, err
 			return h, fmt.Errorf("cram: container alignment span: %w", err)
 		}
 		h.StartPos = int32(start64)
+		h.wideStartPos = start64
 		h.AlignmentSpan = int32(span64)
 		if h.NumRecords, _, err = readUint7_32(cr); err != nil {
 			return h, fmt.Errorf("cram: container record count: %w", err)

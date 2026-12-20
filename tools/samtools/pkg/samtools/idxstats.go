@@ -1,14 +1,19 @@
 package samtools
 
 import (
-	"bytes"
+	"bufio"
 	"fmt"
 	"io"
+	"os"
+	"strings"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/alnio"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bam"
-	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/hfile"
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bgzf"
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/cram"
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/iohelper"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/tabix"
 )
 
 // IdxstatsRow is one line of `samtools idxstats` output: reference name,
@@ -17,167 +22,270 @@ import (
 // row, the count of fully unplaced unmapped records).
 type IdxstatsRow struct {
 	Name     string
-	Length   int32
+	Length   int64
 	Mapped   uint64
 	Unmapped uint64
 }
 
-// Idxstats reads the BAI index sitting next to bamPath (i.e. <bamPath>.bai)
-// and returns one row per @SQ entry from the BAM header, plus a final
-// "*\t0\t0\t<n_no_coor>" row covering the truly unplaced records. The BAI
-// meta pseudo-bin (37450) carries the per-reference (mapped, unmapped)
-// counts that we already populate during indexing, so the operation is
-// O(refs) rather than O(records).
-//
-// When the .bai file is missing Idxstats falls back to a full streaming
-// scan of the BAM body (matching upstream behaviour when index is absent
-// is to error out — but we keep parity with htslib's behaviour by
-// returning a clear error pointing at how to build the index).
-func Idxstats(bamPath string) ([]IdxstatsRow, error) {
-	return IdxstatsThreaded(bamPath, 0)
+// IdxstatsOptions specifies a custom index, scan settings and diagnostics.
+type IdxstatsOptions struct {
+	Index, Reference   string
+	Filter             *string // nil means no filter, unlike an explicitly empty expression
+	Threads, Verbosity int
+	Diagnostics        io.Writer
 }
 
-// IdxstatsThreaded is Idxstats with block-parallel BGZF decode wired to a
-// thread count (`-@/--threads`). The index path (the common case) does not
-// decode the BAM body and is unaffected by threads; only the no-index fallback
-// scan inflates the whole BAM body, and there threads >= 2 spreads the BGZF
-// decode across worker goroutines. The rows are identical for any thread count.
-func IdxstatsThreaded(bamPath string, threads int) ([]IdxstatsRow, error) {
-	in, err := openSeekable(bamPath)
+// Idxstats counts alignments by reference, using a BAM index when available.
+func Idxstats(path string) ([]IdxstatsRow, error) { return IdxstatsThreaded(path, 0) }
+
+// IdxstatsThreaded allows parallel decompression during a fallback scan.
+func IdxstatsThreaded(path string, threads int) ([]IdxstatsRow, error) {
+	return IdxstatsWithOptions(path, IdxstatsOptions{Threads: threads})
+}
+
+// IdxstatsWithOptions opens each alignment stream once so a failed index
+// lookup can fall back to counting records even on standard input.
+func IdxstatsWithOptions(path string, o IdxstatsOptions) ([]IdxstatsRow, error) {
+	if file, idx, ok := strings.Cut(path, "##idx##"); ok && o.Index == "" {
+		path, o.Index = file, idx
+	}
+	f, err := iohelper.OpenRaw(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open %q: %w", path, err)
+	}
+	defer f.Close()
+	format, src, err := iohelper.DetectFormat(f)
 	if err != nil {
 		return nil, err
 	}
-	defer in.Close()
-	br, err := sam.NewBAMReader(in)
+	// BGZF may wrap either text SAM or binary BAM. Identify the format
+	// from the decoded prefix before deciding whether an index is usable.
+	var rd sam.Reader
+	raw := bufio.NewReader(src)
+	head, _ := raw.Peek(2)
+	if format == iohelper.FormatCRAM {
+		// Counting requires only reference identifiers and flags. Do not
+		// resolve REF_PATH or REF_CACHE for bases that will never be read.
+		rr, e := cram.NewRecordReader(raw)
+		if e != nil {
+			return nil, e
+		}
+		if o.Reference != "" {
+			if err := rr.SetReferenceFASTA(o.Reference); err != nil {
+				rr.Close()
+				return nil, fmt.Errorf("failed to open %q: %w", path, err)
+			}
+		}
+		rr.SetMappingOnly(true)
+		rr.SetThreads(o.Threads)
+		rd = rr
+	} else if format == iohelper.FormatBAM && len(head) == 2 && head[0] == 0x1f {
+		z, e := bgzf.NewMultiReader(raw, o.Threads)
+		if e != nil {
+			return nil, e
+		}
+		defer z.Close()
+		rd, err = sam.NewReader(idxstatsBGZF{z, o})
+	} else {
+		rd, err = alnio.NewReaderThreaded(raw, o.Reference, o.Threads)
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer br.Close()
-	hdr := br.Header()
-
-	baiPath := bamPath + ".bai"
-	if baiBytes, berr := hfile.ReadFile(baiPath); berr == nil {
-		idx, ierr := bam.ReadBAI(bytes.NewReader(baiBytes))
-		if ierr == nil {
-			return idxstatsFromIndex(hdr, idx), nil
-		}
-		// fall through to scan if BAI is corrupt
+	if c, ok := rd.(io.Closer); ok {
+		defer c.Close()
 	}
-
-	// No usable index — count records directly. This matches upstream's
-	// fallback when the BAI is missing or corrupt: samtools 1.x errors
-	// out, but htslib 1.10+ scans linearly. We pick the more useful
-	// behaviour and surface a stderr note via the caller. Re-open through the
-	// thread-aware reader so the linear scan benefits from -@ parallel BGZF
-	// decode; the already-open br is only used above for the header.
-	if threads >= 2 {
-		if rows, ok, err := idxstatsScanThreaded(bamPath, threads); ok {
-			return rows, err
+	h := rd.Header()
+	rows := make([]IdxstatsRow, len(h.Refs)+1)
+	for i, ref := range h.Refs {
+		rows[i].Name = ref.Name
+		rows[i].Length = int64(ref.Length)
+	}
+	rows[len(h.Refs)].Name = "*"
+	if _, ok := rd.(*sam.BAMReader); ok {
+		if o.Diagnostics != nil && o.Index == "" && o.Verbosity >= 4 {
+			fmt.Fprintf(o.Diagnostics, "[I::hts_idx_check_local] Using alignment file '%s'\n", path)
+		}
+		if err := readIndexCounts(path, o.Index, rows); err == nil {
+			return rows, nil
+		} else if o.Diagnostics != nil {
+			if o.Verbosity > 0 {
+				if o.Index == "" {
+					fmt.Fprintf(o.Diagnostics, "[E::idx_find_and_load] Could not retrieve index file for '%s'\n", path)
+				} else {
+					reason := err.Error()
+					if os.IsNotExist(err) {
+						reason = "No such file or directory"
+					}
+					fmt.Fprintf(o.Diagnostics, "[E::hts_idx_load3] Could not load local index file '%s' : %s\n", o.Index, reason)
+				}
+			}
+			fmt.Fprintf(o.Diagnostics, "samtools idxstats: fail to load index for %q, reverting to slow method\n", path)
 		}
 	}
-	return idxstatsFromScan(br)
+	rows, err = idxstatsFromScan(rd, rows, o)
+	if err != nil {
+		return nil, fmt.Errorf("failed to process %q: %w", path, err)
+	}
+	return rows, nil
 }
 
-// idxstatsScanThreaded performs the no-index linear scan through the thread-aware
-// alnio reader so BGZF blocks are inflated in parallel. It returns ok=false when
-// the file cannot be re-opened (e.g. a non-seekable stream), so the caller can
-// fall back to the single-threaded scan over the already-open reader.
-func idxstatsScanThreaded(bamPath string, threads int) ([]IdxstatsRow, bool, error) {
-	rd, err := alnio.OpenReaderThreaded(bamPath, "", threads)
+func readIndexCounts(path, custom string, rows []IdxstatsRow) error {
+	if path == "-" && custom == "" {
+		return fmt.Errorf("no index for stdin")
+	}
+	f, err := openAlignmentIndex(path, custom, false)
 	if err != nil {
-		return nil, false, nil
+		return err
 	}
-	defer rd.Close()
-	hdr := rd.Header()
-	rows := make([]IdxstatsRow, len(hdr.Refs)+1)
-	for i, r := range hdr.Refs {
-		rows[i].Name = r.Name
-		rows[i].Length = r.Length
+	defer f.Close()
+	br := bufio.NewReader(f)
+	magic, err := br.Peek(4)
+	if err != nil {
+		return err
 	}
-	rows[len(hdr.Refs)].Name = "*"
-	for {
-		rec, err := rd.Read()
-		if err == io.EOF {
-			break
-		}
+	var counts func(int) (uint64, uint64, bool)
+	var unplaced uint64
+	switch string(magic) {
+	case "BAI\x01":
+		idx, err := bam.ReadBAI(br)
 		if err != nil {
-			return nil, true, err
+			return err
 		}
-		if rec.RName == "" || rec.RName == "*" {
-			rows[len(hdr.Refs)].Unmapped++
-			continue
+		counts, unplaced = idx.MetaCounts, idx.NoCoor
+	case "CSI\x01":
+		csi, err := tabix.ReadCSI(br)
+		if err != nil {
+			return err
 		}
-		idx := hdr.RefIndex(rec.RName)
-		if idx < 0 {
-			rows[len(hdr.Refs)].Unmapped++
-			continue
-		}
-		if rec.IsUnmapped() {
-			rows[idx].Unmapped++
-		} else {
-			rows[idx].Mapped++
-		}
+		idx := &bam.CSIIndex{CSI: csi}
+		counts, unplaced = idx.MetaCounts, csi.NoCoor
+	default:
+		return fmt.Errorf("invalid alignment index")
 	}
-	return rows, true, nil
+	for i := 0; i < len(rows)-1; i++ {
+		rows[i].Mapped, rows[i].Unmapped, _ = counts(i)
+	}
+	rows[len(rows)-1].Unmapped = unplaced
+	return nil
 }
 
-// idxstatsFromIndex builds the per-reference rows by reading each
-// reference's BAI meta pseudo-bin.
-func idxstatsFromIndex(hdr *sam.Header, idx *bam.BAIIndex) []IdxstatsRow {
-	out := make([]IdxstatsRow, 0, len(hdr.Refs)+1)
-	for i, ref := range hdr.Refs {
-		var mapped, unmapped uint64
-		if mp, um, ok := idx.MetaCounts(i); ok {
-			mapped = mp
-			unmapped = um
-		}
-		out = append(out, IdxstatsRow{
-			Name:     ref.Name,
-			Length:   ref.Length,
-			Mapped:   mapped,
-			Unmapped: unmapped,
-		})
-	}
-	out = append(out, IdxstatsRow{
-		Name:     "*",
-		Length:   0,
-		Mapped:   0,
-		Unmapped: idx.NoCoor,
-	})
-	return out
+// Report a missing BGZF terminator at the stream boundary. The SAM/BAM
+// parser still sees a short read as an error inside a record.
+type idxstatsBGZF struct {
+	io.Reader
+	opts IdxstatsOptions
 }
 
-// idxstatsFromScan walks every record in the BAM and tallies (mapped,
-// unmapped) per reference. Used when no .bai is available.
-func idxstatsFromScan(br *sam.BAMReader) ([]IdxstatsRow, error) {
-	hdr := br.Header()
-	rows := make([]IdxstatsRow, len(hdr.Refs)+1)
-	for i, r := range hdr.Refs {
-		rows[i].Name = r.Name
-		rows[i].Length = r.Length
+func (r idxstatsBGZF) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err == bgzf.ErrTruncated {
+		if r.opts.Diagnostics != nil && r.opts.Verbosity >= 3 {
+			fmt.Fprintln(r.opts.Diagnostics, "[W::bam_hdr_read] EOF marker is absent. The input is probably truncated")
+		}
+		err = io.EOF
 	}
-	rows[len(hdr.Refs)].Name = "*"
+	return n, err
+}
+
+func idxstatsFromScan(rd sam.Reader, rows []IdxstatsRow, o IdxstatsOptions) ([]IdxstatsRow, error) {
+	h := rd.Header()
+	var names map[string]int
+	if _, ok := rd.(*sam.SAMReader); ok {
+		var err error
+		var lengths []int64
+		names, lengths, err = samIndexReferences(h)
+		if err != nil {
+			return nil, err
+		}
+		for i, n := range lengths {
+			rows[i].Length = n
+		}
+	}
+	var filter func(*sam.Record) (bool, error)
+	if o.Filter != nil {
+		var err error
+		filter, err = compileRecordFilter(*o.Filter, h)
+		if err != nil {
+			return nil, err
+		}
+	}
+	_, isCRAM := rd.(*cram.RecordReader)
+	bamReader, _ := rd.(*sam.BAMReader)
+	var scratch sam.Record
+	last := -1
 	for {
-		rec, err := br.Read()
+		var rec *sam.Record
+		var err error
+		if bamReader != nil && filter == nil {
+			rec = &scratch
+			err = bamReader.ReadDepthInto(rec, false)
+		} else {
+			rec, err = rd.Read()
+		}
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return nil, err
 		}
-		if rec.RName == "" || rec.RName == "*" {
-			rows[len(hdr.Refs)].Unmapped++
-			continue
+		id := h.RefIndex(rec.RName)
+		mapped := !rec.IsUnmapped()
+		if names != nil {
+			if !rec.IsUnmapped() && o.Diagnostics != nil && o.Verbosity >= 3 {
+				if _, known := names[rec.RName]; known {
+					if rec.Pos == 0 {
+						fmt.Fprintln(o.Diagnostics, "[W::sam_parse1] mapped query cannot have zero coordinate; treated as unmapped")
+					} else if len(rec.Cigar) == 0 {
+						fmt.Fprintln(o.Diagnostics, "[W::sam_parse1] mapped query must have a CIGAR; treated as unmapped")
+					}
+				}
+			}
+			id, mapped, err = samMapping(rec, names)
+			if err != nil {
+				return nil, err
+			}
 		}
-		idx := hdr.RefIndex(rec.RName)
-		if idx < 0 {
-			rows[len(hdr.Refs)].Unmapped++
-			continue
+		if filter != nil {
+			// slow_idxstats requests only SAM_RNAME | SAM_FLAG from CRAM.
+			// The HTS decoder supplies a synthetic name and mapping quality.
+			if isCRAM {
+				rec.QName = "?"
+				if mapped {
+					rec.MapQ = 40
+				}
+			} else if names != nil {
+				if !mapped {
+					rec.Flag |= sam.FlagUnmapped
+				}
+				if id < 0 {
+					rec.RName = ""
+				} else {
+					rec.RName = rows[id].Name
+				}
+			}
+			keep, err := filter(rec)
+			if err != nil {
+				return nil, err
+			}
+			if !keep {
+				continue
+			}
 		}
-		if rec.IsUnmapped() {
-			rows[idx].Unmapped++
+		if id < 0 {
+			id = len(rows) - 1
+		}
+		row := &rows[id]
+		// slow_idxstats requires contiguous reference blocks, but permits
+		// positions in either order within a single reference.
+		if id != last && row.Mapped+row.Unmapped > 0 {
+			return nil, fmt.Errorf("file is not position sorted")
+		}
+		last = id
+		if !mapped || id == len(rows)-1 {
+			row.Unmapped++
 		} else {
-			rows[idx].Mapped++
+			row.Mapped++
 		}
 	}
 	return rows, nil

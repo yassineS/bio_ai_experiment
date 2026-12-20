@@ -32,11 +32,15 @@ func indexBGZFSAM(in io.Reader, out io.Writer, opts IndexOptions) error {
 	if err != nil {
 		return err
 	}
-	refIDs, longest, err := samIndexReferences(sr.Header())
+	refIDs, lengths, err := samIndexReferences(sr.Header())
 	if err != nil {
 		return err
 	}
 	if opts.SelectCSI {
+		var longest int64
+		for _, n := range lengths {
+			longest = max(longest, n)
+		}
 		if longest > (1<<62)-256 {
 			return fmt.Errorf("samtools index: reference length %d exceeds CSI capacity", longest)
 		}
@@ -57,25 +61,25 @@ func indexBGZFSAM(in io.Reader, out io.Writer, opts IndexOptions) error {
 	return bam.WriteBAI(out, builder.Finish())
 }
 
-func samIndexReferences(header *sam.Header) (map[string]int, int64, error) {
+func samIndexReferences(header *sam.Header) (map[string]int, []int64, error) {
 	refIDs := make(map[string]int, len(header.Refs))
 	for i, ref := range header.Refs {
 		if _, duplicate := refIDs[ref.Name]; duplicate {
-			return nil, 0, fmt.Errorf("samtools index: duplicate @SQ name %q", ref.Name)
+			return nil, nil, fmt.Errorf("duplicate @SQ name %q", ref.Name)
 		}
 		refIDs[ref.Name] = i
 	}
 
 	// SAM can store reference lengths above the signed 32-bit BAM field.
 	// Read the original LN value when selecting the CSI hierarchy.
-	var longest int64
+	lengths := make([]int64, len(header.Refs))
 	for _, line := range header.Lines {
 		switch line.Tag {
 		case "HD", "RG", "PG", "CO":
 			continue
 		case "SQ":
 		default:
-			return nil, 0, fmt.Errorf("samtools index: invalid SAM header type @%s", line.Tag)
+			return nil, nil, fmt.Errorf("invalid SAM header type @%s", line.Tag)
 		}
 		var name string
 		var length int64
@@ -87,15 +91,19 @@ func samIndexReferences(header *sam.Header) (map[string]int, int64, error) {
 			case "LN":
 				n, err := strconv.ParseInt(field.Value, 10, 64)
 				if err != nil || n <= 0 || (length != 0 && length != n) {
-					return nil, 0, fmt.Errorf("samtools index: invalid @SQ length %q", field.Value)
+					return nil, nil, fmt.Errorf("invalid @SQ length %q", field.Value)
 				}
 				length = n
 			}
 		}
 		if !haveName || length == 0 {
-			return nil, 0, fmt.Errorf("samtools index: @SQ %q requires SN and a positive LN", name)
+			return nil, nil, fmt.Errorf("@SQ %q requires SN and a positive LN", name)
 		}
-		longest = max(longest, length)
+		id, ok := refIDs[name]
+		if !ok {
+			return nil, nil, fmt.Errorf("missing reference for @SQ %q", name)
+		}
+		lengths[id] = length
 	}
 
 	// Primary reference names take precedence over aliases in @SQ AN tags.
@@ -115,7 +123,7 @@ func samIndexReferences(header *sam.Header) (map[string]int, int64, error) {
 			}
 		}
 	}
-	return refIDs, longest, nil
+	return refIDs, lengths, nil
 }
 
 func addSAMIndexRecords(sr *sam.SAMReader, offsets *samIndexOffsets, refIDs map[string]int, add func(int, int64, int64, uint64, uint64, bool) error) error {
@@ -138,25 +146,10 @@ func addSAMIndexRecords(sr *sam.SAMReader, offsets *samIndexOffsets, refIDs map[
 			return err
 		}
 		vEnd := offsets.virtualOffset()
-		if len(rec.Seq) > 0 && len(rec.Cigar) > 0 {
-			if queryLength := rec.Cigar.QueryLength(); queryLength != len(rec.Seq) {
-				return fmt.Errorf("samtools index: read %q has CIGAR query length %d and SEQ length %d", rec.QName, queryLength, len(rec.Seq))
-			}
+		refID, mapped, err := samMapping(rec, refIDs)
+		if err != nil {
+			return fmt.Errorf("samtools index: %w", err)
 		}
-
-		refID := -1
-		if rec.RName != "" {
-			if len(refIDs) == 0 {
-				return fmt.Errorf("samtools index: no @SQ lines for reference %q", rec.RName)
-			}
-			if id, found := refIDs[rec.RName]; found && rec.Pos > 0 {
-				refID = id
-			}
-		}
-		if rec.Pos < 0 || rec.Pos >= 1<<62 {
-			return fmt.Errorf("samtools index: invalid POS %d for read %q", rec.Pos, rec.QName)
-		}
-		mapped := refID >= 0 && !rec.IsUnmapped() && len(rec.Cigar) != 0
 		beg := max(int64(0), rec.Pos-1)
 		end := beg + 1
 		if mapped {
@@ -166,6 +159,30 @@ func addSAMIndexRecords(sr *sam.SAMReader, offsets *samIndexOffsets, refIDs map[
 			return fmt.Errorf("samtools index: read %q: %w", rec.QName, err)
 		}
 	}
+}
+
+// samMapping applies SAM text conversion rules before counting or indexing.
+func samMapping(rec *sam.Record, refIDs map[string]int) (int, bool, error) {
+	if len(rec.Seq) > 0 && len(rec.Cigar) > 0 {
+		if queryLength := rec.Cigar.QueryLength(); queryLength != len(rec.Seq) {
+			return -1, false, fmt.Errorf("read %q has CIGAR query length %d and SEQ length %d", rec.QName, queryLength, len(rec.Seq))
+		}
+	}
+
+	refID := -1
+	if rec.RName != "" {
+		if len(refIDs) == 0 {
+			return -1, false, fmt.Errorf("no @SQ lines for reference %q", rec.RName)
+		}
+		if id, found := refIDs[rec.RName]; found && rec.Pos > 0 {
+			refID = id
+		}
+	}
+	if rec.Pos < 0 || rec.Pos >= 1<<62 {
+		return -1, false, fmt.Errorf("invalid POS %d for read %q", rec.Pos, rec.QName)
+	}
+	mapped := refID >= 0 && !rec.IsUnmapped() && len(rec.Cigar) != 0
+	return refID, mapped, nil
 }
 
 type samIndexBGZFReader interface {

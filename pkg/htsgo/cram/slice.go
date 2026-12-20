@@ -16,6 +16,8 @@ type Slice struct {
 	core *Block
 	// external maps each external data block's content id to the block.
 	external map[int32]*Block
+	// containerStart is the projected POS when the AP series is skipped.
+	containerStart int64
 	// major is the CRAM major version of the container the slice belongs
 	// to. It is threaded into the seriesSource so EXTERNAL/VARINT integer
 	// values are read in the matching format (ITF-8 for v2/v3, uint7 for
@@ -91,6 +93,10 @@ func (c *Container) ParseSlices() ([]*Slice, error) {
 		major = 3
 	}
 	var slices []*Slice
+	containerStart := int64(c.Header.StartPos)
+	if c.Header.wideStartPos != 0 {
+		containerStart = c.Header.wideStartPos
+	}
 	// Walk the blocks after the compression header. They alternate: a
 	// slice-header block (content type MAPPED_SLICE) followed by that
 	// slice's NumBlocks data blocks.
@@ -110,7 +116,7 @@ func (c *Container) ParseSlices() ([]*Slice, error) {
 			return nil, fmt.Errorf("cram: container %d slice %d header: %w", c.Index, len(slices), err)
 		}
 		i++
-		sl := &Slice{Header: sh, external: make(map[int32]*Block), major: major}
+		sl := &Slice{Header: sh, external: make(map[int32]*Block), major: major, containerStart: containerStart}
 		if int(sh.NumBlocks) > len(c.Blocks)-i {
 			return nil, fmt.Errorf("cram: container %d slice %d declares %d data blocks but only %d remain",
 				c.Index, len(slices), sh.NumBlocks, len(c.Blocks)-i)

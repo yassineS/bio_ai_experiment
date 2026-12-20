@@ -159,7 +159,8 @@ samtools/mpileup A f r l q Q R C B d b o E G 6 O s x X a M rf ff incl-flags excl
                per-sample-mF per-sample-mf platforms customized-index reverse-del output-extra \
                output-sep output-empty no-output-ins no-output-ins-mods no-output-del no-output-ends \
                threads input-fmt input-fmt-option output-fmt output-fmt-option reference write-index verbosity
-samtools/idxstats @ X threads input-fmt input-fmt-option reference write-index verbosity
+# idxstats rejects --input-fmt and --reference in 1.25.
+samtools/idxstats @ X threads input-fmt-option write-index verbosity
 samtools/head h headers n records input-fmt-option T reference @ threads verbosity
 samtools/faidx o output n length c continue r region-file i reverse-complement mark-strand fai-idx gzi-idx f fastq output-fmt-option @ threads write-index
 samtools/fqidx o output n length c continue r region-file i reverse-complement mark-strand fai-idx gzi-idx output-fmt-option @ threads write-index

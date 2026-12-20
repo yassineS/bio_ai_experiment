@@ -3132,7 +3132,7 @@ spellings. This counts explicit tokens in templates and misses bundled
 short flags. It does not verify that an option is effective. Coverage of
 format options, option combinations and error paths remains incomplete.
 The matrix exercises each listed spelling for `head`, `samples`, `faidx`,
-`fqidx` and `index`. The chr20 index cases compare the full BAI, decoded
+`fqidx`, `index` and `idxstats`. The chr20 index cases compare the full BAI, decoded
 CSI and CRAI payloads in addition to querying the generated BAI. Use
 `realbench -run '^samtools/samtools_index($|_)'` to select them.
 Other format options beyond compression level still need verification. See `docs/UPSTREAM_BUGS.md` for intentional differences
