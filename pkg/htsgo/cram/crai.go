@@ -62,8 +62,13 @@ func ReadCRAI(r io.Reader) (*CRAIIndex, error) {
 		return nil, wrapf(err, "reading the .crai gzip stream")
 	}
 	defer gz.Close()
+	return ReadCRAIText(gz)
+}
+
+// ReadCRAIText parses the uncompressed six-column CRAI stream.
+func ReadCRAIText(r io.Reader) (*CRAIIndex, error) {
 	idx := &CRAIIndex{}
-	sc := bufio.NewScanner(gz)
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	line := 0
 	for sc.Scan() {

@@ -31,6 +31,22 @@ package matrix
 // Skip: subsample -s (RNG differs).
 
 func init() {
+	Register(mkSam("reset", "reset_plain", InputBAM, ByteExact, "--no-PG", "{bam}"))
+	Register(mkSam("reset", "reset_tags", InputCRAM, ByteExact, "--no-PG", "--reject-PG", "samtools", "--keep-tag", "RG,NM", "--dupflag", "-T", "{fasta}", "-@2", "{cram}"))
+	Register(mkSam("reset", "reset_bam", InputBAM, BAMDecoded, "--no-PG", "--no-RG", "-x", "BC", "-O", "bam", "--output-fmt-option", "level=1", "{bam}"))
+	Register(mkSam("bedcov", "bedcov_counts", InputBAM, ByteExact, "-cd2", "-Q20", "{bed}", "{bam}"))
+	Register(mkSam("bedcov", "bedcov_multi", InputCRAM, ByteExact, "--reference", "{fasta}", "-j", "-c", "-g", "DUP", "-G", "SECONDARY", "{bed}", "{bam}", "{cram}"))
+	Register(mkSam("bedcov", "bedcov_custom", InputBAM, ByteExact, "-X", "--max-depth", "5", "--min-MQ", "10", "{bed}", "{bam}", "{bam}.bai"))
+	Register(mkSam("fasta", "fasta_bam", InputBAM, ByteExact, "{bam}"))
+	Register(mkSam("fasta", "fasta_tags", InputBAM, ByteExact, "-@2", "-T", "*", "-n", "-F0", "{bam}"))
+	Register(mkSam("fasta", "fasta_cram", InputCRAM, ByteExact, "-t", "-N", "--reference", "{fasta}", "{cram}"))
+	Register(mkSam("samples", "samples_refs", InputBAM, ByteExact, "-hi", "-f", "{fasta}", "{bam}", "{cram}"))
+	Register(mkSam("samples", "samples_tag", InputBAM, ByteExact, "-h", "-T", "PL", "-Xi", "{bam}", "{bam}.bai"))
+	Register(mkSam("head", "head_decode_md", InputCRAM, ByteExact, "-T", "{fasta}", "--input-fmt-option", "decode_md=0", "--verbosity", "2", "-@2", "-n4", "{cram}"))
+	Register(mkSam("head", "head_header_reference", InputCRAM, ByteExact, "-h0", "-n4", "{cram}"))
+	Register(mkSam("head", "head_default", InputBAM, ByteExact, "{bam}"))
+	Register(mkSam("head", "head_records", InputBAM, ByteExact, "-h0", "-n3", "-@2", "{bam}"))
+	Register(mkSam("head", "head_cram", InputCRAM, ByteExact, "--headers", "2", "--records", "5", "--reference", "{fasta}", "--threads", "2", "{cram}"))
 	Register(mkSam("flags", "flags_table", InputNone, ByteExact))
 	Register(mkSam("flags", "flags_numbers", InputNone, ByteExact, "0", "012", "0xfff", "65535"))
 	Register(mkSam("flags", "flags_names", InputNone, ByteExact, "read2,PAIRED,read2", "QCFAIL,dup"))

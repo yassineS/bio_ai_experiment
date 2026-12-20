@@ -46,12 +46,65 @@ samtools bam2fq   [options] <in.bam|in.sam>   # alias for fastq
 samtools markdup  [options] <in.bam> <out.bam>
 samtools stats    [options] <in.bam|in.sam> [region ...]
 samtools tview    [options] <in.bam|in.cram> [ref.fasta]
+samtools head      [options] [in.sam|in.bam|in.cram]
+samtools samples   [options] <input> [...]
+samtools fasta     [options] <in.sam|in.bam|in.cram>
+samtools bedcov    [options] <bed> <in1.bam|in1.cram> [...]
+samtools reset     [options] <in.sam|in.bam|in.cram>
 samtools help
 samtools version
 ```
 
 `in.bam`, `in.sam` and `in.sam.gz`/`in.bam` (BGZF-wrapped) are all auto-
 detected; pass `-` to read from stdin.
+
+### `samtools head`
+
+Print a limited number of header lines and alignment records. Input defaults to
+standard input. `-h/--headers` sets the header line limit and
+`-n/--records` sets the record limit. Both accept unsigned values with base
+prefixes and `-1` means unlimited. `-T/--reference` supplies a reference for
+CRAM input.
+
+```bash
+samtools head -n 10 in.bam
+```
+
+### `samtools samples`
+
+Report sample and reference dictionary information for alignment inputs.
+Inputs can be listed as arguments or read from standard input. `-h` adds column
+headings, `-i` checks indexes, and `-T` selects the read group sample tag
+(default `SM`). `-o` writes to a file. Supply indexed FASTA references with
+repeatable `-f` options or a newline separated list with `-F`. With `-X`,
+provide index paths after the alignment paths.
+
+### `samtools fasta`
+
+Convert alignments to FASTA, with mate, singleton, and index read destinations.
+The positional input is the alignment file. Numeric `-0`, `-1`, and `-2`
+options select destinations for read categories, `-s` selects singleton output,
+and `-o` combines mate outputs. Supported options include mate suffix control
+with `-n` and `-N`, soft clip removal with `--no-sc`, read filters, tag filters,
+UMI output, and index extraction with `--index-format`, `--i1`, and `--i2`.
+
+### `samtools bedcov`
+
+Append coverage summaries for each alignment input to each valid BED interval,
+preserving BED row order and original fields. `-d` adds covered base counts at
+the requested depth threshold, `-c` adds alignment counts, `-j` excludes
+deletions and skipped regions, and `-Q` sets the minimum mapping quality.
+`-H` emits a column header. With `-X`, supply one index path per alignment
+after all alignment paths.
+
+### `samtools reset`
+
+Restore primary reads to unaligned sequencing orientation and emit them as
+unaligned records. Secondary and supplementary records are skipped. By default
+read groups are retained, common alignment-derived tags are removed, duplicates
+are cleared, and a program record is added. `-o` selects output, `--no-RG`
+removes read groups, `--dupflag` retains duplicate flags, `--keep-tag` retains
+only named tags, and `-x/--remove-tag` removes named tags.
 
 ### `samtools view`
 

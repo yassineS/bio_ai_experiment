@@ -261,3 +261,9 @@ func (s *samReader) ReadDepthInto(dst *sam.Record, needQual bool) error {
 	}
 	return s.ReadInto(dst)
 }
+
+// SetReferenceFASTA selects the reference before the first CRAM record is read.
+func (c *cramReader) SetReferenceFASTA(path string) error { return c.rr.SetReferenceFASTA(path) }
+
+// DisableMDNM disables CRAM tag regeneration before the first read.
+func (c *cramReader) DisableMDNM() { c.rr.DisableMDNM() }

@@ -340,7 +340,9 @@ func (rr *RecordReader) decodeSliceParallel(h *CompressionHeader, sl *Slice, con
 	// call reproduces htslib's `s->ref != NULL` gate; suppress carries the
 	// per-record cF "no MD/NM" bits an embed_ref=2 CRAM stores so a reduced
 	// reference whose reads lacked MD/NM stays bare, exactly like upstream.
-	regenerateMDNM(recs, suppress, refBases, refStart)
+	if !rr.skipMDNM {
+		regenerateMDNM(recs, suppress, refBases, refStart)
+	}
 	return recs, dec.needsReference, nil
 }
 

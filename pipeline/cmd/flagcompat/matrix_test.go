@@ -92,7 +92,7 @@ quickcheck fastq fasta import reference reset
 bedcov coverage depth flagstat idxstats cram-size
 phase stats ampliconstats checksum flags head
 tview view depad samples`)
-	pending := strings.Fields(`ampliconclip ampliconstats bedcov checksum collate cram-size depad fasta head reference reset samples`)
+	pending := strings.Fields(`ampliconclip ampliconstats checksum collate cram-size depad reference`)
 	seen := plannedFlags()
 	var gaps []string
 	for _, cmd := range commands {

@@ -98,6 +98,7 @@ type RecordReader struct {
 	// then used unchanged, byte-identical to the prior behaviour, for every
 	// other consumer (mpileup/stats/calmd/markdup/sort -t/SAM+CRAM writers).
 	rawAuxBAMSink bool
+	skipMDNM      bool
 }
 
 // SetRawAuxBAMSink toggles the memory-lean raw-aux decode mode. When enabled
@@ -490,7 +491,9 @@ func (rr *RecordReader) decodeSlice(h *CompressionHeader, sl *Slice, containerId
 	// (cram_decode.c:2117-2122). regenerateMDNM honours those bits so a
 	// reduced-reference CRAM whose reads carried no MD/NM stays byte-identical
 	// to `samtools view`.
-	regenerateMDNM(recs, suppress, refBases, refStart)
+	if !rr.skipMDNM {
+		regenerateMDNM(recs, suppress, refBases, refStart)
+	}
 	return recs, nil
 }
 
@@ -811,3 +814,7 @@ func (rr *RecordReader) WriteSAM(w io.Writer) error {
 	}
 	return sw.Close()
 }
+
+// DisableMDNM disables synthesis of MD and NM tags before the first read.
+// Tags stored directly in the input are preserved.
+func (rr *RecordReader) DisableMDNM() { rr.skipMDNM = true }

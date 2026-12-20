@@ -26,12 +26,17 @@ Usage:
   samtools <subcommand> [options]
 
 Subcommands:
+  samples       List samples and check indexes and reference dictionaries.
+  head          Display header lines and initial alignment records.
   view          Print, filter, or convert SAM/BAM records.
   sort          Sort alignments by coordinate, name, or tag.
   index         Build a BAI index for a coordinate-sorted BAM.
   flags         Convert SAM flag names and numbers.
   flagstat      Print flag statistics for a SAM/BAM file.
+  bedcov        Summarize alignment depth in BED intervals.
+  reset         Restore primary reads to unaligned orientation.
   depth         Per-position depth across one or more BAMs.
+  fasta         Convert alignments to FASTA.
   fastq         Convert SAM/BAM to FASTQ.
   bam2fq        Alias for fastq.
   mpileup       Per-position pileup across one or more BAMs.
@@ -65,6 +70,10 @@ func main() {
 		os.Exit(1)
 	}
 	switch os.Args[1] {
+	case "samples":
+		os.Exit(runSamples(os.Args[2:]))
+	case "head":
+		os.Exit(runHead(os.Args[2:]))
 	case "view":
 		os.Exit(runView(os.Args[2:]))
 	case "sort":
@@ -79,8 +88,14 @@ func main() {
 		}
 	case "flagstat":
 		os.Exit(runFlagstat(os.Args[2:]))
+	case "bedcov":
+		os.Exit(runBedcov(os.Args[2:]))
+	case "reset":
+		os.Exit(runReset(os.Args[2:]))
 	case "depth":
 		os.Exit(runDepth(os.Args[2:]))
+	case "fasta":
+		os.Exit(runFasta(os.Args[2:]))
 	case "fastq", "bam2fq":
 		os.Exit(runFastq(os.Args[2:]))
 	case "mpileup":

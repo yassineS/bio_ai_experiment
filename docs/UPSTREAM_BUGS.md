@@ -1773,3 +1773,13 @@ The Go port excludes ties from both sides and counts zero observations
 above the maximum. The integration test checks the final row. The live
 `vcftools_multi_TsTv-by-qual` comparison still checks every field and can
 report a difference when the upstream read returns nonzero data.
+
+## samtools bedcov uses the first alignment dictionary for all inputs
+
+In samtools 1.25, `bedcov.c` resolves a BED contig against the first header
+and reuses that numeric target ID for every indexed query. If two BAMs list
+contigs in opposite orders, the second total can include reads on an
+unrelated contig. The Go implementation resolves names separately for each
+input. The regression in `tools/samtools/pkg/samtools/bedcov_index_test.go`
+checks that reads on `d` contribute zero to an interval on `c` even when
+both contigs occupy the first slot in different dictionaries.
