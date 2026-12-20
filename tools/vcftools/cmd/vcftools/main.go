@@ -325,7 +325,7 @@ func main() {
 	snps := flag.String("snps", "", "Include SNP IDs from file")
 	excludeSNP := flag.String("exclude", "", "Exclude this SNP ID")
 	excludeSNPs := flag.String("exclude-snps", "", "Exclude SNP IDs from file")
-	thin := flag.Int("thin", 0, "Thin sites by keeping every Nth site")
+	thin := flag.Int("thin", 0, "Minimum distance in bases between retained sites")
 
 	// Variant type filtering
 	keepOnlyIndels := flag.Bool("keep-only-indels", false, "Keep only indels")

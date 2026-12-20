@@ -1759,3 +1759,17 @@ parity test (`TestNativePluginColorChrs` in
 oracle byte-equality check on every deterministic field and asserts our
 correct, deterministic `nSwitches`/`rate` values against a per-fixture golden
 instead of byte-matching upstream on those two columns.
+
+## vcftools --TsTv-by-qual reads beyond the last quality bin
+
+In `src/cpp/variant_file_output.cpp`, `output_TsTv_by_quality` allocates
+`N_TsTv+1` elements for each cumulative count above a threshold. The first
+reverse iteration reads index `N_TsTv+1`. The final output row reads that
+same index again. The maximum quality has no observations above it, yet
+repeated comparisons on the same multi-sample fixture returned both zero
+and `2.12714e-314` for the transversion count there.
+
+The Go port excludes ties from both sides and counts zero observations
+above the maximum. The integration test checks the final row. The live
+`vcftools_multi_TsTv-by-qual` comparison still checks every field and can
+report a difference when the upstream read returns nonzero data.

@@ -1188,7 +1188,8 @@ func Run(input io.Reader, params *Params) error {
 	// Process variants
 	keptSites := 0
 	totalSites := 0
-	thinCounter := 0
+	var thinChrom string
+	var thinPos int
 	var allVariants []*vcf.Variant // For format conversions that need all data
 
 	// Streaming vs retaining read strategy. Most consumers — the streaming-stats
@@ -1228,17 +1229,6 @@ func Run(input io.Reader, params *Params) error {
 		}
 
 		totalSites++
-
-		// Apply thinning filter
-		if params.Thin > 0 {
-			thinCounter++
-			if thinCounter%params.Thin != 0 {
-				if err := siteTrace.recordRemoved(variant.Chrom, variant.Pos); err != nil {
-					return err
-				}
-				continue
-			}
-		}
 
 		// Apply filters
 		if !passFilters(variant, params, includePositions, excludePositions, includePositionsOverlap, excludePositionsOverlap, includeSNPs, excludeSNPs, includeBed, excludeBed) {
@@ -1346,7 +1336,17 @@ func Run(input io.Reader, params *Params) error {
 		// enforced inside imputeRunner.addVariant for the warning
 		// behaviour to match upstream.
 
-		// Update statistics
+		// Only sites that pass all previous filters can anchor the next interval.
+		if params.Thin > 0 {
+			if variant.Chrom == thinChrom && variant.Pos-thinPos < params.Thin {
+				if err := siteTrace.recordRemoved(variant.Chrom, variant.Pos); err != nil {
+					return err
+				}
+				continue
+			}
+			thinChrom, thinPos = variant.Chrom, variant.Pos
+		}
+
 		stats.addVariant(filteredVariant, params, genoFiltered)
 
 		// Feed LD runner (writes pairwise output incrementally).

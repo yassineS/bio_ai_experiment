@@ -981,14 +981,12 @@ func TestParity_TsTvByCount_Header(t *testing.T) {
 // the upstream vcftools (0.1.18) golden file. Upstream sizes the Ts/Tv
 // arrays at 2*N_kept_individuals (= 6 for the 3-sample fixture) and emits
 // every bin in [0, 2*N), so empty bins appear with the C++ indeterminate
-// ratio "-nan" (0.0/0.0). Our port now enumerates the same bins and formats
-// the ratio column with the same C++ ostream semantics (cppRatio):
-// "-nan" for 0/0, "0"/"0.5"/"1" for finite values. See
-// docs/PARITY_ROADMAP.md#vcftools.
+// ratio for zero over zero. The golden file was generated on amd64.
 func TestParity_TsTvByCount_FullRows(t *testing.T) {
 	prefix := runVcftoolsParity(t, "sample.vcf", &Params{TsTvByCount: true})
 	got := readFileBytes(t, prefix+".TsTv.count")
 	want := readFileBytes(t, filepath.Join(vcftoolsFixtureDir(t), "tstv_by_count.expected.TsTv.count"))
+	want = bytes.ReplaceAll(want, []byte("-nan"), []byte(platformNaNToken()))
 	if !bytes.Equal(got, want) {
 		t.Fatalf(".TsTv.count mismatch\nwant:\n%s\ngot:\n%s", want, got)
 	}

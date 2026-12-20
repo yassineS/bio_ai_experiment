@@ -46,14 +46,14 @@ func TestIsNucleotide(t *testing.T) {
 	}
 }
 
-// TestCppRatio pins the C++-ostream Ts/Tv ratio formatting: "-nan" for 0/0,
+// TestCppRatio pins the C++-ostream Ts/Tv ratio formatting: native NaN for 0/0,
 // "inf"/"-inf" for a finite-over-zero, and C++ defaultfloat for finite ratios.
 func TestCppRatio(t *testing.T) {
 	cases := []struct {
 		num, den float64
 		want     string
 	}{
-		{0, 0, "-nan"},
+		{0, 0, platformNaNToken()},
 		{1, 0, "inf"},
 		{-1, 0, "-inf"},
 		{0, 1, "0"},

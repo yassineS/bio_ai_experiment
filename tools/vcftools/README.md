@@ -42,7 +42,7 @@ This port can:
 - Missingness: per individual (`--missing-indv`) and per site (`--missing-site`)
 - Hardy-Weinberg equilibrium (`--hardy`)
 - Heterozygosity / F per individual (`--het`); singletons (`--singletons`)
-- Transition/transversion ratios: `--TsTv-summary`, `--TsTv N`, `--TsTv-by-count`, `--TsTv-by-qual` (→ `.TsTv.qual`: Ts/Tv counts and ratios cumulative below and at-or-above each distinct QUAL threshold)
+- Transition/transversion ratios: `--TsTv-summary`, `--TsTv N`, `--TsTv-by-count`, `--TsTv-by-qual` (→ `.TsTv.qual`: Ts/Tv counts and ratios strictly below and strictly above each distinct QUAL threshold)
 - Nucleotide diversity: per site (`--site-pi`) and windowed (`--window-pi`, `--window-pi-step`)
 - Tajima's D in non-overlapping windows (`--TajimaD N` → `.Tajima.D`)
 - Weir & Cockerham 1984 Fst per biallelic SNP (`--weir-fst-pop` → `.weir.fst`) plus optional windowed output (`--fst-window-size`, `--fst-window-step` → `.windowed.weir.fst`); the per-site mean and weighted Fst summary is printed to stderr.

@@ -1021,9 +1021,10 @@ func (s *statistics) addGenoDepthStat(v *vcf.Variant) {
 // insertions, negative for deletions) relative to the reference.
 func (s *statistics) addIndelLenStat(v *vcf.Variant) {
 	refLen := len(v.Ref)
+	snp := refLen == 1 && len(v.Alt) > 0
 	for _, alt := range v.Alt {
-		// Skip symbolic / structural alleles such as <DEL>.
-		if strings.ContainsAny(alt, "<>[]*") {
+		snp = snp && len(alt) == 1
+		if alt == "" || strings.Trim(alt, "ACGTacgt") != "" {
 			continue
 		}
 		d := len(alt) - refLen
@@ -1031,6 +1032,10 @@ func (s *statistics) addIndelLenStat(v *vcf.Variant) {
 			continue
 		}
 		s.indelLenHist[d]++
+		s.indelLenTotal++
+	}
+	if snp {
+		s.indelLenHist[0]++
 		s.indelLenTotal++
 	}
 }
@@ -1732,7 +1737,7 @@ func (s *statistics) outputTsTvByCount(prefix string) error {
 
 	// Upstream sizes the Ts/Tv arrays at 2*N_kept_individuals and emits
 	// every bin in [0, 2*N) — including empty bins whose Ts/Tv ratio is the
-	// indeterminate 0.0/0.0 ("-nan"). See output_TsTv_by_count
+	// indeterminate 0.0/0.0. See output_TsTv_by_count
 	// (variant_file_output.cpp:3145). N_kept_individuals here is the full
 	// sample set: --indv/--keep sample filtering has already been applied
 	// upstream of statistics accumulation.
@@ -1748,32 +1753,10 @@ func (s *statistics) outputTsTvByCount(prefix string) error {
 	return nil
 }
 
-// cppRatio formats num/den exactly as a default-configured C++ ostream prints
-// the resulting double, so vcftools' Ts/Tv columns are reproduced byte-for-byte:
-//   - 0.0/0.0 prints "-nan" (the IEEE-754 quiet NaN with sign bit set that
-//     glibc emits for 0.0/0.0);
-//   - a positive value over zero prints "inf", a negative one "-inf";
-//   - finite values use C++ defaultfloat with precision 6 (e.g. "0.5", "1").
-func cppRatio(num, den float64) string {
-	if den == 0 {
-		switch {
-		case num == 0:
-			return "-nan"
-		case num > 0:
-			return "inf"
-		default:
-			return "-inf"
-		}
-	}
-	return formatFreq(num / den)
-}
+// cppRatio preserves the hardware NaN sign for empty bins.
+func cppRatio(num, den float64) string { return formatCppDefault(num / den) }
 
-// outputTsTvByQual writes transition/transversion counts and ratios bucketed by
-// QUAL-score thresholds (.TsTv.qual). The thresholds are the sorted distinct
-// QUAL values that appeared among biallelic SNPs. For each threshold q the
-// "_LT_" columns count SNPs with qual < q and the "_GT_" columns count SNPs with
-// qual >= q (both cumulative). Ts/Tv ratio columns are 0.0000 when the Tv count
-// is zero.
+// outputTsTvByQual counts SNPs strictly below and above each quality.
 func (s *statistics) outputTsTvByQual(prefix string) error {
 	f, err := iohelper.OpenWriter(prefix + ".TsTv.qual")
 	if err != nil {
@@ -1783,45 +1766,33 @@ func (s *statistics) outputTsTvByQual(prefix string) error {
 
 	fmt.Fprintln(f, "QUAL_THRESHOLD\tN_Ts_LT_QUAL_THRESHOLD\tN_Tv_LT_QUAL_THRESHOLD\tTs/Tv_LT_QUAL_THRESHOLD\tN_Ts_GT_QUAL_THRESHOLD\tN_Tv_GT_QUAL_THRESHOLD\tTs/Tv_GT_QUAL_THRESHOLD")
 
-	// Collect distinct sorted thresholds.
-	seen := make(map[float64]bool)
+	type counts struct{ ts, tv int }
+	bins := make(map[float64]counts)
 	var thresholds []float64
+	var below, above counts
 	for _, st := range s.tsTvByQual {
-		if !seen[st.qual] {
-			seen[st.qual] = true
+		b, ok := bins[st.qual]
+		if !ok {
 			thresholds = append(thresholds, st.qual)
 		}
+		if st.isTs {
+			b.ts++
+			above.ts++
+		} else {
+			b.tv++
+			above.tv++
+		}
+		bins[st.qual] = b
 	}
 	sort.Float64s(thresholds)
-
-	ratio := func(ts, tv int) float64 {
-		if tv == 0 {
-			return 0.0
-		}
-		return float64(ts) / float64(tv)
-	}
-
 	for _, q := range thresholds {
-		var tsLT, tvLT, tsGT, tvGT int
-		for _, st := range s.tsTvByQual {
-			if st.qual < q {
-				if st.isTs {
-					tsLT++
-				} else {
-					tvLT++
-				}
-			} else {
-				if st.isTs {
-					tsGT++
-				} else {
-					tvGT++
-				}
-			}
-		}
-		fmt.Fprintf(f, "%.4f\t%d\t%d\t%.4f\t%d\t%d\t%.4f\n",
-			q, tsLT, tvLT, ratio(tsLT, tvLT), tsGT, tvGT, ratio(tsGT, tvGT))
+		b := bins[q]
+		above.ts -= b.ts
+		above.tv -= b.tv
+		fmt.Fprintf(f, "%s\t%d\t%d\t%s\t%d\t%d\t%s\n", formatCppDefault(q), below.ts, below.tv, cppRatio(float64(below.ts), float64(below.tv)), above.ts, above.tv, cppRatio(float64(above.ts), float64(above.tv)))
+		below.ts += b.ts
+		below.tv += b.tv
 	}
-
 	return nil
 }
 
@@ -1963,7 +1934,7 @@ func (s *statistics) outputGenoDepth(prefix string) error {
 }
 
 // outputIndelHist writes a histogram of indel lengths (.indel.hist):
-// LENGTH (negative = deletion, positive = insertion), N_INDELS, PRCT.
+// LENGTH (negative = deletion, positive = insertion), COUNT, PRCT.
 func (s *statistics) outputIndelHist(prefix string) error {
 	f, err := iohelper.OpenWriter(prefix + ".indel.hist")
 	if err != nil {
@@ -1971,7 +1942,7 @@ func (s *statistics) outputIndelHist(prefix string) error {
 	}
 	defer f.Close()
 
-	fmt.Fprintln(f, "LENGTH\tN_INDELS\tPRCT")
+	fmt.Fprintln(f, "LENGTH\tCOUNT\tPRCT")
 
 	var lengths []int
 	for l := range s.indelLenHist {
@@ -1985,7 +1956,7 @@ func (s *statistics) outputIndelHist(prefix string) error {
 		if s.indelLenTotal > 0 {
 			pct = 100 * float64(n) / float64(s.indelLenTotal)
 		}
-		fmt.Fprintf(f, "%d\t%d\t%.4f\n", l, n, pct)
+		fmt.Fprintf(f, "%d\t%d\t%s\n", l, n, formatCppDefault(pct))
 	}
 	return nil
 }
@@ -2024,7 +1995,7 @@ func (s *statistics) outputTajimaD(prefix string, binSize int) error {
 	bins := make(map[binKey]*binAcc)
 
 	for _, site := range s.tajimaDSites {
-		start := ((site.pos - 1) / binSize) * binSize
+		start := (site.pos / binSize) * binSize
 		key := binKey{site.chrom, start}
 		acc := bins[key]
 		if acc == nil {
@@ -2048,7 +2019,7 @@ func (s *statistics) outputTajimaD(prefix string, binSize int) error {
 		acc := bins[key]
 		d, ok := tajimasD(acc.piSum, acc.nSNPs, modalKey(acc.nChrMC))
 		if ok {
-			fmt.Fprintf(f, "%s\t%d\t%d\t%.5f\n", key.chrom, key.start, acc.nSNPs, d)
+			fmt.Fprintf(f, "%s\t%d\t%d\t%s\n", key.chrom, key.start, acc.nSNPs, formatCppDefault(d))
 		} else {
 			fmt.Fprintf(f, "%s\t%d\t%d\tnan\n", key.chrom, key.start, acc.nSNPs)
 		}

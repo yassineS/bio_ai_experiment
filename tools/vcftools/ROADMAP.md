@@ -28,7 +28,7 @@ is retained for history only.)
   `--missing-site`, `--missing-indv`, `--hardy`, `--het`, `--singletons`,
   `--site-pi`, `--window-pi`(+`--window-pi-step`), `--TajimaD`,
   `--TsTv-summary`, `--TsTv`, `--TsTv-by-count`, `--TsTv-by-qual`
-  (→ `.TsTv.qual`: Ts/Tv counts and ratios cumulative below and at-or-above
+  (→ `.TsTv.qual`: Ts/Tv counts and ratios strictly below and strictly above
   each distinct QUAL threshold), `--hist-indel-len`,
   `--FILTER-summary`, `--SNPdensity`
 - Population structure: `--weir-fst-pop` (Weir & Cockerham 1984 per-site Fst → `.weir.fst`),

@@ -395,12 +395,9 @@ chr1	60	.	A	T	.	PASS	.	GT	0/1
 		t.Fatalf(".TsTv.qual has %d lines, want 4:\n%s", len(lines), string(b))
 	}
 	want := []string{
-		// q=10: LT none; GT = 3 Ts, 1 Tv -> 3/1 = 3.0000
-		"10.0000\t0\t0\t0.0000\t3\t1\t3.0000",
-		// q=20: LT = 1 Ts, 0 Tv; GT = 2 Ts, 1 Tv -> 2/1 = 2.0000
-		"20.0000\t1\t0\t0.0000\t2\t1\t2.0000",
-		// q=30: LT = 2 Ts, 1 Tv -> 2/1 = 2.0000; GT = 1 Ts, 0 Tv -> 0.0000
-		"30.0000\t2\t1\t2.0000\t1\t0\t0.0000",
+		"10\t0\t0\t" + platformNaNToken() + "\t2\t1\t2",
+		"20\t1\t0\tinf\t1\t0\tinf",
+		"30\t2\t1\t2\t0\t0\t" + platformNaNToken(),
 	}
 	for i, w := range want {
 		if lines[i+1] != w {
@@ -596,5 +593,25 @@ func TestIntegration_IndelHistGenoDepthTajimaD(t *testing.T) {
 	}
 	if !strings.Contains(string(td), "chr1\t0\t3\t") {
 		t.Errorf(".Tajima.D should have a chr1 window with 3 SNPs; got:\n%s", string(td))
+	}
+}
+
+func TestThinUsesLastRetainedPositionPerChromosome(t *testing.T) {
+	const input = `##fileformat=VCFv4.2
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	s1
+chr1	10	.	A	G	40	PASS	.	GT	0/1
+chr1	19	.	A	G	40	PASS	.	GT	0/1
+chr1	20	.	A	G	10	PASS	.	GT	0/1
+chr1	21	.	A	G	40	PASS	.	GT	0/1
+chr1	31	.	A	G	40	PASS	.	GT	0/1
+chr2	1	.	A	G	40	PASS	.	GT	0/1
+`
+	prefix := filepath.Join(t.TempDir(), "thin")
+	if err := Run(strings.NewReader(input), &Params{OutPrefix: prefix, Thin: 10, MinQ: 20, KeptSites: true}); err != nil {
+		t.Fatal(err)
+	}
+	got := readFileLines(t, prefix+".kept.sites")
+	if len(got) != 5 || strings.Join(got[1:], ",") != "chr1\t10,chr1\t21,chr1\t31,chr2\t1" {
+		t.Fatalf("retained sites %q", got)
 	}
 }
