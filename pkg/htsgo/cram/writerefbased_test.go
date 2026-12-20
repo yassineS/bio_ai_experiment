@@ -64,6 +64,47 @@ func TestReferenceBasedEncoding(t *testing.T) {
 			refBuf.Len(), freeBuf.Len())
 	}
 
+	// The slice covers chr1:50-244 including the inter-read gaps.
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want [16]byte
+	}{
+		{"external", refBuf.Bytes(), referenceMD5(ref[49:244])},
+		{"reference-free", freeBuf.Bytes(), [16]byte{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader, err := NewReader(bytes.NewReader(tc.data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			if _, err := reader.ReadSAMHeader(); err != nil {
+				t.Fatal(err)
+			}
+			c, err := reader.Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			slices, err := c.ParseSlices()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := slices[0].Header.ReferenceMD5; got != tc.want {
+				t.Errorf("slice reference digest %x, want %x", got, tc.want)
+			}
+		})
+	}
+	wrong, err := NewRecordReader(bytes.NewReader(refBuf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wrong.Close()
+	wrong.SetReference(&stubReference{name: "chr1", seq: strings.Repeat("T", len(ref))})
+	if _, err := wrong.Read(); err == nil || !strings.Contains(err.Error(), "MD5 mismatch") {
+		t.Fatalf("wrong reference: %v", err)
+	}
+
 	// Decode the reference-based CRAM, feeding the same reference.
 	rr, err := NewRecordReader(bytes.NewReader(refBuf.Bytes()))
 	if err != nil {

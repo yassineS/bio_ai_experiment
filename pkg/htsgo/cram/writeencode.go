@@ -98,7 +98,20 @@ func encodeContainer(version Version, binning QualityBinning, records []*sam.Rec
 	dataBlocks = append(dataBlocks, extBlocks...)
 
 	startPos, span := sliceSpan(records)
+	// Hash only the bases identified by the slice header. The window
+	// already contains the gaps between alignments. A reference-free
+	// or multi-reference slice has no single reference span to verify.
+	var digest [16]byte
+	if enc.usedReference && refID >= 0 && span > 0 {
+		off := int64(startPos) - 1 - int64(refWindowStart)
+		end := off + int64(span)
+		if off < 0 || end > int64(len(refWindow)) {
+			return nil, fmt.Errorf("cram: reference window does not cover slice at %d spanning %d bases", startPos, span)
+		}
+		digest = referenceMD5(refWindow[off:end])
+	}
 	sliceHeader := encodeSliceHeader(version, sliceHeaderFields{
+		referenceMD5:   digest,
 		refSeqID:       refID,
 		alignmentStart: startPos,
 		alignmentSpan:  span,
@@ -214,6 +227,7 @@ func sliceSpan(records []*sam.Record) (start, span int32) {
 // sliceHeaderFields collects the values a slice header carries so
 // encodeSliceHeader can serialise them.
 type sliceHeaderFields struct {
+	referenceMD5   [16]byte
 	refSeqID       int32
 	alignmentStart int32
 	alignmentSpan  int32
@@ -232,7 +246,7 @@ type sliceHeaderFields struct {
 // encodeSliceHeader serialises a CRAM slice-header block payload: the
 // reference scope, the record count and counter, the data-block count
 // and content-id list, the embedded-reference id (-1, none) and a
-// 16-byte zero reference MD5. It is the writer-side inverse of
+// 16-byte reference MD5. It is the writer-side inverse of
 // parseSliceHeader.
 //
 // For CRAM v2/v3 every field is ITF-8 / LTF-8. For CRAM v4.0 the ref_seq_id
@@ -278,7 +292,7 @@ func encodeSliceHeader(version Version, f sliceHeaderFields) []byte {
 	}
 	// A reference-free slice records an all-zero reference MD5; the
 	// decoder only checks the MD5 when a reference source is attached.
-	b = append(b, make([]byte, 16)...)
+	b = append(b, f.referenceMD5[:]...)
 	return b
 }
 
