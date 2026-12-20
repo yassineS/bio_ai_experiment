@@ -18,6 +18,23 @@ func init() {
 		Register(e)
 	}
 
+	Register(mkSam("reheader", "reheader_help", InputNone, ByteExact, "--help"))
+	Register(mkSam("reheader", "reheader_short_help", InputNone, ByteExact, "-h"))
+	usage := mkSam("reheader", "reheader_usage", InputNone, ByteExact, "-?")
+	usage.ExpectedExit = 1
+	Register(usage)
+	// Change a field retained by the decoded comparison, which strips @PG and @CO.
+	const editSample = "sed 's/SM:sample1/SM:sample2/'"
+	Register(mkSam("reheader", "reheader_command", InputBAM, BAMDecoded, "--no-PG", "--command", editSample, "{bam}"))
+	Register(mkSam("reheader", "reheader_bam_header", InputBAM, BAMDecoded, "-P", "{bam_namesorted}", "{bam}"))
+	Register(mkSam("reheader", "reheader_cram", InputCRAM, BAMDecoded, "-c", editSample, "{cram}"))
+	for _, tc := range []struct{ name, option string }{{"short", "-i"}, {"long", "--in-place"}} {
+		e := mkSam("reheader", "reheader_in_place_"+tc.name, InputCRAM, BAMDecoded, tc.option, "-P", "-c", editSample, "{out}.cram")
+		e.CopyToOut = map[string]string{"cram": ".cram"}
+		e.OutputFiles = []string{".cram"}
+		Register(e)
+	}
+
 	Register(mkSam("quickcheck", "quickcheck_batch", InputBAM, ByteExact, "-vvv", "{sam}", "{bam}", "{cram}"))
 	Register(mkSam("quickcheck", "quickcheck_unmapped", InputFASTQ, ByteExact, "-q", "-v", "-u", "{fastq}", "{fasta}"))
 

@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/cliflag"
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/cram"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/iohelper"
 	"github.com/yassineS/bio_ai_experiment/tools/samtools/pkg/samtools"
 )
@@ -340,99 +342,61 @@ func runCat(args []string) int {
 
 // ----- reheader ---------------------------------------------------------
 
-const reheaderUsage = `samtools reheader - replace BAM header.
-
-Usage:
-  samtools reheader [options] <new-header.sam> <in.bam>
-  samtools reheader [options] -i <in.bam>
+const reheaderUsage = `Usage: samtools reheader [-P] in.header.sam in.bam > out.bam
+   or  samtools reheader [-P] -i in.header.sam file.cram
+   or  samtools reheader -c CMD in.bam
+   or  samtools reheader -c CMD in.cram
 
 Options:
-  -i           In-place rewrite (atomic rename).
-  -c CMD       Filter the existing header through "sh -c CMD" instead of
-               replacing wholesale.
-  -o PATH      Output path (default stdout when not -i).
-      --no-PG  Accepted; v1 never injects @PG.
-  -h, --help   Show this help.
-      --version
-               Show version.
+    -P, --no-PG         Do not generate a @PG header line.
+    -i, --in-place      Modify the CRAM file directly, if possible.
+                        (Defaults to outputting to stdout.)
+    -c, --command CMD   Pass the header in SAM format to external program CMD.
 `
 
 func runReheader(args []string) int {
 	fs := flag.NewFlagSet("samtools reheader", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var (
-		inPlace  bool
-		cmd      string
-		outPath  string
-		noPG     bool
-		showHelp bool
-		showVer  bool
-	)
-	fs.BoolVar(&inPlace, "i", false, "")
-	fs.StringVar(&cmd, "c", "", "")
-	fs.StringVar(&outPath, "o", "", "")
-	// Upstream reheader (bam_reheader.c getopt "hiPc:") spells no-PG as the
-	// short flag -P; register it alongside our long --no-PG so bundled
-	// clusters (e.g. -iP) parse.
-	cliflag.BoolVar(fs, &noPG, "P", "no-PG", false, "")
-	fs.BoolVar(&showHelp, "h", false, "")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-
-	if err := cliflag.Parse(fs, args); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprint(os.Stderr, reheaderUsage)
-		return 2
+	opts := samtools.ReheaderOptions{CommandLine: strings.Join(append([]string{os.Args[0], "reheader"}, args...), " "), Version: version}
+	var help, ver, commandSet bool
+	cliflag.BoolVar(fs, &opts.InPlace, "i", "in-place", false, "")
+	cliflag.BoolVar(fs, &opts.NoPG, "P", "no-PG", false, "")
+	cliflag.BoolVar(fs, &help, "h", "help", false, "")
+	fs.BoolVar(&ver, "version", false, "")
+	for _, name := range []string{"c", "command"} {
+		fs.Func(name, "filter the SAM header", func(value string) error { commandSet = true; opts.Command = value; return nil })
 	}
-	if showHelp {
+	if err := cliflag.Parse(fs, args); err != nil {
+		diagnostic := reportDiagnostic(err)
+		if diagnostic == "" {
+			diagnostic = err.Error()
+		}
+		fmt.Fprintln(os.Stderr, diagnostic)
+		fmt.Fprintln(os.Stderr, "Invalid option '?'")
+		fmt.Fprint(os.Stderr, reheaderUsage)
+		return 1
+	}
+	if help {
 		fmt.Print(reheaderUsage)
 		return 0
 	}
-	if showVer {
+	if ver {
 		fmt.Println(version)
 		return 0
 	}
-
-	positional := fs.Args()
-	opts := samtools.ReheaderOptions{Command: cmd, InPlace: inPlace, NoPG: noPG}
-	var bamPath string
 	switch {
-	case cmd != "" && len(positional) == 1:
-		bamPath = positional[0]
-	case cmd != "" && inPlace && len(positional) == 1:
-		bamPath = positional[0]
-	case len(positional) == 2:
-		opts.HeaderPath = positional[0]
-		bamPath = positional[1]
-	case inPlace && len(positional) == 2:
-		opts.HeaderPath = positional[0]
-		bamPath = positional[1]
+	case commandSet && fs.NArg() == 1:
+	case !commandSet && fs.NArg() == 2:
+		opts.HeaderPath = fs.Arg(0)
 	default:
 		fmt.Fprint(os.Stderr, reheaderUsage)
-		return 2
+		return 1
 	}
-
-	if inPlace {
-		if err := samtools.ReheaderFile(bamPath, "", opts); err != nil {
-			fmt.Fprintf(os.Stderr, "samtools reheader: %v\n", err)
-			return 1
+	if err := samtools.ReheaderFile(fs.Arg(fs.NArg()-1), "-", opts); err != nil {
+		fmt.Fprintf(os.Stderr, "samtools reheader: %v\n", err)
+		if errors.Is(err, cram.ErrHeaderTooLarge) {
+			return 2
 		}
-		return 0
-	}
-	out, err := openOut(outPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools reheader: %v\n", err)
-		return 1
-	}
-	defer out.Close()
-	in, err := os.Open(bamPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools reheader: %v\n", err)
-		return 1
-	}
-	defer in.Close()
-	if err := samtools.Reheader(in, out, opts); err != nil {
-		fmt.Fprintf(os.Stderr, "samtools reheader: %v\n", err)
 		return 1
 	}
 	return 0

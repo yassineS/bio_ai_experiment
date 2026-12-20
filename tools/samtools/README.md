@@ -54,6 +54,8 @@ samtools head      [options] [in.sam|in.bam|in.cram]
 samtools samples   [options] <input> [...]
 samtools fasta     [options] <in.sam|in.bam|in.cram>
 samtools bedcov    [options] <bed> <in1.bam|in1.cram> [...]
+samtools reheader  [-P] [-i] <header.sam> <in.bam|in.cram>
+samtools reheader  [-P] [-i] -c CMD <in.bam|in.cram>
 samtools reset     [options] <in.sam|in.bam|in.cram>
 samtools checksum  [options] <input> [...]
 samtools ampliconclip -b intervals.bed [options] <input>
@@ -64,6 +66,19 @@ samtools version
 
 `in.bam`, `in.sam` and `in.sam.gz`/`in.bam` (BGZF-wrapped) are all auto-
 detected; pass `-` to read from stdin.
+
+### `samtools reheader`
+
+Replace a BAM or CRAM header from a SAM, BAM or CRAM file, or use
+`-c/--command` to filter the current SAM header through a shell command.
+The output goes to stdout. Use `-P/--no-PG` to suppress the new program
+record. With `-i/--in-place`, only the CRAM header container changes.
+An oversized header leaves the file untouched and returns status 2.
+
+Record bodies retain numeric reference and read group IDs. Renaming a
+contig preserves its slot. The port accepts additional references but
+rejects a shorter dictionary because it could leave invalid record IDs.
+Upstream permits shrinking the dictionary without inspecting the records.
 
 ### `samtools collate`
 

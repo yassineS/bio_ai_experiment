@@ -1686,12 +1686,12 @@ func TestParity_Reheader_T02_RecordsPreserved(t *testing.T) {
 	}
 }
 
-// reheader.t03 — diverging @SQ table size is rejected.
-func TestParity_Reheader_T03_RefTableMismatchRejected(t *testing.T) {
+// reheader.t03 — shrinking @SQ table is rejected.
+func TestParity_Reheader_T03_ShortRefTableRejected(t *testing.T) {
 	bamBytes := localSAMToBAM(t, "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\nr1\t0\tchr1\t100\t60\t5M\t*\t0\t0\tACGTA\tIIIII\n")
 	var out bytes.Buffer
 	err := Reheader(bytes.NewReader(bamBytes), &out, ReheaderOptions{
-		HeaderText: "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chr2\tLN:2000\n",
+		HeaderText: "@HD\tVN:1.6\n",
 	})
 	if err == nil {
 		t.Errorf("expected error on @SQ table size mismatch")

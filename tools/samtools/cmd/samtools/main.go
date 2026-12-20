@@ -53,7 +53,7 @@ Subcommands:
   faidx         Index or extract regions from a FASTA file.
   fqidx         Index or extract regions from a FASTQ file.
   cat           Concatenate BAMs without re-sorting.
-  reheader      Replace the header of a BAM in place.
+  reheader      Replace a BAM or CRAM header.
   addreplacerg  Add or replace @RG line and per-record RG tag.
   fixmate       Fill in mate-read fields on a name-sorted BAM.
   merge         Merge sorted BAMs.

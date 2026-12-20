@@ -34,6 +34,8 @@ func stdout(tool, name, sub string, need InputKind, args ...string) CellSpec {
 // samtoolsCells covers the samtools subcommand surface (BAM/CRAM, ref for CRAM).
 func samtoolsCells() []CellSpec {
 	const t = "samtools"
+	// Keep the edit observable even when the digest drops @CO provenance.
+	const editHeader = `cat; printf '@RG\tID:realbench-reheader\n@CO\trealbench\n'`
 	return []CellSpec{
 		// view: the main decode/filter/convert surface.
 		stdout(t, "samtools_view_sam", "view", NeedBAM, "view", phBAM),
@@ -131,6 +133,10 @@ func samtoolsCells() []CellSpec {
 		// addreplacerg / reheader / cat / merge / split — alignment-rewriting.
 		{Tool: t, Name: "samtools_addreplacerg", Subcommand: "addreplacerg", Need: NeedBAM, Post: PostViewSAM,
 			OurArgs: []string{"addreplacerg", "-r", "ID:rb\tSM:sample", "-o", phOut, phBAM}, WriteOut: ".bam"},
+		{Tool: t, Name: "samtools_reheader_bam", Subcommand: "reheader -c (bam)", Need: NeedBAM, Post: PostViewSAM, StdoutView: true,
+			OurArgs: []string{"reheader", "-P", "-c", editHeader, phBAM}},
+		{Tool: t, Name: "samtools_reheader_cram", Subcommand: "reheader --command (cram)", Need: NeedCRAM | NeedRef, Post: PostViewSAM, StdoutView: true, NeedsCRAMEnv: true,
+			OurArgs: []string{"reheader", "--no-PG", "--command", editHeader, phCRAM}},
 		{Tool: t, Name: "samtools_cat", Subcommand: "cat", Need: NeedBAM, Post: PostViewSAM,
 			OurArgs: []string{"cat", "-o", phOut, phBAM}, WriteOut: ".bam"},
 		{Tool: t, Name: "samtools_merge", Subcommand: "merge", Need: NeedBAM, Post: PostViewSAM,
