@@ -1783,3 +1783,12 @@ unrelated contig. The Go implementation resolves names separately for each
 input. The regression in `tools/samtools/pkg/samtools/bedcov_index_test.go`
 checks that reads on `d` contribute zero to an interval on `c` even when
 both contigs occupy the first slot in different dictionaries.
+
+## samtools reference loses genomic offsets after CIGAR skips
+
+In samtools 1.25, `reference.c` skips a CIGAR `N` while looking for the
+next MD operation without advancing the reference position. For a read
+`ACGT` at position 1 with `2M5N2M` and `MD:Z:4`, the upstream sequence
+starts with `ACGT`. The final two bases align at positions 8 and 9.
+The port emits `ACNNNNNGT` for the first nine positions, as checked by
+`TestReferenceSkippedBases`.

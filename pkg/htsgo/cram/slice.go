@@ -73,8 +73,24 @@ func ParseDataContainer(c *Container) (*DataContainer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cram: container %d compression header: %w", c.Index, err)
 	}
-	dc := &DataContainer{Compression: ch}
+	slices, err := c.ParseSlices()
+	if err != nil {
+		return nil, err
+	}
+	return &DataContainer{Compression: ch, Slices: slices}, nil
+}
 
+// ParseSlices parses a data container's slice headers and groups the slice
+// data blocks. It leaves alignment compression metadata and data untouched.
+func (c *Container) ParseSlices() ([]*Slice, error) {
+	if len(c.Blocks) == 0 || c.Blocks[0].ContentType != ContentCompressionHeader {
+		return nil, fmt.Errorf("cram: container %d does not begin with a compression header", c.Index)
+	}
+	major := c.Major
+	if major == 0 {
+		major = 3
+	}
+	var slices []*Slice
 	// Walk the blocks after the compression header. They alternate: a
 	// slice-header block (content type MAPPED_SLICE) followed by that
 	// slice's NumBlocks data blocks.
@@ -87,17 +103,17 @@ func ParseDataContainer(c *Container) (*DataContainer, error) {
 		}
 		hdrPayload, err := hdrBlk.Decompress()
 		if err != nil {
-			return nil, fmt.Errorf("cram: container %d slice %d header: %w", c.Index, len(dc.Slices), err)
+			return nil, fmt.Errorf("cram: container %d slice %d header: %w", c.Index, len(slices), err)
 		}
 		sh, err := parseSliceHeader(hdrPayload, major)
 		if err != nil {
-			return nil, fmt.Errorf("cram: container %d slice %d header: %w", c.Index, len(dc.Slices), err)
+			return nil, fmt.Errorf("cram: container %d slice %d header: %w", c.Index, len(slices), err)
 		}
 		i++
 		sl := &Slice{Header: sh, external: make(map[int32]*Block), major: major}
 		if int(sh.NumBlocks) > len(c.Blocks)-i {
 			return nil, fmt.Errorf("cram: container %d slice %d declares %d data blocks but only %d remain",
-				c.Index, len(dc.Slices), sh.NumBlocks, len(c.Blocks)-i)
+				c.Index, len(slices), sh.NumBlocks, len(c.Blocks)-i)
 		}
 		for j := int32(0); j < sh.NumBlocks; j++ {
 			b := &c.Blocks[i]
@@ -109,12 +125,12 @@ func ParseDataContainer(c *Container) (*DataContainer, error) {
 				sl.external[b.ContentID] = b
 			default:
 				return nil, fmt.Errorf("cram: container %d slice %d data block %d has unexpected content type %s",
-					c.Index, len(dc.Slices), j, b.ContentType)
+					c.Index, len(slices), j, b.ContentType)
 			}
 		}
-		dc.Slices = append(dc.Slices, sl)
+		slices = append(slices, sl)
 	}
-	return dc, nil
+	return slices, nil
 }
 
 // newSeriesSource decompresses the slice's CORE block and every external

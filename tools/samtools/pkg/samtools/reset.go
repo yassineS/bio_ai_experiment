@@ -25,12 +25,8 @@ func Reset(path string, o ResetOptions) error {
 	}
 	defer r.Close()
 	if o.Reference == "" {
-		if cr, ok := r.(interface{ SetReferenceFASTA(string) error }); ok {
-			if ref := localHeaderReference(r.Header()); ref != "" {
-				if err := cr.SetReferenceFASTA(ref); err != nil {
-					return err
-				}
-			}
+		if err := attachLocalReference(r); err != nil {
+			return err
 		}
 	}
 	hdr := &sam.Header{Lines: []sam.HeaderLine{{Tag: "HD", Fields: []sam.HeaderField{{Tag: "VN", Value: "1.6"}}}}}

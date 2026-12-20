@@ -31,6 +31,14 @@ package matrix
 // Skip: subsample -s (RNG differs).
 
 func init() {
+	Register(mkSam("depad", "depad_bam", InputBAM, BAMDecoded, "--no-PG", "-1", "-T", "{fasta}", "{bam}"))
+	Register(mkSam("depad", "depad_text", InputBAM, ByteExact, "--no-PG", "-s", "--reference", "{fasta}", "{bam}"))
+	Register(mkSam("cram-size", "cram_size", InputCRAM, ByteExact, "{cram}"))
+	Register(mkSam("cram-size", "cram_size_detail", InputCRAM, ByteExact, "--verbose", "--encodings", "{cram}"))
+	Register(mkSam("reference", "reference_md", InputCRAM, ByteExact, "-q", "-@2", "{cram}"))
+	Register(mkSam("reference", "reference_region", InputCRAM, ByteExact, "--quiet", "--region", "chr1:10-850", "{cram}"))
+	Register(mkSam("collate", "collate_standard", InputBAM, BAMDecoded, "-O", "--no-PG", "-n", "4", "-@2", "{bam}"))
+	Register(mkSam("collate", "collate_text", InputCRAM, ByteExact, "-O", "--no-PG", "--output-fmt", "sam", "--reference", "{fasta}", "-n", "7", "{cram}"))
 	Register(mkSam("reset", "reset_plain", InputBAM, ByteExact, "--no-PG", "{bam}"))
 	Register(mkSam("reset", "reset_tags", InputCRAM, ByteExact, "--no-PG", "--reject-PG", "samtools", "--keep-tag", "RG,NM", "--dupflag", "-T", "{fasta}", "-@2", "{cram}"))
 	Register(mkSam("reset", "reset_bam", InputBAM, BAMDecoded, "--no-PG", "--no-RG", "-x", "BC", "-O", "bam", "--output-fmt-option", "level=1", "{bam}"))

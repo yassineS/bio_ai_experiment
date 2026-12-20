@@ -31,12 +31,8 @@ func Head(path string, out io.Writer, opts HeadOptions) error {
 	}
 	hdr := *r.Header()
 	if opts.Reference == "" && opts.Records != 0 {
-		if cr, ok := r.(interface{ SetReferenceFASTA(string) error }); ok {
-			if path := localHeaderReference(&hdr); path != "" {
-				if err := cr.SetReferenceFASTA(path); err != nil {
-					return err
-				}
-			}
+		if err := attachLocalReference(r); err != nil {
+			return err
 		}
 	}
 	if opts.Headers < uint64(len(hdr.Lines)) {
@@ -92,4 +88,13 @@ func localHeaderReference(h *sam.Header) string {
 		return ""
 	}
 	return path
+}
+
+func attachLocalReference(r alnio.Reader) error {
+	if cr, ok := r.(interface{ SetReferenceFASTA(string) error }); ok {
+		if ref := localHeaderReference(r.Header()); ref != "" {
+			return cr.SetReferenceFASTA(ref)
+		}
+	}
+	return nil
 }

@@ -2,10 +2,13 @@ package cram
 
 import (
 	"bufio"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
 )
 
 // Container is one fully-parsed CRAM container: its header and the
@@ -19,7 +22,7 @@ type Container struct {
 	// Blocks holds the container's blocks in file order. It is nil for
 	// the EOF marker container, whose Header.IsEOF is set.
 	Blocks []Block
-	// Index is the container's zero-based position in the file.
+	// Index is the container's zero-based position since opening or seeking.
 	Index int
 	// Major is the CRAM major version of the file the container came
 	// from. It is threaded into the slice-header parse because the
@@ -39,6 +42,7 @@ type Container struct {
 type Reader struct {
 	def     FileDefinition
 	r       *bufio.Reader
+	seeker  io.ReadSeeker
 	closer  io.Closer
 	count   int
 	done    bool
@@ -64,7 +68,8 @@ func NewReader(r io.Reader) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Reader{def: def, r: br}, nil
+	seeker, _ := r.(io.ReadSeeker)
+	return &Reader{def: def, r: br, seeker: seeker}, nil
 }
 
 // Open opens the named CRAM file and returns a Reader over it. The
@@ -98,6 +103,57 @@ func (rd *Reader) Close() error {
 
 // FileDefinition returns the parsed CRAM file definition.
 func (rd *Reader) FileDefinition() FileDefinition { return rd.def }
+
+// ReadSAMHeader reads the CRAM file's first container — the file-header
+// container — and parses the SAM text header it carries. Call it before
+// Next or SeekContainer. The header block payload is a 4-byte little-endian
+// text length followed by that many bytes of SAM header text.
+func (rd *Reader) ReadSAMHeader() (*sam.Header, error) {
+	c, err := rd.Next()
+	if err != nil {
+		return nil, wrapf(err, "reading the CRAM file-header container")
+	}
+	if len(c.Blocks) == 0 {
+		return nil, errFormat("the CRAM file-header container has no blocks")
+	}
+	first := &c.Blocks[0]
+	if first.ContentType != ContentFileHeader {
+		return nil, errFormat("the first CRAM block is %s, not a SAM file header", first.ContentType)
+	}
+	payload, err := first.Decompress()
+	if err != nil {
+		return nil, wrapf(err, "decompressing the SAM header block")
+	}
+	if len(payload) < 4 {
+		return nil, errFormat("SAM header block is %d bytes, too short for a 4-byte length prefix", len(payload))
+	}
+	textLen := binary.LittleEndian.Uint32(payload[:4])
+	if int(textLen) > len(payload)-4 {
+		return nil, errFormat("SAM header declares %d text bytes but only %d follow the prefix", textLen, len(payload)-4)
+	}
+	h, err := sam.ParseHeaderText(string(payload[4 : 4+int(textLen)]))
+	if err != nil {
+		return nil, wrapf(err, "parsing the embedded SAM header")
+	}
+	return h, nil
+}
+
+// SeekContainer positions the reader at an indexed container byte offset.
+// Its underlying stream must support seeking.
+func (rd *Reader) SeekContainer(offset int64) error {
+	if rd.seeker == nil {
+		return fmt.Errorf("cram: cannot seek a non-seekable stream")
+	}
+	if _, err := rd.seeker.Seek(offset, io.SeekStart); err != nil {
+		return wrapf(err, "seeking to container at offset %d", offset)
+	}
+	rd.r.Reset(rd.seeker)
+	rd.count = 0
+	rd.done = false
+	rd.sawEOF = false
+	rd.lastErr = nil
+	return nil
+}
 
 // Next reads and returns the next container from the stream, including
 // all of its blocks. It returns io.EOF once the file is exhausted: the

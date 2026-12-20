@@ -307,12 +307,8 @@ func Fasta(path string, o FastaOptions) (err error) {
 	}
 	defer r.Close()
 	if o.Reference == "" {
-		if cr, ok := r.(interface{ SetReferenceFASTA(string) error }); ok {
-			if ref := localHeaderReference(r.Header()); ref != "" {
-				if err := cr.SetReferenceFASTA(ref); err != nil {
-					return err
-				}
-			}
+		if err := attachLocalReference(r); err != nil {
+			return err
 		}
 	}
 	var d fastaDest

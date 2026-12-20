@@ -29,12 +29,16 @@ Subcommands:
   samples       List samples and check indexes and reference dictionaries.
   head          Display header lines and initial alignment records.
   view          Print, filter, or convert SAM/BAM records.
+  collate       Group reads by query name.
   sort          Sort alignments by coordinate, name, or tag.
   index         Build a BAI index for a coordinate-sorted BAM.
   flags         Convert SAM flag names and numbers.
   flagstat      Print flag statistics for a SAM/BAM file.
   bedcov        Summarize alignment depth in BED intervals.
+  reference     Reconstruct reference sequence from alignments or CRAM slices.
   reset         Restore primary reads to unaligned orientation.
+  cram-size     Summarize CRAM block sizes and compression methods.
+  depad         Convert padded alignments to unpadded coordinates.
   depth         Per-position depth across one or more BAMs.
   fasta         Convert alignments to FASTA.
   fastq         Convert SAM/BAM to FASTQ.
@@ -76,6 +80,8 @@ func main() {
 		os.Exit(runHead(os.Args[2:]))
 	case "view":
 		os.Exit(runView(os.Args[2:]))
+	case "collate":
+		os.Exit(runCollate(os.Args[2:]))
 	case "sort":
 		os.Exit(runSort(os.Args[2:]))
 	case "index":
@@ -90,8 +96,14 @@ func main() {
 		os.Exit(runFlagstat(os.Args[2:]))
 	case "bedcov":
 		os.Exit(runBedcov(os.Args[2:]))
+	case "reference":
+		os.Exit(runReference(os.Args[2:]))
 	case "reset":
 		os.Exit(runReset(os.Args[2:]))
+	case "cram-size":
+		os.Exit(runCRAMSize(os.Args[2:]))
+	case "depad":
+		os.Exit(runDepad(os.Args[2:]))
 	case "depth":
 		os.Exit(runDepth(os.Args[2:]))
 	case "fasta":

@@ -3121,10 +3121,9 @@ strong in-package unit tests. No full upstream-test-suite run yet.
 
 ### `samtools`
 
-**Open.** The Go CLI exposes 33 of the 40 functional commands listed by
+**Open.** The Go CLI exposes 37 of the 40 functional commands listed by
 `samtools 1.25 --help`, excluding help and version. The remaining commands are
-`ampliconclip`, `ampliconstats`, `checksum`, `collate`, `cram-size`, `depad`
-and `reference`.
+`ampliconclip`, `ampliconstats` and `checksum`.
 
 `TestSamtools125Inventory` tracks this upstream list separately from the
 Go command inventory. Command presence alone does not establish parity.

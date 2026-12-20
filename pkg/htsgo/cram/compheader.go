@@ -93,6 +93,12 @@ func (h *CompressionHeader) Encoding(key string) *Encoding {
 // entry count, both ITF-8 for CRAM v2/v3 and uint7 for v4. The major
 // argument threads the version through every integer read.
 func parseCompressionHeader(p []byte, major uint8) (*CompressionHeader, error) {
+	return parseCompressionHeaderWithTags(p, major, nil)
+}
+
+// The optional visitor sees tag entries in wire order, before the Tags
+// map loses the ordering needed to report shared content IDs.
+func parseCompressionHeaderWithTags(p []byte, major uint8, visit func(tagKey, *Encoding)) (*CompressionHeader, error) {
 	h := &CompressionHeader{
 		DataSeries: make(map[dataSeriesKey]*Encoding),
 		Tags:       make(map[tagKey]*Encoding),
@@ -107,7 +113,7 @@ func parseCompressionHeader(p []byte, major uint8) (*CompressionHeader, error) {
 	if off, err = parseDataSeriesMap(r, p, off, h.DataSeries); err != nil {
 		return nil, err
 	}
-	if _, err = parseTagEncodingMap(r, p, off, h.Tags); err != nil {
+	if _, err = parseTagEncodingMap(r, p, off, h.Tags, visit); err != nil {
 		return nil, err
 	}
 	return h, nil
@@ -249,7 +255,7 @@ func parseDataSeriesMap(r intReader, p []byte, off int, out map[dataSeriesKey]*E
 // Each entry's key is a varint (ITF-8 for v2/v3, uint7 for v4) whose
 // three low bytes are the tag's two-character name and one-character
 // value type; the key is followed by one parsed Encoding.
-func parseTagEncodingMap(r intReader, p []byte, off int, out map[tagKey]*Encoding) (int, error) {
+func parseTagEncodingMap(r intReader, p []byte, off int, out map[tagKey]*Encoding, visit func(tagKey, *Encoding)) (int, error) {
 	entryOff, mapEnd, count, err := mapFrame(r, p, off, "tag-encoding")
 	if err != nil {
 		return off, err
@@ -269,6 +275,9 @@ func parseTagEncodingMap(r intReader, p []byte, off int, out map[tagKey]*Encodin
 		}
 		cur = next
 		out[key] = enc
+		if visit != nil {
+			visit(key, enc)
+		}
 	}
 	if cur > mapEnd {
 		return off, fmt.Errorf("cram: tag-encoding map entries overran their declared size")

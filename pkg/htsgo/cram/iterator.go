@@ -1,7 +1,6 @@
 package cram
 
 import (
-	"encoding/binary"
 	"io"
 	"sync"
 
@@ -243,36 +242,10 @@ func (rr *RecordReader) UseRefPathFromEnv() bool {
 // container. The header is available immediately after NewRecordReader.
 func (rr *RecordReader) Header() *sam.Header { return rr.header }
 
-// readSAMHeader reads the CRAM file's first container — the file-header
-// container — and parses the SAM text header it carries. The header
-// block payload is a 4-byte little-endian text length followed by that
-// many bytes of SAM header text.
 func (rr *RecordReader) readSAMHeader() error {
-	c, err := rr.rd.Next()
+	h, err := rr.rd.ReadSAMHeader()
 	if err != nil {
-		return wrapf(err, "reading the CRAM file-header container")
-	}
-	if len(c.Blocks) == 0 {
-		return errFormat("the CRAM file-header container has no blocks")
-	}
-	first := &c.Blocks[0]
-	if first.ContentType != ContentFileHeader {
-		return errFormat("the first CRAM block is %s, not a SAM file header", first.ContentType)
-	}
-	payload, err := first.Decompress()
-	if err != nil {
-		return wrapf(err, "decompressing the SAM header block")
-	}
-	if len(payload) < 4 {
-		return errFormat("SAM header block is %d bytes, too short for a 4-byte length prefix", len(payload))
-	}
-	textLen := binary.LittleEndian.Uint32(payload[:4])
-	if int(textLen) > len(payload)-4 {
-		return errFormat("SAM header declares %d text bytes but only %d follow the prefix", textLen, len(payload)-4)
-	}
-	h, err := sam.ParseHeaderText(string(payload[4 : 4+int(textLen)]))
-	if err != nil {
-		return wrapf(err, "parsing the embedded SAM header")
+		return err
 	}
 	rr.header = h
 	rr.refNames = make([]string, len(h.Refs))

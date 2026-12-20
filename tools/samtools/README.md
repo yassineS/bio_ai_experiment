@@ -58,6 +58,33 @@ samtools version
 `in.bam`, `in.sam` and `in.sam.gz`/`in.bam` (BGZF-wrapped) are all auto-
 detected; pass `-` to read from stdin.
 
+### `samtools collate`
+
+Group alignments by read name with `samtools collate -O input.bam`.
+The default mode partitions reads into temporary BAM files. Use `-n` to
+set the number of files and `-T` for a temporary prefix. Fast mode (`-f`)
+keeps primary mate reads and uses a circular buffer sized by `-r`.
+
+### `samtools reference`
+
+Reconstruct FASTA from aligned sequences and MD tags. Use `-e` for
+embedded CRAM reference slices. An indexed `-r` query restricts output
+to a region, with `N` for uncovered positions. Use `-q` to suppress
+coverage summaries.
+
+### `samtools cram-size`
+
+Report CRAM block sizes and compression methods. Use `-v` to separate
+methods, `-e` to include each container's encodings, and `-o` to save
+the report.
+
+### `samtools depad`
+
+Convert padded alignments to ungapped coordinates. Use `-T padded.fa`
+to update dictionary lengths and translate mates on other contigs.
+Embedded reference records also work, but leave dictionary lengths
+unchanged. Output defaults to BAM on stdout. Use `-s` for SAM.
+
 ### `samtools head`
 
 Print a limited number of header lines and alignment records. Input defaults to
