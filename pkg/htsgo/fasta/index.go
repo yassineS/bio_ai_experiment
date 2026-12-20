@@ -44,6 +44,9 @@ type IndexEntry struct {
 	// LineWidth is the number of bytes per line (including the newline
 	// terminator).
 	LineWidth int64
+	// QualityOffset is the byte offset of the first quality character.
+	// LoadFASTQIndex populates it from the sixth index column.
+	QualityOffset int64
 }
 
 // Index is an in-memory map from contig name to its .fai entry, preserving
@@ -55,16 +58,29 @@ type Index struct {
 
 // LoadIndex reads a .fai file from disk.
 func LoadIndex(path string) (*Index, error) {
+	return loadIndex(path, false)
+}
+
+// LoadFASTQIndex reads a six-column FASTQ index, including quality offsets.
+func LoadFASTQIndex(path string) (*Index, error) {
+	return loadIndex(path, true)
+}
+
+func loadIndex(path string, fastq bool) (*Index, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return ReadIndex(f)
+	return readIndex(f, fastq)
 }
 
 // ReadIndex parses a .fai file from an io.Reader.
 func ReadIndex(r io.Reader) (*Index, error) {
+	return readIndex(r, false)
+}
+
+func readIndex(r io.Reader, fastq bool) (*Index, error) {
 	idx := &Index{byName: make(map[string]int)}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
@@ -98,13 +114,24 @@ func ReadIndex(r io.Reader) (*Index, error) {
 		if linebases <= 0 || linewidth < linebases {
 			return nil, fmt.Errorf("fasta: invalid line geometry on .fai line %d (lineblen=%d linelen=%d)", line, linebases, linewidth)
 		}
+		var qualOffset int64
+		if fastq {
+			if len(fields) < 6 {
+				return nil, fmt.Errorf("fasta: bad FASTQ .fai line %d: want 6 columns, got %d", line, len(fields))
+			}
+			qualOffset, err = strconv.ParseInt(fields[5], 10, 64)
+			if err != nil || qualOffset < 0 {
+				return nil, fmt.Errorf("fasta: invalid quality offset %q on .fai line %d", fields[5], line)
+			}
+		}
 		idx.byName[fields[0]] = len(idx.entries)
 		idx.entries = append(idx.entries, IndexEntry{
-			Name:      fields[0],
-			Length:    length,
-			Offset:    offset,
-			LineBases: linebases,
-			LineWidth: linewidth,
+			Name:          fields[0],
+			Length:        length,
+			Offset:        offset,
+			LineBases:     linebases,
+			LineWidth:     linewidth,
+			QualityOffset: qualOffset,
 		})
 	}
 	if err := sc.Err(); err != nil {

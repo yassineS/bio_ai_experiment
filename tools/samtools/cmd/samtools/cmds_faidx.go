@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/cliflag"
 	"github.com/yassineS/bio_ai_experiment/tools/samtools/pkg/samtools"
@@ -17,10 +19,7 @@ import (
 
 // faidxUsage / fqidxUsage reproduce `samtools {faidx,fqidx} --help` byte for
 // byte (including the "Option: " trailing space and the global-options
-// footer). -@/--threads is honoured: it parallelises the BGZF block inflate of
-// the full-stream index-build pass (matching upstream's input-side
-// fai_thread_pool). The footer's --output-fmt-option / --write-index lines
-// remain accepted-but-ignored parity stubs.
+// footer).
 const faidxUsage = `Usage: samtools faidx <file.fa|file.fa.gz> [<reg> [...]]
 Option: 
   -o, --output FILE        Write FASTA to file.
@@ -102,9 +101,9 @@ func runFaidxCore(args []string, format samtools.FaidxFormat, usage string) int 
 		showVer    bool
 		threads    int // -@: parallel BGZF index-build inflate (opt-in)
 	)
-	// -n carries the upstream default sentinel of -60 ("same as input data").
+	// Track presence separately so an explicit -n -60 is diagnosed.
 	cliflag.StringVar(fs, &output, "o", "output", "", "Write to file.")
-	cliflag.StringVar(fs, &lineLenStr, "n", "length", "-60", "Length of sequence line.")
+	cliflag.StringVar(fs, &lineLenStr, "n", "length", "", "Length of sequence line.")
 	cliflag.BoolVar(fs, &cont, "c", "continue", false, "Continue past missing regions.")
 	cliflag.StringVar(fs, &regionFile, "r", "region-file", "", "File of regions.")
 	cliflag.BoolVar(fs, &rev, "i", "reverse-complement", false, "Reverse complement.")
@@ -118,6 +117,18 @@ func runFaidxCore(args []string, format samtools.FaidxFormat, usage string) int 
 	fs.BoolVar(&showVer, "version", false, "")
 	cliflag.IntVar(fs, &threads, "@", "threads", 0, "Additional threads for BGZF index-build inflate.")
 
+	var writeIndex bool
+	fs.BoolVar(&writeIndex, "write-index", false, "Index extracted output.")
+	level := 4
+	fs.Func("output-fmt-option", "BGZF compression level (level=N)", func(s string) error {
+		k, v, _ := strings.Cut(s, "=")
+		n, err := strconv.Atoi(v)
+		if k != "level" || err != nil || n < 0 || n > 9 {
+			return fmt.Errorf("invalid output format option %q", s)
+		}
+		level = n
+		return nil
+	})
 	if err := cliflag.Parse(fs, args); err != nil {
 		fmt.Fprint(os.Stderr, usage)
 		return 1
@@ -143,6 +154,8 @@ func runFaidxCore(args []string, format samtools.FaidxFormat, usage string) int 
 
 	opts := samtools.DefaultFaidxOptions(format)
 	opts.Output = output
+	opts.WriteIndex = writeIndex
+	opts.Compression = level
 	opts.Continue = cont
 	opts.RegionFile = regionFile
 	opts.ReverseComplement = rev
@@ -152,7 +165,7 @@ func runFaidxCore(args []string, format samtools.FaidxFormat, usage string) int 
 
 	// Resolve -n. Default sentinel -60 means "same as input"; a user-supplied
 	// negative value warns and falls back to 60 (matching upstream).
-	if lineLenStr != "-60" {
+	if lineLenStr != "" {
 		v, perr := parseFaidxLineLen(lineLenStr)
 		if perr != nil {
 			fmt.Fprint(os.Stderr, usage)
@@ -174,15 +187,7 @@ func runFaidxCore(args []string, format samtools.FaidxFormat, usage string) int 
 	path := fs.Arg(0)
 	regions := fs.Args()[1:]
 
-	// Resolve the output sink. "-" or empty means stdout.
-	out, oerr := openOut(output)
-	if oerr != nil {
-		fmt.Fprintf(os.Stderr, "[faidx] Cannot open \"%s\" for writing.\n", output)
-		return 1
-	}
-	defer out.Close()
-
-	return samtools.Faidx(path, regions, opts, out, os.Stderr)
+	return samtools.Faidx(path, regions, opts, os.Stdout, os.Stderr)
 }
 
 // parseFaidxLineLen parses the -n value as a base-10 integer (strtol-style:

@@ -51,7 +51,7 @@ type FaidxOptions struct {
 	// Format selects FASTA (faidx) or FASTQ (fqidx) behaviour.
 	Format FaidxFormat
 	// Output is the destination FASTA/FASTQ path (-o/--output). Empty means
-	// stdout (the CLI wrapper supplies the io.Writer).
+	// the supplied stdout writer.
 	Output string
 	// LineLen is the wrap width (-n/--length). Negative means "same as input"
 	// (resolved to the contig's line length); 0 means a single unwrapped line.
@@ -73,15 +73,11 @@ type FaidxOptions struct {
 	FaiName string
 	// GziName overrides the .gzi index path (--gzi-idx).
 	GziName string
-	// Threads is upstream's -@/--threads worker count. When > 1 it drives
-	// block-parallel BGZF inflate of the full-stream index-build pass over a
-	// BGZF-compressed FASTA/FASTQ input (upstream attaches fai_thread_pool to
-	// the input on the index-build side). Region EXTRACTION uses random-access
-	// per-region seeks, not a stream, so it cannot benefit and stays serial;
-	// there is no compressed faidx output to parallelise. The .fai/.gzi bytes
-	// are identical for any worker count. Parallel decode is opt-in (0/1 stays
-	// single-threaded) because each worker adds block buffers to peak RSS —
-	// important for genome-scale references.
+	// WriteIndex creates indexes for an extracted output file.
+	WriteIndex bool
+	// Compression is the BGZF compression level for a compressed destination.
+	Compression int
+	// Threads controls parallel BGZF index reads and output compression.
 	Threads int
 }
 
@@ -90,6 +86,7 @@ type FaidxOptions struct {
 func DefaultFaidxOptions(format FaidxFormat) FaidxOptions {
 	return FaidxOptions{
 		Format:        format,
+		Compression:   4,
 		LineLen:       faidxDefaultLineLen,
 		PosStrandName: "",
 		NegStrandName: "/rc",
@@ -135,9 +132,16 @@ func ParseMarkStrand(opts *FaidxOptions, typ string) error {
 // to errOut. It returns the process exit status (0 on success). path is the
 // input FASTA/FASTQ. When regions is empty and no region file is set, Faidx
 // builds the index instead of extracting.
-func Faidx(path string, regions []string, opts FaidxOptions, out io.Writer, errOut io.Writer) int {
+func Faidx(path string, regions []string, opts FaidxOptions, out io.Writer, errOut io.Writer) (status int) {
 	// Index-build mode: exactly one positional (the FASTA) and no regions.
 	if len(regions) == 0 && opts.RegionFile == "" {
+		if opts.FaiName == "" {
+			opts.FaiName = opts.Output
+		}
+		if sameFaidxFile(path, opts.FaiName) || sameFaidxFile(path, opts.GziName) {
+			fmt.Fprintf(errOut, "[faidx] Same input/output : %s\n", path)
+			return 1
+		}
 		if err := FaidxBuild(path, opts); err != nil {
 			faiName := opts.FaiName
 			if faiName == "" {
@@ -177,18 +181,34 @@ func Faidx(path string, regions []string, opts FaidxOptions, out io.Writer, errO
 	var qualFetch func(name string, beg, end int64) ([]byte, error)
 	if opts.Format == FaidxFASTQ {
 		qa, qerr := openFaidxQual(path, opts)
-		if qerr == nil && qa != nil {
-			defer qa.Close()
-			qualFetch = qa.FetchQual
+		if qerr != nil {
+			fmt.Fprintf(errOut, "[faidx] Cannot load quality index: %v\n", qerr)
+			return 1
 		}
+		defer qa.Close()
+		qualFetch = qa.FetchQual
 	}
 
-	bw := bufio.NewWriter(out)
-	defer bw.Flush()
+	if sameFaidxFile(path, opts.Output) {
+		fmt.Fprintf(errOut, "[faidx] Same input/output : %s\n", path)
+		return 1
+	}
+	dst, err := openFaidxOutput(out, opts)
+	if err != nil {
+		fmt.Fprintf(errOut, "[faidx] Cannot open %q for writing: %v\n", opts.Output, err)
+		return 1
+	}
+	bw := bufio.NewWriter(dst)
+	defer func() {
+		if err := dst.finish(bw); err != nil {
+			fmt.Fprintf(errOut, "[faidx] Failed to write output: %v\n", err)
+			status = 1
+		}
+	}()
 
 	exit := 0
 	emit := func(region string) bool {
-		if !writeFaidxRegion(ra, bw, errOut, region, opts, qualFetch) {
+		if !writeFaidxRegion(ra, dst, bw, errOut, region, opts, qualFetch) {
 			if !opts.Continue {
 				exit = 1
 				return false
@@ -234,21 +254,30 @@ func faidxRegionsFromFile(path string, emit func(string) bool, errOut io.Writer)
 	return true
 }
 
-// openFaidxRandomAccess opens path for random access. With no index override
-// it defers to OpenRandomAccess (which finds the sibling .fai/.gzi). When a
-// plain FASTA carries an explicit --fai-idx, the named index is loaded and
-// paired with the input directly.
+// openFaidxRandomAccess opens the selected FASTA indexes for random access.
+// A BGZF input with a missing block index is reindexed at the selected paths
+// for both indexes, matching fai_load3's FAI_CREATE behavior.
 func openFaidxRandomAccess(path string, opts FaidxOptions) (*fasta.RandomAccess, error) {
-	if opts.FaiName == "" {
-		return fasta.OpenRandomAccess(path)
-	}
 	bgzipped, err := isBGZFPath(path)
 	if err != nil {
 		return nil, err
 	}
 	if bgzipped {
-		// The partial-decompression backend expects the sidecars in their
-		// default locations; defer to OpenRandomAccess for bgzipped input.
+		faiName, gziName := opts.FaiName, opts.GziName
+		if faiName == "" {
+			faiName = path + ".fai"
+		}
+		if gziName == "" {
+			gziName = path + ".gzi"
+		}
+		if _, err := os.Stat(gziName); os.IsNotExist(err) {
+			if err := FaidxBuild(path, opts); err != nil {
+				return nil, fmt.Errorf("faidx: rebuild missing BGZF index %q: %w", gziName, err)
+			}
+		}
+		return fasta.OpenRandomAccessBGZFWithIndexes(path, faiName, gziName)
+	}
+	if opts.FaiName == "" {
 		return fasta.OpenRandomAccess(path)
 	}
 	idx, err := fasta.LoadIndex(opts.FaiName)
@@ -285,21 +314,26 @@ func isBGZFPath(path string) (bool, error) {
 // "Truncated sequence" warning but still count as success (return true).
 //
 // qualFetch supplies FASTQ quality bytes (nil for FASTA / when unavailable).
-func writeFaidxRegion(ra *fasta.RandomAccess, w *bufio.Writer, errOut io.Writer, region string, opts FaidxOptions, qualFetch func(name string, beg, end int64) ([]byte, error)) bool {
+func writeFaidxRegion(ra *fasta.RandomAccess, dst *faidxOutput, w *bufio.Writer, errOut io.Writer, region string, opts FaidxOptions, qualFetch func(name string, beg, end int64) ([]byte, error)) bool {
 	wrap := opts.LineLen
 
 	pr, ok := parseFaidxRegion(ra.Index(), region)
 	if !ok {
-		// Region could not be parsed/resolved: upstream prints the warnings
-		// from fai_get_val (once for the fai_line_length probe under the
-		// default line length, plus once for the fetch) then "Failed to
-		// fetch", and still writes the (empty) header to stdout.
-		if wrap < 0 {
+		// The default line-width probe and each fetch issue their own warning.
+		warn := func() {
 			fmt.Fprintf(errOut, "[W::fai_get_val] Reference %s not found in FASTA file, returning empty sequence\n", region)
 		}
-		fmt.Fprintf(errOut, "[W::fai_get_val] Reference %s not found in FASTA file, returning empty sequence\n", region)
+		if wrap < 0 {
+			warn()
+		}
+		writeFaidxHeader(w, region, opts, opts.ReverseComplement)
+		warn()
 		fmt.Fprintf(errOut, "[faidx] Failed to fetch sequence in %s\n", region)
-		writeFaidxHeader(w, region, opts, false)
+		if opts.Continue && opts.Format == FaidxFASTQ {
+			w.WriteString("+\n")
+			warn()
+			fmt.Fprintf(errOut, "[faidx] Failed to fetch sequence in %s\n", region)
+		}
 		return false
 	}
 
@@ -313,7 +347,7 @@ func writeFaidxRegion(ra *fasta.RandomAccess, w *bufio.Writer, errOut io.Writer,
 	seq, err := ra.FetchRaw(pr.name, pr.beg0, pr.end0)
 	if err != nil {
 		fmt.Fprintf(errOut, "[faidx] Failed to fetch sequence in %s\n", region)
-		writeFaidxHeader(w, region, opts, false)
+		writeFaidxHeader(w, region, opts, opts.ReverseComplement)
 		return false
 	}
 
@@ -322,7 +356,8 @@ func writeFaidxRegion(ra *fasta.RandomAccess, w *bufio.Writer, errOut io.Writer,
 		reverseComplementInPlace(seq)
 	}
 
-	writeFaidxHeader(w, region, opts, opts.ReverseComplement)
+	name := writeFaidxHeader(w, region, opts, opts.ReverseComplement)
+	dst.record(w, name, len(seq), wrap, opts.Format == FaidxFASTQ)
 
 	// Zero-length and truncation diagnostics mirror upstream write_line: a
 	// truncation warning fires when an explicit end was given (not the
@@ -339,31 +374,35 @@ func writeFaidxRegion(ra *fasta.RandomAccess, w *bufio.Writer, errOut io.Writer,
 	if opts.Format == FaidxFASTQ && qualFetch != nil {
 		w.WriteString("+\n")
 		qual, qerr := qualFetch(pr.name, pr.beg0, pr.end0)
-		if qerr == nil {
-			if rev {
-				reverseInPlace(qual)
-			}
-			writeWrapped(w, qual, wrap)
+		if qerr != nil || len(qual) != len(seq) {
+			fmt.Fprintf(errOut, "[faidx] Failed to fetch quality in %s\n", region)
+			dst.index = nil
+			return false
 		}
+		if rev {
+			reverseInPlace(qual)
+		}
+		writeWrapped(w, qual, wrap)
 	}
 	return true
 }
 
 // writeFaidxHeader writes the '>'/'@' header line for region, appending the
 // +ve or -ve strand marker according to rev.
-func writeFaidxHeader(w *bufio.Writer, region string, opts FaidxOptions, rev bool) {
+func writeFaidxHeader(w *bufio.Writer, region string, opts FaidxOptions, rev bool) string {
 	if opts.Format == FaidxFASTQ {
 		w.WriteByte('@')
 	} else {
 		w.WriteByte('>')
 	}
-	w.WriteString(region)
+	suffix := opts.PosStrandName
 	if rev {
-		w.WriteString(opts.NegStrandName)
-	} else {
-		w.WriteString(opts.PosStrandName)
+		suffix = opts.NegStrandName
 	}
+	name := region + suffix
+	w.WriteString(name)
 	w.WriteByte('\n')
+	return name
 }
 
 // writeWrapped writes seq to w wrapped at width bytes per line, each line

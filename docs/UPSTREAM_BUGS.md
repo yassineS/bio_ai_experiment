@@ -1802,3 +1802,12 @@ skip can discard the preceding matches. A reverse read at position 100 with
 and upstream cannot read the resulting SAM. The Go implementation keeps
 `10M3D`. See `TestTrimAmplicon` in
 `tools/samtools/pkg/samtools/amplicon_trim_test.go`.
+
+## samtools faidx indexes a missing region as an unsigned length
+
+With `-c -i --write-index` and a missing region followed by a valid one,
+samtools 1.25 can record the failed fetch length of -2 as
+18446744073709551614. The next record then has an incorrect sequence
+offset. The port keeps the empty output header, omits the missing region
+from the index and measures the next offset from the bytes written.
+See `TestFaidxOutputIndexAfterMissingRegion`.

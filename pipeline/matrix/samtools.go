@@ -5,6 +5,37 @@ package matrix
 // decoder for BAM output so compression choices do not affect the result.
 
 func init() {
+	// Check compressed payloads after decoding and their uncompressed
+	// sequence offsets. The CLI tests also seek via each .gzi sidecar.
+	extracted := mkSam("faidx", "faidx_compressed", InputFASTA, ByteExact, "--output", "{out}.fa.gz", "--write-index", "--output-fmt-option", "level=1", "--threads", "2", "--length", "41", "--region-file", "{fa_regions}", "--reverse-complement", "--mark-strand", "sign", "--continue", "{fasta}", "chr3:12-90001")
+	extracted.OutputFiles = []string{".fa.gz", ".fa.gz.fai"}
+	Register(extracted)
+	custom := mkSam("faidx", "faidx_index", InputFASTA, ByteExact, "-o", "{out}.custom.fai", "{fasta}")
+	custom.OutputFiles = []string{".custom.fai"}
+	Register(custom)
+	fastq := mkSam("faidx", "faidx_fastq", InputFASTQ, ByteExact, "-f", "-c", "-r", "{fq_regions}", "-@", "2", "-o", "{out}.fastq", "--write-index", "{out}.fq", "read000002/1")
+	fastq.CopyToOut = map[string]string{"fastq": ".fq"}
+	fastq.OutputFiles = []string{".fastq", ".fastq.fai"}
+	Register(fastq)
+	fqOut := mkSam("fqidx", "fqidx_indexed", InputFASTQ, ByteExact, "-o", "{out}.fq.gz", "--write-index", "--output-fmt-option", "level=3", "-@", "2", "-c", "-i", "--mark-strand", "sign", "-n", "13", "-r", "{fq_regions}", "--fai-idx", "{out}.input.fai", "{out}.input.fq", "read000002/1")
+	fqOut.CopyToOut = map[string]string{"fastq": ".input.fq"}
+	fqOut.OutputFiles = []string{".fq.gz", ".fq.gz.fai", ".input.fai"}
+	Register(fqOut)
+	fqRecords := mkSam("fqidx", "fqidx_regions", InputFASTQ, ByteExact, "--region-file", "{fq_regions}", "--reverse-complement", "--mark-strand", "custom,F,R", "--continue", "--threads", "2", "--output", "{out}.extracted", "--length", "0", "{out}.fq", "missing", "read000010/1")
+	fqRecords.CopyToOut = map[string]string{"fastq": ".fq"}
+	fqRecords.OutputFiles = []string{".extracted"}
+	Register(fqRecords)
+	for _, cmd := range []string{"faidx", "fqidx"} {
+		args := []string{"--fai-idx", "{out}.custom.fai", "--gzi-idx", "{out}.custom.gzi", "-o", "{out}.extracted", "{out}.fq.gz", "longread:64800-66400"}
+		if cmd == "faidx" {
+			args = append([]string{"--fastq"}, args...)
+		}
+		e := mkSam(cmd, cmd+"_bgzf_sidecars", InputFASTQ, ByteExact, args...)
+		e.CopyToOut = map[string]string{"long_fastq_bgzf": ".fq.gz"}
+		e.OutputFiles = []string{".custom.fai", ".custom.gzi", ".extracted"}
+		Register(e)
+	}
+
 	Register(mkSam("ampliconstats", "ampliconstats_default", InputBAM, ByteExact, "{primers}", "{bam}"))
 	Register(mkSam("ampliconstats", "ampliconstats_combined", InputCRAM, ByteExact, "--min-depth", "1,2,10", "--pos-margin", "18", "--depth-bin", "0.1", "--tcoord-bin", "5", "--tcoord-min-count", "1", "--threads", "2", "--reference", "{fasta}", "--use-sample-name", "{primers}", "{bam}", "{cram}"))
 	report := mkSam("ampliconstats", "ampliconstats_single", InputCRAM, ByteExact, "--input-fmt", "cram", "--input-fmt-option", "reference={fasta}", "--single-ref", "--flag-filter", "UNMAP", "--flag-require", "0", "--max-amplicons", "2", "--max-amplicon-length", "500", "--tlen-adjust", "1", "-c", "1", "-o", "{out}.tsv", "{single_primers}", "{cram}")
@@ -50,12 +81,16 @@ func init() {
 	Register(mkSam("fasta", "fasta_bam", InputBAM, ByteExact, "{bam}"))
 	Register(mkSam("fasta", "fasta_tags", InputBAM, ByteExact, "-@2", "-T", "*", "-n", "-F0", "{bam}"))
 	Register(mkSam("fasta", "fasta_cram", InputCRAM, ByteExact, "-t", "-N", "--reference", "{fasta}", "{cram}"))
+	Register(mkSam("samples", "samples_help", InputBAM, ByteExact, "-?"))
+	references := mkSam("samples", "samples_file", InputBAM, ByteExact, "-h", "-i", "-F", "{sample_references}", "-X", "-o", "{out}.tsv", "{bam}", "{cram}", "{bam}.bai", "{cram}.crai")
+	references.OutputFiles = []string{".tsv"}
+	Register(references)
 	Register(mkSam("samples", "samples_refs", InputBAM, ByteExact, "-hi", "-f", "{fasta}", "{bam}", "{cram}"))
 	Register(mkSam("samples", "samples_tag", InputBAM, ByteExact, "-h", "-T", "PL", "-Xi", "{bam}", "{bam}.bai"))
 	Register(mkSam("head", "head_decode_md", InputCRAM, ByteExact, "-T", "{fasta}", "--input-fmt-option", "decode_md=0", "--verbosity", "2", "-@2", "-n4", "{cram}"))
 	Register(mkSam("head", "head_header_reference", InputCRAM, ByteExact, "-h0", "-n4", "{cram}"))
 	Register(mkSam("head", "head_default", InputBAM, ByteExact, "{bam}"))
-	Register(mkSam("head", "head_records", InputBAM, ByteExact, "-h0", "-n3", "-@2", "{bam}"))
+	Register(mkSam("head", "head_records", InputBAM, ByteExact, "-h0", "-n3", "-@", "2", "{bam}"))
 	Register(mkSam("head", "head_cram", InputCRAM, ByteExact, "--headers", "2", "--records", "5", "--reference", "{fasta}", "--threads", "2", "{cram}"))
 	Register(mkSam("flags", "flags_table", InputNone, ByteExact))
 	Register(mkSam("flags", "flags_numbers", InputNone, ByteExact, "0", "012", "0xfff", "65535"))

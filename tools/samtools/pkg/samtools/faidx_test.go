@@ -784,3 +784,69 @@ func TestFqidxBuildOnFirstFetch(t *testing.T) {
 		t.Fatalf("index %q: %v", data, err)
 	}
 }
+
+func TestFaidxOutputSafety(t *testing.T) {
+	path := writeTempFasta(t, smallFasta)
+	alias := path + ".alias"
+	if err := os.Link(path, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, regions := range [][]string{nil, {"chr1"}} {
+		_, _, code := runFaidxInProc(t, path, regions, func(o *FaidxOptions) { o.Output = alias })
+		if code == 0 {
+			t.Fatal("accepted output referring to input")
+		}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != smallFasta {
+		t.Fatalf("input changed: %v", err)
+	}
+	reader, writer := io.Pipe()
+	reader.Close()
+	defer writer.Close()
+	if Faidx(path, []string{"chr1"}, DefaultFaidxOptions(FaidxFASTA), writer, io.Discard) == 0 {
+		t.Fatal("ignored output failure")
+	}
+}
+
+func TestFaidxOutputIndexAfterMissingRegion(t *testing.T) {
+	path := writeTempFasta(t, smallFasta)
+	output := path + ".selected"
+	_, stderr, exit := runFaidxInProc(t, path, []string{"absent", "chr2"}, func(o *FaidxOptions) {
+		o.Output = output
+		o.WriteIndex = true
+		o.Continue = true
+		o.ReverseComplement = true
+	})
+	if exit != 0 {
+		t.Fatal(stderr)
+	}
+	index, err := os.ReadFile(output + ".fai")
+	if err != nil || string(index) != "chr2/rc\t20\t20\t10\t11\n" {
+		t.Fatalf("index=%q err=%v", index, err)
+	}
+}
+
+func TestFqidxUnknownRecordUpstream(t *testing.T) {
+	upstream := upstreamSamtools(t)
+	input := writeTempFasta(t, "@r\nACGT\n+\nIKLM\n")
+	for _, cont := range []bool{false, true} {
+		args := []string{"fqidx", "-i"}
+		if cont {
+			args = append(args, "-c")
+		}
+		cmd := exec.Command(upstream, append(args, input, "absent", "r")...)
+		var out, diag bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &diag
+		err := cmd.Run()
+		opts := DefaultFaidxOptions(FaidxFASTQ)
+		opts.ReverseComplement = true
+		opts.Continue = cont
+		var got, gotDiag bytes.Buffer
+		code := Faidx(input, []string{"absent", "r"}, opts, &got, &gotDiag)
+		if (code == 0) != (err == nil) || got.String() != out.String() || gotDiag.String() != diag.String() {
+			t.Errorf("continue=%v: got exit=%d stdout=%q stderr=%q, upstream err=%v stdout=%q stderr=%q", cont, code, got.String(), gotDiag.String(), err, out.String(), diag.String())
+		}
+	}
+}

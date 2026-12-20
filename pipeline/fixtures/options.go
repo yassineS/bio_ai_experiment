@@ -7,11 +7,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bgzf"
 )
 
 // AddOptionInputs creates synthetic alignment, array and classifier inputs in a private
 // run directory. Model arguments are prefixes without the .som suffix.
 func (m *Manifest) AddOptionInputs(dir string) error {
+	if m.Path("fasta") == "" {
+		return fmt.Errorf("option fixtures require an indexed FASTA")
+	}
 	var array, vcf, table bytes.Buffer
 	array.WriteString(`##fileformat=VCFv4.2
 ##contig=<ID=chr1,length=250000>
@@ -58,11 +63,26 @@ chr1	560	590	amp2_R	0	-
 chr2	300	330	amp3_L	0	+
 chr2	425	452	amp3_R	0	-
 `
+	// Both sides index the same compressed bytes. The custom .gzi files
+	// are then comparable even if their default compressors differ.
+	var compressed bytes.Buffer
+	zw := bgzf.NewWriter(&compressed)
+	bases := strings.Repeat("ACGT", 20000)
+	if _, err := fmt.Fprintf(zw, "@longread\n%s\n+\n%s\n", bases, strings.Repeat("IJKL", 20000)); err != nil {
+		return err
+	}
+	if err := zw.Close(); err != nil {
+		return err
+	}
 	for k, b := range map[string][]byte{
-		"array": array.Bytes(), "somvcf": vcf.Bytes(), "somtable": table.Bytes(),
+		"sample_references": []byte(m.Path("fasta") + "\n"),
+		"long_fastq_bgzf":   compressed.Bytes(),
+		"array":             array.Bytes(), "somvcf": vcf.Bytes(), "somtable": table.Bytes(),
 		"somgo": ours.Bytes(), "somup": up.Bytes(),
 		"snps":           []byte("chr1\t10\t.\tN\nchr2\t57\t.\tT\n"),
 		"primers":        []byte(primers),
+		"fa_regions":     []byte("chr2:34-56\nchr1:20-167\n"),
+		"fq_regions":     []byte("read000000/1:12-81\nread000001/1:1-59\n"),
 		"single_primers": []byte(primers[:strings.Index(primers, "chr2")]),
 	} {
 		path := filepath.Join(dir, k)

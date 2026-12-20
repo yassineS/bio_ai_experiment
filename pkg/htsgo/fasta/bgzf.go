@@ -182,21 +182,16 @@ func (g *gziReaderAt) Close() error {
 	return nil
 }
 
-// newGZIReaderAt builds a gziReaderAt for the BGZF file at path using the
-// sidecar <path>.gzi. It returns (nil, nil) when no .gzi is present so the
-// caller can fall back to the whole-file in-memory path.
-func newGZIReaderAt(path string) (*gziReaderAt, error) {
-	gziPath := path + ".gzi"
-	gziData, err := os.ReadFile(gziPath)
+// newGZIReaderAt builds a gziReaderAt from the named BGZF block index.
+func newGZIReaderAt(path, gziPath string) (*gziReaderAt, error) {
+	gzi, err := os.Open(gziPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	index, err := bgzip.ReadGZI(bytes.NewReader(gziData))
+	defer gzi.Close()
+	index, err := bgzip.ReadGZI(gzi)
 	if err != nil {
-		return nil, fmt.Errorf("fasta: reading .gzi: %w", err)
+		return nil, fmt.Errorf("fasta: reading .gzi %q: %w", gziPath, err)
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -222,6 +217,13 @@ func newGZIReaderAt(path string) (*gziReaderAt, error) {
 // uncompressed stream without slurping the whole file. ReadAt follows
 // os.File.ReadAt semantics: a short read at end of stream returns io.EOF.
 func OpenPayloadReaderAt(path string) (io.ReaderAt, io.Closer, error) {
+	return OpenPayloadReaderAtWithGZI(path, "")
+}
+
+// OpenPayloadReaderAtWithGZI opens the payload for random access. If gziPath
+// is supplied and path is BGZF-compressed, the specified block index is
+// required. An empty gziPath uses the same discovery as OpenPayloadReaderAt.
+func OpenPayloadReaderAtWithGZI(path, gziPath string) (io.ReaderAt, io.Closer, error) {
 	isBgzf, err := isBGZFFile(path)
 	if err != nil {
 		return nil, nil, err
@@ -233,13 +235,20 @@ func OpenPayloadReaderAt(path string) (io.ReaderAt, io.Closer, error) {
 		}
 		return f, f, nil
 	}
+	if gziPath != "" {
+		ra, err := newGZIReaderAt(path, gziPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		return ra, ra, nil
+	}
 	// BGZF: prefer the sidecar .gzi block index (no scan needed); otherwise
 	// build the block index by scanning the compressed stream once. Neither
 	// path decodes the payload eagerly.
-	if ra, gerr := newGZIReaderAt(path); gerr != nil {
-		return nil, nil, gerr
-	} else if ra != nil {
+	if ra, gerr := newGZIReaderAt(path, path+".gzi"); gerr == nil {
 		return ra, ra, nil
+	} else if !os.IsNotExist(gerr) {
+		return nil, nil, gerr
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -289,12 +298,10 @@ func OpenRandomAccessBGZF(path string) (*RandomAccess, error) {
 	// only the overlapping blocks. This matches `samtools faidx ref.fa.gz`
 	// behaviour and is the partial-decompression seek the roadmap called for.
 	if fi, ferr := LoadIndex(path + ".fai"); ferr == nil {
-		ra, gerr := newGZIReaderAt(path)
-		if gerr != nil {
-			return nil, gerr
-		}
-		if ra != nil {
+		if ra, gerr := newGZIReaderAt(path, path+".gzi"); gerr == nil {
 			return newRandomAccessWithCloser(ra, fi, ra.Close), nil
+		} else if !os.IsNotExist(gerr) {
+			return nil, gerr
 		}
 	} else if !os.IsNotExist(ferr) {
 		return nil, ferr
@@ -327,6 +334,28 @@ func OpenRandomAccessBGZF(path string) (*RandomAccess, error) {
 		}
 	}
 	return NewRandomAccess(bytes.NewReader(payload), idx), nil
+}
+
+// OpenRandomAccessBGZFWithIndexes opens a BGZF FASTA with the given .fai and
+// .gzi files. Both indexes are required, and reads seek directly to the
+// compressed blocks that overlap the requested sequence range.
+func OpenRandomAccessBGZFWithIndexes(path, faiPath, gziPath string) (*RandomAccess, error) {
+	bgzf, err := isBGZFFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if !bgzf {
+		return nil, fmt.Errorf("fasta: %q is not BGZF-compressed", path)
+	}
+	idx, err := LoadIndex(faiPath)
+	if err != nil {
+		return nil, err
+	}
+	ra, err := newGZIReaderAt(path, gziPath)
+	if err != nil {
+		return nil, err
+	}
+	return newRandomAccessWithCloser(ra, idx, ra.Close), nil
 }
 
 // OpenRandomAccessBGZFFullHeader is the `-fullHeader` analogue of

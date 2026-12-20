@@ -339,46 +339,35 @@ func fastqName(b []byte) string {
 }
 
 // faidxQualAccess provides quality-string fetches for FASTQ extraction. It is
-// backed by the 6-column index (built on the fly when no .fqi sidecar exists)
+// backed by the 6-column index
 // and reads the quality bytes from disk on demand via an io.ReaderAt over the
 // (decompressed) payload — it never holds the whole FASTQ in memory, mirroring
 // fasta.RandomAccess for the sequence path.
 type faidxQualAccess struct {
 	r       io.ReaderAt
-	byName  map[string]fastqIndexEntry
+	idx     *fasta.Index
 	closeFn func() error
 }
 
-// openFaidxQual prepares quality access for a FASTQ input. It builds the 6
-// column index by streaming the payload (bounded RSS), then opens a
-// random-access reader over the (decompressed) payload so FetchQual can slice
-// quality bytes directly from disk — without slurping the whole FASTQ.
+// openFaidxQual opens the selected indexes and the payload for fetching FASTQ
+// qualities by byte offset.
 func openFaidxQual(path string, opts FaidxOptions) (*faidxQualAccess, error) {
-	bgzipped, err := isBGZFPath(path)
+	faiName, gziName := opts.FaiName, opts.GziName
+	if faiName == "" {
+		faiName = path + ".fai"
+	}
+	if gziName == "" {
+		gziName = path + ".gzi"
+	}
+	idx, err := fasta.LoadFASTQIndex(faiName)
 	if err != nil {
 		return nil, err
 	}
-	// Build the index with a streaming pass (closes its own handle).
-	r, closeFn, err := openFastqReader(path, bgzipped, ReadDecodeThreads(opts.Threads))
+	ra, raClose, err := fasta.OpenPayloadReaderAtWithGZI(path, gziName)
 	if err != nil {
 		return nil, err
 	}
-	entries, serr := scanFastqIndexReader(r)
-	closeFn()
-	if serr != nil {
-		return nil, serr
-	}
-	byName := make(map[string]fastqIndexEntry, len(entries))
-	for _, e := range entries {
-		byName[e.name] = e
-	}
-	// Open a random-access reader over the decompressed payload for the actual
-	// quality byte fetches (partial BGZF decompression when applicable).
-	ra, raClose, err := fasta.OpenPayloadReaderAt(path)
-	if err != nil {
-		return nil, err
-	}
-	return &faidxQualAccess{r: ra, byName: byName, closeFn: raClose.Close}, nil
+	return &faidxQualAccess{r: ra, idx: idx, closeFn: raClose.Close}, nil
 }
 
 // FetchQual returns the quality bytes for [beg, end) (0-based half-open) on
@@ -387,31 +376,28 @@ func openFaidxQual(path string, opts FaidxOptions) (*faidxQualAccess, error) {
 // uniform line-geometry arithmetic fasta.RandomAccess.FetchRaw uses for
 // sequence — so no in-memory copy of the FASTQ is required.
 func (q *faidxQualAccess) FetchQual(name string, beg, end int64) ([]byte, error) {
-	e, ok := q.byName[name]
+	e, ok := q.idx.Get(name)
 	if !ok {
 		return nil, fmt.Errorf("fqidx: record %q not found", name)
 	}
-	if beg < 0 || end < beg || end > e.seqLen {
+	if beg < 0 || end < beg || end > e.Length {
 		return nil, fmt.Errorf("fqidx: range %s:%d-%d out of bounds", name, beg, end)
 	}
 	if beg == end {
 		return []byte{}, nil
 	}
-	lineBases := e.lineBases
-	if lineBases <= 0 {
-		lineBases = e.seqLen
-	}
+	lineBases := e.LineBases
 	startLine := beg / lineBases
 	startCol := beg % lineBases
 	endLine := (end - 1) / lineBases
 	endCol := (end - 1) % lineBases
-	startByte := e.qualOffset + startLine*e.lineWidth + startCol
-	endByte := e.qualOffset + endLine*e.lineWidth + endCol + 1
+	startByte := e.QualityOffset + startLine*e.LineWidth + startCol
+	endByte := e.QualityOffset + endLine*e.LineWidth + endCol + 1
 	if startByte < 0 || endByte <= startByte {
 		return nil, fmt.Errorf("fqidx: bad qual byte range %d-%d", startByte, endByte)
 	}
 	raw := make([]byte, endByte-startByte)
-	if _, err := q.r.ReadAt(raw, startByte); err != nil && err != io.EOF {
+	if _, err := q.r.ReadAt(raw, startByte); err != nil {
 		return nil, err
 	}
 	out := make([]byte, 0, end-beg)
@@ -420,6 +406,9 @@ func (q *faidxQualAccess) FetchQual(name string, beg, end int64) ([]byte, error)
 			continue
 		}
 		out = append(out, b)
+	}
+	if int64(len(out)) != end-beg {
+		return nil, fmt.Errorf("fqidx: quality length %d does not match requested range length %d", len(out), end-beg)
 	}
 	return out, nil
 }

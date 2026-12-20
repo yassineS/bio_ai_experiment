@@ -109,6 +109,15 @@ and SAM, BAM or CRAM inputs. Group alternate forward entries before their
 reverse entries. Use `-d 1,10` to report multiple depth thresholds and
 `-s` to use read-group sample names.
 
+### `samtools faidx` and `samtools fqidx`
+
+With no regions, `-o` names the input index. With regions, `-o` names
+the extracted sequence file. The suffixes `.gz`, `.bgz` and `.bgzf`
+select BGZF compression. Use `--output-fmt-option level=4` to set the
+compression level and `--write-index` to create a matching `.fai` and,
+for BGZF output, a `.gzi`. The `--fai-idx` and `--gzi-idx` options
+select the input indexes.
+
 ### `samtools head`
 
 Print a limited number of header lines and alignment records. Input defaults to
