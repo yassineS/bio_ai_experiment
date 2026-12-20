@@ -153,3 +153,31 @@ func TestReadShallowIntoResetsStaleVariableFields(t *testing.T) {
 		t.Errorf("stale Aux after shallow decode: %v", rec.Aux)
 	}
 }
+
+func TestBAMRecordBoundaryEOF(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		read func(*BAMReader) error
+	}{
+		{"Read", func(r *BAMReader) error { _, err := r.Read(); return err }},
+		{"ReadSAMInto", func(r *BAMReader) error { return r.ReadSAMInto(&FastFields{}) }},
+		{"ReadRaw", func(r *BAMReader) error { _, err := r.ReadRaw(); return err }},
+		{"ReadInto", func(r *BAMReader) error { return r.ReadInto(&Record{}) }},
+		{"ReadShallowInto", func(r *BAMReader) error { return r.ReadShallowInto(&Record{}) }},
+		{"ReadDepthInto", func(r *BAMReader) error { return r.ReadDepthInto(&Record{}, false) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, n := range []int{0, 2, 4, 10} {
+				data := make([]byte, 10)
+				data[0] = 32
+				want := io.ErrUnexpectedEOF
+				if n == 0 {
+					want = io.EOF
+				}
+				if err := tc.read(&BAMReader{src: bytes.NewReader(data[:n])}); err != want {
+					t.Errorf("%d bytes: got %v, want %v", n, err, want)
+				}
+			}
+		})
+	}
+}

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"math"
 	"strconv"
 )
@@ -40,37 +39,11 @@ type FastFields struct {
 // raw bytes, skipping the per-field/per-aux string allocations that a full
 // Record decode incurs. ff is valid only until the next read on this reader.
 func (br *BAMReader) ReadSAMInto(ff *FastFields) error {
-	if br.err != nil {
-		return br.err
-	}
-	// Read the 4-byte little-endian block_size prefix directly rather than via
-	// reflection-based binary.Read — this loop runs once per record, so the
-	// reflection cost is material at hundreds of thousands of records. Use the
-	// reader's reusable sizeBuf field (not a stack-local array) so the slice
-	// handed to io.ReadFull does not escape to a fresh heap allocation on every
-	// record — that per-record escape was the dominant fast-path allocation.
-	if _, err := io.ReadFull(br.src, br.sizeBuf[:]); err != nil {
-		if err == io.EOF {
-			br.err = io.EOF
-		}
+	buf, err := br.readBody(br.scrat)
+	if err != nil {
 		return err
 	}
-	blockSize := int32(binary.LittleEndian.Uint32(br.sizeBuf[:]))
-	if blockSize < 32 {
-		return fmt.Errorf("sam: BAM block too small (%d)", blockSize)
-	}
-	if cap(br.scrat) < int(blockSize) {
-		br.scrat = make([]byte, blockSize)
-	} else {
-		br.scrat = br.scrat[:blockSize]
-	}
-	if _, err := io.ReadFull(br.src, br.scrat); err != nil {
-		return err
-	}
-	buf := br.scrat
-	if len(buf) < 32 {
-		return fmt.Errorf("sam: BAM record body too small (%d)", len(buf))
-	}
+	br.scrat = buf
 	refID := int32(binary.LittleEndian.Uint32(buf[0:4]))
 	pos := int32(binary.LittleEndian.Uint32(buf[4:8]))
 	lReadName := buf[8]

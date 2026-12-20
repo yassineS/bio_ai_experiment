@@ -231,27 +231,11 @@ func (br *BAMReader) readHeader() error {
 // Read returns the next BAM record, or io.EOF when no more records are
 // available.
 func (br *BAMReader) Read() (*Record, error) {
-	if br.err != nil {
-		return nil, br.err
-	}
-	var blockSize int32
-	if err := binary.Read(br.src, binary.LittleEndian, &blockSize); err != nil {
-		if err == io.EOF {
-			br.err = io.EOF
-		}
+	body, err := br.readBody(br.scrat)
+	if err != nil {
 		return nil, err
 	}
-	if blockSize < 32 {
-		return nil, fmt.Errorf("sam: BAM block too small (%d)", blockSize)
-	}
-	if cap(br.scrat) < int(blockSize) {
-		br.scrat = make([]byte, blockSize)
-	} else {
-		br.scrat = br.scrat[:blockSize]
-	}
-	if _, err := io.ReadFull(br.src, br.scrat); err != nil {
-		return nil, err
-	}
+	br.scrat = body
 	return br.decodeRecord(br.scrat)
 }
 
@@ -267,21 +251,33 @@ func (br *BAMReader) Read() (*Record, error) {
 // body — the fixed 32-byte prefix followed by read name, CIGAR, packed SEQ,
 // QUAL and aux — suitable for WriteRaw to emit unchanged.
 func (br *BAMReader) ReadRaw() ([]byte, error) {
+	return br.readBody(nil)
+}
+
+// readBody accepts EOF only between records. Once the size has been read,
+// even a completely absent body represents a truncated record.
+func (br *BAMReader) readBody(buf []byte) ([]byte, error) {
 	if br.err != nil {
 		return nil, br.err
 	}
-	var blockSize int32
-	if err := binary.Read(br.src, binary.LittleEndian, &blockSize); err != nil {
+	if _, err := io.ReadFull(br.src, br.sizeBuf[:]); err != nil {
 		if err == io.EOF {
-			br.err = io.EOF
+			br.err = err
 		}
 		return nil, err
 	}
+	blockSize := int32(binary.LittleEndian.Uint32(br.sizeBuf[:]))
 	if blockSize < 32 {
 		return nil, fmt.Errorf("sam: BAM block too small (%d)", blockSize)
 	}
-	body := make([]byte, blockSize)
+	if cap(buf) < int(blockSize) {
+		buf = make([]byte, blockSize)
+	}
+	body := buf[:blockSize]
 	if _, err := io.ReadFull(br.src, body); err != nil {
+		if err == io.EOF {
+			return nil, io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
 	return body, nil
@@ -320,27 +316,11 @@ func (br *BAMReader) VirtualOffset() uint64 {
 // Qual, Cigar or Aux — across calls, since the next ReadInto overwrites them.
 // It returns io.EOF at end of stream, like Read.
 func (br *BAMReader) ReadInto(dst *Record) error {
-	if br.err != nil {
-		return br.err
-	}
-	var blockSize int32
-	if err := binary.Read(br.src, binary.LittleEndian, &blockSize); err != nil {
-		if err == io.EOF {
-			br.err = io.EOF
-		}
+	body, err := br.readBody(br.scrat)
+	if err != nil {
 		return err
 	}
-	if blockSize < 32 {
-		return fmt.Errorf("sam: BAM block too small (%d)", blockSize)
-	}
-	if cap(br.scrat) < int(blockSize) {
-		br.scrat = make([]byte, blockSize)
-	} else {
-		br.scrat = br.scrat[:blockSize]
-	}
-	if _, err := io.ReadFull(br.src, br.scrat); err != nil {
-		return err
-	}
+	br.scrat = body
 	// owned=false: ReadInto's contract is that the caller must not retain dst
 	// past the next call, so QName/Seq may alias the reused buffers.
 	return br.decodeInto(dst, br.scrat, false)
@@ -360,27 +340,11 @@ func (br *BAMReader) ReadInto(dst *Record) error {
 // allocation-free across calls and the caller must not retain dst past the
 // next call. It returns io.EOF at end of stream.
 func (br *BAMReader) ReadShallowInto(dst *Record) error {
-	if br.err != nil {
-		return br.err
-	}
-	var blockSize int32
-	if err := binary.Read(br.src, binary.LittleEndian, &blockSize); err != nil {
-		if err == io.EOF {
-			br.err = io.EOF
-		}
+	body, err := br.readBody(br.scrat)
+	if err != nil {
 		return err
 	}
-	if blockSize < 32 {
-		return fmt.Errorf("sam: BAM block too small (%d)", blockSize)
-	}
-	if cap(br.scrat) < int(blockSize) {
-		br.scrat = make([]byte, blockSize)
-	} else {
-		br.scrat = br.scrat[:blockSize]
-	}
-	if _, err := io.ReadFull(br.src, br.scrat); err != nil {
-		return err
-	}
+	br.scrat = body
 	return br.decodeShallowInto(dst, br.scrat)
 }
 
@@ -447,30 +411,11 @@ func (br *BAMReader) decodeShallowInto(dst *Record, buf []byte) error {
 // free across calls and advances the stream past the full record. It returns
 // io.EOF at end of stream.
 func (br *BAMReader) ReadDepthInto(dst *Record, needQual bool) error {
-	if br.err != nil {
-		return br.err
-	}
-	var blockSize int32
-	if err := binary.Read(br.src, binary.LittleEndian, &blockSize); err != nil {
-		if err == io.EOF {
-			br.err = io.EOF
-		}
+	body, err := br.readBody(br.scrat)
+	if err != nil {
 		return err
 	}
-	if blockSize < 32 {
-		return fmt.Errorf("sam: BAM block too small (%d)", blockSize)
-	}
-	if cap(br.scrat) < int(blockSize) {
-		br.scrat = make([]byte, blockSize)
-	} else {
-		br.scrat = br.scrat[:blockSize]
-	}
-	if _, err := io.ReadFull(br.src, br.scrat); err != nil {
-		if err == io.EOF {
-			return io.ErrUnexpectedEOF
-		}
-		return err
-	}
+	br.scrat = body
 	return br.decodeDepthInto(dst, br.scrat, needQual)
 }
 
