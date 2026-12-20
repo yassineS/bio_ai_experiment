@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -36,6 +37,8 @@ type Result struct {
 	Tool            string        `json:"tool"`
 	Name            string        `json:"name"`
 	Args            []string      `json:"args"`
+	PortArgs        []string      `json:"port_args,omitempty"`
+	OracleArgs      []string      `json:"oracle_args,omitempty"`
 	Input           string        `json:"input"`
 	Compare         string        `json:"compare"`
 	Heavy           bool          `json:"heavy"`
@@ -52,9 +55,10 @@ type Result struct {
 
 // Config controls a run.
 type Config struct {
-	Manifest *fixtures.Manifest
-	CacheDir string // where to build our binaries
-	Logf     func(format string, args ...any)
+	OurDir, UpstreamDir string
+	Manifest            *fixtures.Manifest
+	CacheDir            string // where to build our binaries
+	Logf                func(format string, args ...any)
 }
 
 func (c Config) log(format string, args ...any) {
@@ -82,13 +86,19 @@ func RunEntry(cfg Config, e matrix.Entry) Result {
 		return res
 	}
 
-	oursBin, err := upstream.OurBinary(e.Tool, cfg.CacheDir)
+	var oursBin string
+	var err error
+	if cfg.OurDir != "" {
+		oursBin = filepath.Join(cfg.OurDir, e.Tool)
+	} else {
+		oursBin, err = upstream.OurBinary(e.Tool, cfg.CacheDir)
+	}
 	if err != nil {
 		res.Status = StatusError
 		res.Detail = err.Error()
 		return res
 	}
-	upBin, err := upstream.Binary(e.UpstreamKey())
+	upBin, err := cfg.oracle(e.UpstreamKey())
 	if err != nil {
 		res.Status = StatusError
 		res.Detail = err.Error()
@@ -98,7 +108,7 @@ func RunEntry(cfg Config, e matrix.Entry) Result {
 	// When the entry writes to an output prefix (vcftools/mosdepth), each side
 	// gets its own temp dir and {out} resolves to "<dir>/out". Otherwise both
 	// sides share the resolved args and the runner compares stdout.
-	usesOutPrefix := len(e.OutputFiles) > 0
+	usesOutPrefix := len(e.OutputFiles) > 0 || len(e.CopyToOut) > 0 || e.Compare == matrix.CNVRegions || e.Compare == matrix.PolysomyCalls
 	var ourDir, upDir string
 	if usesOutPrefix {
 		ourDir, upDir, err = mkOutDirs(cfg.CacheDir)
@@ -122,13 +132,18 @@ func RunEntry(cfg Config, e matrix.Entry) Result {
 		upTemplate = e.UpstreamArgs
 	}
 
-	ourArgs, err := resolvePlaceholders(ourTemplate, cfg.Manifest, filepath.Join(ourDir, "out"))
+	ourPrefix, upPrefix := "", ""
+	if usesOutPrefix {
+		ourPrefix = filepath.Join(ourDir, "out")
+		upPrefix = filepath.Join(upDir, "out")
+	}
+	ourArgs, err := resolvePlaceholders(ourTemplate, cfg.Manifest, ourPrefix)
 	if err != nil {
 		res.Status = StatusError
 		res.Detail = err.Error()
 		return res
 	}
-	upArgs, err := resolvePlaceholders(upTemplate, cfg.Manifest, filepath.Join(upDir, "out"))
+	upArgs, err := resolvePlaceholders(upTemplate, cfg.Manifest, upPrefix)
 	if err != nil {
 		res.Status = StatusError
 		res.Detail = err.Error()
@@ -165,6 +180,15 @@ func RunEntry(cfg Config, e matrix.Entry) Result {
 		upArgs = append([]string{e.Subcommand}, upArgs...)
 	}
 
+	// Record templates rather than deleted temporary paths for reproducibility.
+	res.PortArgs, res.OracleArgs = ourTemplate, upTemplate
+	if e.Subcommand != "" {
+		res.OracleArgs = append([]string{e.Subcommand}, upTemplate...)
+		if e.UsesSubcommand {
+			res.PortArgs = append([]string{e.Subcommand}, ourTemplate...)
+		}
+	}
+
 	// The plain ByteExact-stdout compare (no output-prefix files, no BGZF/BAM
 	// re-decode, not Similarity) is the only path whose comparison is genuinely
 	// bounded-memory-able end to end: both children's stdout can be streamed
@@ -189,7 +213,11 @@ func RunEntry(cfg Config, e matrix.Entry) Result {
 		res.TimingRatio = float64(ourDur) / float64(upDur)
 	}
 
-	// A run error on either side that the other did not share is a divergence.
+	if ourRunErr != nil && upRunErr != nil {
+		res.Status = StatusError
+		res.Detail = fmt.Sprintf("both commands failed: ours=%v %s upstream=%v %s", ourRunErr, trunc(string(ourErr)), upRunErr, trunc(string(upErr)))
+		return res
+	}
 	if (ourRunErr == nil) != (upRunErr == nil) {
 		res.Status = StatusDiverge
 		res.Detail = fmt.Sprintf("exit mismatch: ours_err=%v upstream_err=%v\nours stderr: %s\nupstream stderr: %s",
@@ -213,7 +241,7 @@ func RunEntry(cfg Config, e matrix.Entry) Result {
 		// Decode BOTH sides with the upstream samtools (the canonical decoder),
 		// regardless of which tool produced the BAM (e.g. bedtobam's upstream is
 		// bedtools), so only the record content is compared.
-		samBin, serr := upstream.Binary("samtools")
+		samBin, serr := cfg.oracle("samtools")
 		if serr != nil {
 			res.Status = StatusError
 			res.Detail = "BAM decode needs the upstream samtools binary: " + serr.Error()
@@ -231,7 +259,19 @@ func RunEntry(cfg Config, e matrix.Entry) Result {
 
 	var cmp CompareResult
 	switch {
-	case usesOutPrefix:
+	case e.Compare == matrix.CNVRegions || e.Compare == matrix.PolysomyCalls || e.Compare == matrix.VCFRecords:
+		cmp, err = compareRecords(e.Compare, ourOut, upOut, filepath.Join(upDir, "out"))
+		if err != nil {
+			res.Status = StatusError
+			res.Detail = err.Error()
+			return res
+		}
+		if cmp.Equal {
+			res.Status = StatusPass
+		} else {
+			res.Status = StatusDiverge
+		}
+	case len(e.OutputFiles) > 0:
 		// Compare the named output files between the two prefixes (decompressing
 		// .gz, stripping provenance). The compare mode still selects byte-exact
 		// vs similarity for the file contents.
@@ -287,7 +327,11 @@ func runByteExactStreaming(res Result, oursBin string, ourArgs []string, upBin s
 		res.TimingRatio = float64(ourDur) / float64(upDur)
 	}
 
-	// A run error on either side that the other did not share is a divergence.
+	if ourRunErr != nil && upRunErr != nil {
+		res.Status = StatusError
+		res.Detail = fmt.Sprintf("both commands failed: ours=%v %s upstream=%v %s", ourRunErr, trunc(string(ourErr)), upRunErr, trunc(string(upErr)))
+		return res
+	}
 	if (ourRunErr == nil) != (upRunErr == nil) {
 		res.Status = StatusDiverge
 		res.Detail = fmt.Sprintf("exit mismatch: ours_err=%v upstream_err=%v\nours stderr: %s\nupstream stderr: %s",
@@ -426,42 +470,38 @@ func decodeBAM(samtoolsBin string, bam []byte) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// placeholderKeys are the manifest-backed fixture tokens resolvePlaceholders
-// substitutes. {out} is handled separately because it is per-invocation.
-var placeholderKeys = []string{
-	"bam", "bam_namesorted", "cram", "vcf", "vcf_plain", "vcf_multi", "vcf_pl", "vcf_samples", "vcf_phased_plain", "bed", "bed12", "bedpe", "bedgraph1", "bedgraph2", "fasta", "genome",
-	"fastq", "fastq_gz", "fastq1", "fastq2", "gff",
-}
+// Match fixture names without interpreting numeric bcftools subscripts
+// such as %ALT{0}. Never pass a misspelled fixture through to both CLIs.
+var fixtureToken = regexp.MustCompile(`\{[a-z][a-z0-9_]*\}`)
 
-// resolvePlaceholders substitutes {bam}, {cram}, {vcf}, {fastq}, {gff}, ...
-// tokens in args with the corresponding fixture path from the manifest, and the
-// {out} token with outPrefix (the per-invocation output prefix; "" when the
-// entry does not use one).
 func resolvePlaceholders(args []string, m *fixtures.Manifest, outPrefix string) ([]string, error) {
 	out := make([]string, len(args))
-	for i, a := range args {
-		if !strings.Contains(a, "{") {
-			out[i] = a
-			continue
-		}
-		r := a
-		if strings.Contains(r, "{out}") {
-			if outPrefix == "" {
-				return nil, fmt.Errorf("arg %q uses {out} but the entry declares no OutputFiles", a)
-			}
-			r = strings.ReplaceAll(r, "{out}", outPrefix)
-		}
-		for _, key := range placeholderKeys {
-			tok := "{" + key + "}"
-			if strings.Contains(r, tok) {
-				p := m.Path(key)
-				if p == "" {
-					return nil, fmt.Errorf("fixture %q not in manifest (needed by arg %q)", key, a)
+	for i, arg := range args {
+		var err error
+		out[i] = fixtureToken.ReplaceAllStringFunc(arg, func(token string) string {
+			key := token[1 : len(token)-1]
+			if key == "out" {
+				if outPrefix == "" {
+					err = fmt.Errorf("arg %q uses {out} without an output directory", arg)
 				}
-				r = strings.ReplaceAll(r, tok, p)
+				return outPrefix
 			}
+			path := m.Path(key)
+			if path == "" {
+				err = fmt.Errorf("fixture %q not in manifest (needed by arg %q)", key, arg)
+			}
+			return path
+		})
+		if err != nil {
+			return nil, err
 		}
-		out[i] = r
 	}
 	return out, nil
+}
+
+func (c Config) oracle(tool string) (string, error) {
+	if c.UpstreamDir != "" {
+		return filepath.Join(c.UpstreamDir, tool), nil
+	}
+	return upstream.Binary(tool)
 }

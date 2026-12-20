@@ -151,6 +151,9 @@ func CrossProduct(flags ...Flag) []Combo {
 
 // sanitize makes a flag/value safe and compact for use in an entry name.
 func sanitize(s string) string {
+	if len(s) > 1 && s[0] == '-' && s[1] >= '0' && s[1] <= '9' {
+		s = "minus" + s[1:]
+	}
 	s = strings.TrimLeft(s, "-")
 	r := strings.NewReplacer("/", "_", " ", "_", ".", "_", "{", "", "}", "", "0x", "x")
 	return r.Replace(s)

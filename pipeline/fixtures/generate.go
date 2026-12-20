@@ -41,11 +41,12 @@ const DefaultSeed int64 = 1
 
 // Options configure a Generate call.
 type Options struct {
-	Scale Scale
-	Seed  int64  // 0 -> DefaultSeed
-	Dir   string // base fixtures dir; "" -> <repo>/pipeline/.fixtures
-	Force bool   // regenerate even if a valid cache exists
-	Logf  func(format string, args ...any)
+	UpstreamDir string // directory of prebuilt oracles, if supplied
+	Scale       Scale
+	Seed        int64  // 0 -> DefaultSeed
+	Dir         string // base fixtures dir; "" -> <repo>/pipeline/.fixtures
+	Force       bool   // regenerate even if a valid cache exists
+	Logf        func(format string, args ...any)
 }
 
 func (o Options) log(format string, args ...any) {
@@ -82,19 +83,23 @@ func Generate(opt Options) (*Manifest, error) {
 	opt.log("fixtures: generating %s set at %s (seed=%d)", opt.Scale, dir, opt.Seed)
 
 	// Resolve upstream tools up front so a missing one fails before any work.
-	samtools, err := upstream.Binary("samtools")
+	oracle := upstream.Binary
+	if opt.UpstreamDir != "" {
+		oracle = func(name string) (string, error) { return exec.LookPath(filepath.Join(opt.UpstreamDir, name)) }
+	}
+	samtools, err := oracle("samtools")
 	if err != nil {
 		return nil, err
 	}
-	bgzip, err := upstream.Binary("bgzip")
+	bgzip, err := oracle("bgzip")
 	if err != nil {
 		return nil, err
 	}
-	tabix, err := upstream.Binary("tabix")
+	tabix, err := oracle("tabix")
 	if err != nil {
 		return nil, err
 	}
-	bcftools, err := upstream.Binary("bcftools")
+	bcftools, err := oracle("bcftools")
 	if err != nil {
 		return nil, err
 	}

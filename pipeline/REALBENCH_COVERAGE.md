@@ -55,5 +55,45 @@ random seek. Quickcheck and bgzip test require successful exits.
 - Combine strand, split intervals, sorting and overlap fractions for the BED
   tools. Include empty, touching, nested and duplicate intervals.
 
-The retired synthetic registry under `pipeline/matrix` is separate from
-`pipeline/realbench`. Its entries do not run as part of the Nextflow workflow.
+## Local option comparisons
+
+Run the deterministic multi-contig cases alongside the real-data tier.
+They use a fresh directory for each run and need the built Go binaries and
+a complete oracle directory. The latter must contain the executable names
+used by the registry, including `prinseq`, `mosdepth` and `bedtools`.
+Use a GSL-enabled bcftools and its matching plugin directory for polysomy
+and the Mendelian checks. The option suite runs locally outside Nextflow.
+
+```sh
+make ours
+go run ./pipeline/cmd/flagcompat -matrix > planned-flags.tsv
+go run ./pipeline/cmd/optionparity -our-bin bin/ours -upstream-bin bin/upstream > options.jsonl
+```
+
+Use `-work DIR` to put temporary data under an existing directory. Use
+`-run 'samtools/.*consensus'` to select cases by tool and case name.
+The driver writes one JSON object per case with argument templates and the
+comparison method. It attempts documented skips. Empty selections, failed
+commands on either side and differences all cause a nonzero exit. A pair
+of failing commands cannot count as a successful output comparison.
+
+- `ByteExact` compares output after the runner's provenance filtering.
+  Binary modes compare decoded data. `SIMILAR` uses numeric tolerances.
+- `VCFRecords` compares all data columns without the header. The Mendelian
+  commands use matching selection modes of the upstream `+mendelian2` plugin.
+- `CNVRegions` compares all RG columns in the sample summary. `PolysomyCalls`
+  compares the chromosome and copy number, including unknown calls.
+  These checks exclude plots and ancillary files. SOM compares classification
+  scores on equivalent fixed maps in the respective native formats.
+- The synthetic haplotype case can expose the
+  [recycled csq position](../docs/UPSTREAM_BUGS.md#bcftools-csq-prnup-recycled-pos).
+  It remains a reported difference. The Linux and macOS bedtools builds can
+  also emit different orders for tied sort keys.
+
+`TestMatrixInventory` checks all Go CLI directories and the canonical commands
+dispatched by samtools, bcftools and seqtk across the two matrices. Help,
+version, aliases and individual plugins are outside that command count.
+The TSV is a conservative inventory of literal argument tokens in Go CLI
+templates, grouped by command. Aliases count separately. Combined short
+flags and attached values can be missed. A spelling in the inventory does
+not imply a successful comparison or prove that a switch affected output.

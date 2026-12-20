@@ -45,7 +45,7 @@ func seqtkMatrix() []Entry {
 	// Build the seq sweep with the expander (FASTQ input).
 	seq := ExpandSpec{
 		Tool: "seqtk", Subcommand: "seq", UsesSubcommand: true,
-		Input: InputFASTQ, Compare: ByteExact, BaseArgs: []string{fq},
+		Input: InputFASTQ, Compare: ByteExact,
 		Flags: []Flag{
 			{Name: "-A", Bool: true},             // FASTQ -> FASTA
 			{Name: "-r", Bool: true},             // reverse complement
@@ -60,6 +60,7 @@ func seqtkMatrix() []Entry {
 	}.Expand()
 	for i := range seq {
 		seq[i].Name = "seqtk_seq_fq_" + seq[i].Name
+		seq[i].Args = append(seq[i].Args, fq)
 	}
 	entries = append(entries, seq...)
 
@@ -136,6 +137,8 @@ func prinseqMatrix() []Entry {
 	// writes no out_good file at all while our filter passes every read
 	// through, so the no-op case is not a meaningful comparison.
 	return []Entry{
+		mk("interaction_length_ns", []string{"-min_len", "140", "-ns_max_n", "2"}, []string{"-l", "140", "-n", "2"}),
+		mk("interaction_both_ends", []string{"-trim_left", "5", "-trim_right", "7"}, []string{"--trim-left", "5", "--trim-right", "7"}),
 		mk("min_len", []string{"-min_len", "95"}, []string{"-l", "95"}),
 		// max_len 160 keeps a real subset (~33k of 40k; reads are 135-165 bp).
 		// A lower threshold like 105 would drop EVERY read, and upstream then
@@ -177,6 +180,7 @@ func sickleMatrix() []Entry {
 		}
 	}
 	entries := []Entry{
+		se("interaction_quality_n", "-n", "-x", "-q", "25", "-l", "50"),
 		se("base"),
 		se("q30", "-q", "30"),
 		se("l30", "-l", "30"),
@@ -222,7 +226,8 @@ func skewerMatrix() []Entry {
 	adapter := "AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC"
 	se := func(name string, ourExtra, upExtra []string) Entry {
 		ours := append([]string{"se", "-i", fq, "-o", "-", "-x", adapter, "-t", "sanger"}, ourExtra...)
-		up := append([]string{"-x", adapter, "-1", "-f", "sanger", fq}, upExtra...)
+		up := append([]string{"-x", adapter, "-1", "-f", "sanger"}, upExtra...)
+		up = append(up, fq)
 		return Entry{
 			Tool: "skewer", UpstreamTool: "skewer", Name: "skewer_se_" + name,
 			Input: InputFASTQ, Compare: ByteExact,
@@ -233,7 +238,7 @@ func skewerMatrix() []Entry {
 	minlen := se("minlen30", []string{"-l", "30"}, []string{"-l", "30"})
 	heavy := se("full_heavy", nil, nil)
 	heavy.Heavy = true
-	return []Entry{base, minlen, heavy}
+	return []Entry{base, minlen, heavy, se("interaction_length_quality", []string{"-l", "60", "-q", "10"}, []string{"-l", "60", "-q", "10"})}
 }
 
 // fastpMatrix covers fastp ours-vs-upstream. The deterministic trimming/

@@ -100,6 +100,11 @@ func bedOverlapJoinTools() []Entry {
 			{Name: "N_f", Flags: []string{"-N", "-f", "0.5"}},
 		},
 	}.Expand()
+	for i := range sub {
+		if sub[i].Name == "flagN" {
+			sub[i].Args = append(sub[i].Args, "-f", "0.75")
+		}
+	}
 	out = append(out, sub...)
 	out = append(out,
 		bt("bedsubtract", "subtract", "reciprocal_r_unsupported", InputBED,
@@ -166,7 +171,7 @@ func bedOverlapJoinTools() []Entry {
 		},
 	}.Expand()
 	for i := range closest {
-		if closest[i].Name == "bedclosest_flagiu" { // -iu requires -D
+		if closest[i].Name == "flagiu" { // -iu requires -D
 			closest[i].Args = append([]string{"-a", "{bed}", "-b", "{bed}"}, "-D", "ref", "-iu")
 			closest[i].Name = "bedclosest_flagiu_with_D"
 		}
@@ -277,9 +282,13 @@ func bedGenomeTools() []Entry {
 		},
 	}.Expand()
 	for i := range slop {
-		if slop[i].Name == "bedslop_flagpct" || slop[i].Name == "bedslop_flags" {
-			// -pct / -s need a -b magnitude; give them one.
-			slop[i].Args = append([]string{"-i", "{bed}", "-g", "{genome}", "-b", "50"}, slop[i].Args[len(slop[i].Args)-1:]...)
+		switch slop[i].Name {
+		case "base":
+			slop[i].Args = append(slop[i].Args, "-b", "10")
+		case "flags":
+			slop[i].Args = append(slop[i].Args, "-l", "25", "-r", "75")
+		case "flagpct":
+			slop[i].Args = append(slop[i].Args, "-b", "0.5")
 		}
 	}
 	out = append(out, slop...)
@@ -299,8 +308,13 @@ func bedGenomeTools() []Entry {
 		},
 	}.Expand()
 	for i := range flank {
-		if flank[i].Name == "bedflank_flags" {
-			flank[i].Args = []string{"-i", "{bed}", "-g", "{genome}", "-b", "50", "-s"}
+		switch flank[i].Name {
+		case "base":
+			flank[i].Args = append(flank[i].Args, "-b", "10")
+		case "flags":
+			flank[i].Args = append(flank[i].Args, "-l", "25", "-r", "75")
+		case "flagpct":
+			flank[i].Args = append(flank[i].Args, "-b", "0.5")
 		}
 	}
 	out = append(out, flank...)
@@ -317,6 +331,7 @@ func bedGenomeTools() []Entry {
 			{Name: "s_pct", Flags: []string{"-s", "0.1", "-pct"}},
 		},
 	}.Expand()
+	shift[0].Args = append(shift[0].Args, "-s", "0")
 	out = append(out, shift...)
 
 	// --- genomecov (interval input + genome) ---
@@ -502,6 +517,7 @@ func bedFormatTools() []Entry {
 			{Name: "g1_c5_count", Flags: []string{"-g", "1", "-c", "5", "-o", "count"}},
 		},
 	}.Expand()
+	groupby[0].Args = append(groupby[0].Args, "-g", "1", "-c", "5", "-o", "median")
 	for i := range groupby {
 		if len(groupby[i].Args) >= 2 && groupby[i].Args[len(groupby[i].Args)-2] == "-o" {
 			groupby[i].Args = append([]string{"-i", "{bed}", "-g", "1", "-c", "5"}, groupby[i].Args[len(groupby[i].Args)-2:]...)

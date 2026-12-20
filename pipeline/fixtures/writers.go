@@ -100,9 +100,15 @@ func writeSAM(path string, contigs []contig, p Params, rng *rand.Rand) error {
 		}
 		mapq := 20 + rng.Intn(40)
 		name := fmt.Sprintf("read%07d", i)
+		nm := 0
+		for j, b := range seq {
+			if b != c.Seq[pos0+j] {
+				nm++
+			}
+		}
 		// QNAME FLAG RNAME POS MAPQ CIGAR RNEXT PNEXT TLEN SEQ QUAL [TAGS]
-		if _, err := fmt.Fprintf(w, "%s\t%d\t%s\t%d\t%d\t%dM\t*\t0\t0\t%s\t%s\tRG:Z:rg1\n",
-			name, flag, c.Name, pos0+1, mapq, rl, seq, qual); err != nil {
+		if _, err := fmt.Fprintf(w, "%s\t%d\t%s\t%d\t%d\t%dM\t*\t0\t0\t%s\t%s\tRG:Z:rg1\tNM:i:%d\n",
+			name, flag, c.Name, pos0+1, mapq, rl, seq, qual, nm); err != nil {
 			return err
 		}
 	}

@@ -37,6 +37,15 @@ const (
 type CompareMode string
 
 const (
+	// VCFRecords compares data rows when equivalent commands emit different headers.
+	VCFRecords CompareMode = "VCFRecords"
+	// CNVRegions compares the RG records in upstream summary output.
+	CNVRegions CompareMode = "CNVRegions"
+	// PolysomyCalls compares per-chromosome calls in upstream dist.dat.
+	PolysomyCalls CompareMode = "PolysomyCalls"
+)
+
+const (
 	// ByteExact requires provenance-stripped stdout/output-file equality.
 	// This is the default and strongest mode; use it wherever the upstream
 	// output is deterministic and reproducible.
@@ -149,7 +158,7 @@ type Entry struct {
 	// as `bgzip -r` writing "<file>.gzi": copy {vcf} to "{out}.vcf.gz", run on
 	// that copy, then list the sibling artifact (".vcf.gz.gzi") in OutputFiles.
 	// Each side gets an isolated copy so the two runs never collide. Implies the
-	// output-prefix path (OutputFiles must be set).
+	// output-prefix path. A copy can also be used with stdout comparison.
 	CopyToOut map[string]string
 }
 

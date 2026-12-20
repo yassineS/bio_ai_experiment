@@ -70,6 +70,9 @@ func vcftoolsMatrix() []Entry {
 		single("recode_heavy", ".recode.vcf", "--recode", "--recode-INFO-all"),
 
 		// --- Modes that need >1 sample (multi-sample VCF) ---
+		multiS("interaction_counts_region", ".frq.count", "--counts", "--chr", "chr2", "--from-bp", "1000", "--to-bp", "40000", "--minQ", "30"),
+		multiS("interaction_missing_filter", ".imiss", "--missing-indv", "--minDP", "10", "--min-alleles", "2", "--max-alleles", "2"),
+		multiS("interaction_freq_samples", ".frq", "--freq", "--indv", "sample2", "--indv", "sample10", "--remove-filtered-all"),
 		multiS("het_multi", ".het", "--het"),
 		multiS("relatedness", ".relatedness", "--relatedness"),
 		multiS("relatedness2", ".relatedness2", "--relatedness2"),

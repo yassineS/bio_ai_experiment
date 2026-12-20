@@ -24,7 +24,8 @@ import (
 // v6: added a name-collated BAM (reads.namesorted.bam) for samtools fixmate.
 // v7: added a samples rename file (samples.txt) for bcftools reheader -s.
 // v8: added a phased multi-sample VCF (variants.phased.vcf) for vcftools --hap-r2.
-const manifestVersion = 8
+// v9: add reference-derived edit distances to alignment records for -ed.
+const manifestVersion = 9
 
 // Manifest records what was generated for one scale tier so the runner can
 // resolve fixture paths and decide whether a cached set is still valid.

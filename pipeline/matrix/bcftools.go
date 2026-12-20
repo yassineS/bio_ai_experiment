@@ -65,15 +65,15 @@ func bcftoolsViewMatrix() []Entry {
 		Compare:        ByteExact,
 		BaseArgs:       []string{"-H", "{vcf_plain}"},
 		Flags: []Flag{
-			{Name: "-v", Values: []string{"snps", "indels"}},   // include variant type
-			{Name: "-V", Values: []string{"indels"}},           // exclude variant type
-			{Name: "-i", Values: []string{"QUAL>30", "DP>40"}}, // include expression
-			{Name: "-e", Values: []string{"QUAL<30"}},          // exclude expression
-			{Name: "-O", Values: []string{"v"}},                // uncompressed VCF output
+			{Name: "-v", Values: []string{"snps", "indels"}},        // include variant type
+			{Name: "-V", Values: []string{"indels"}},                // exclude variant type
+			{Name: "-i", Values: []string{"QUAL>30", "INFO/DP>40"}}, // include expression
+			{Name: "-e", Values: []string{"QUAL<30"}},               // exclude expression
+			{Name: "-O", Values: []string{"v"}},                     // uncompressed VCF output
 		},
 		Combos: []Combo{
 			{Name: "snps_qual", Flags: []string{"-v", "snps", "-i", "QUAL>30"}},
-			{Name: "indels_dp", Flags: []string{"-v", "indels", "-i", "DP>20"}},
+			{Name: "indels_dp", Flags: []string{"-v", "indels", "-i", "INFO/DP>20"}},
 			{Name: "excl_snps_qual", Flags: []string{"-V", "snps", "-e", "QUAL<20"}},
 		},
 	}.Expand()
@@ -114,8 +114,8 @@ func bcftoolsQueryMatrix() []Entry {
 		q("chrom_pos_ref_alt", `%CHROM\t%POS\t%REF\t%ALT\n`),
 		q("info_dp", `%CHROM\t%POS\t%INFO/DP\n`),
 		q("qual_filter", `%CHROM\t%POS\t%QUAL\t%FILTER\n`),
-		q("info_dp_filtered", `%CHROM\t%POS\t%INFO/DP\n`, "-i", "DP>30"),
-		q("info_dp_excluded", `%CHROM\t%POS\t%INFO/DP\n`, "-e", "DP<30"),
+		q("info_dp_filtered", `%CHROM\t%POS\t%INFO/DP\n`, "-i", "INFO/DP>30"),
+		q("info_dp_excluded", `%CHROM\t%POS\t%INFO/DP\n`, "-e", "INFO/DP<30"),
 		mkBcf("query", "query_gt_multi", InputVCFMulti, ByteExact, "-f", `%CHROM:%POS[\t%GT]\n`, "{vcf_multi}"),
 		mkBcf("query", "query_list_samples", InputVCFMulti, ByteExact, "-l", "{vcf_multi}"),
 		func() Entry {
@@ -135,14 +135,11 @@ func bcftoolsNormFilterSort() []Entry {
 		mkBcf("norm", "norm_dedup", InputVCFPlain, ByteExact, "-d", "all", "{vcf_plain}"),
 		mkBcf("norm", "norm_check_ref", InputVCFPlain, ByteExact, "-c", "w", "-f", "{fasta}", "{vcf_plain}"),
 	}
-	// filter is compared body-only (-H): like bcftools view, the full-header
-	// output differs only in the position of the auto-inserted / newly-added
-	// ##FILTER lines (and our soft-filter ##FILTER Description text differs from
-	// upstream's). The FILTER-column DATA the filters set is what matters and is
-	// byte-exact body-only.
+	// filter has no -H. Compare the records, including the FILTER column,
+	// separately from version-dependent FILTER header descriptions.
 	filter := ExpandSpec{
 		Tool: "bcftools", Subcommand: "filter", UsesSubcommand: true,
-		Input: InputVCFPlain, Compare: ByteExact, BaseArgs: []string{"-H", "{vcf_plain}"},
+		Input: InputVCFPlain, Compare: VCFRecords, BaseArgs: []string{"{vcf_plain}"},
 		Flags: []Flag{
 			{Name: "-e", Values: []string{"QUAL<30"}},
 			{Name: "-i", Values: []string{"QUAL>=30"}},
@@ -152,6 +149,7 @@ func bcftoolsNormFilterSort() []Entry {
 			{Name: "snpgap", Flags: []string{"-g", "3"}},
 		},
 	}.Expand()
+	filter[0].Args = []string{"-i", "QUAL>=0", "{vcf_plain}"}
 	for i := range filter {
 		filter[i].Name = "filter_" + filter[i].Name
 	}

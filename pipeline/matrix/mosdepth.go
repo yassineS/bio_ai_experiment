@@ -66,6 +66,7 @@ func mosdepthMatrix() []Entry {
 		return e
 	}()
 	entries = append(entries,
+		mk("interaction_regions", regionsOnly, "-n", "-x", "-Q", "20", "-b", bed),
 		mk("by_bed_regions", regionsOnly, "--by", bed),
 		mk("by_window_regions", regionsOnly, "--by", "500"),
 		byBedThresh,

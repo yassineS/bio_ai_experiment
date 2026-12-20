@@ -76,7 +76,17 @@ func (r result) pct() float64 {
 
 func main() {
 	toolsDir := flag.String("tools", "", "path to the tools/ directory (default: auto-detected from the repo root)")
+	audit := flag.Bool("matrix", false, "report literal flag usage in the option and chr20 matrices as TSV")
 	flag.Parse()
+	if *audit {
+		entries, err := parseUpstream(upstreamData)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		reportMatrix(entries)
+		return
+	}
 
 	dir, err := resolveToolsDir(*toolsDir)
 	if err != nil {

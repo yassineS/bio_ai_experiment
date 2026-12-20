@@ -39,7 +39,7 @@ func smokeSamtoolsView() []Entry {
 		},
 	}.Expand()
 	for i := range bam {
-		bam[i].Name = "view_bam_" + bam[i].Name
+		bam[i].Name = "smoke_view_bam_" + bam[i].Name
 	}
 
 	cram := []Entry{
@@ -90,7 +90,7 @@ func smokeBcftools() []Entry {
 		},
 	}.Expand()
 	for i := range view {
-		view[i].Name = "view_" + view[i].Name
+		view[i].Name = "smoke_view_" + view[i].Name
 	}
 
 	query := []Entry{
