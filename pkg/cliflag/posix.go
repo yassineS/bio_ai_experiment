@@ -77,8 +77,14 @@ func Normalize(fs *flag.FlagSet, args []string) ([]string, error) {
 			// Bare dash is stdin/stdout; empty stays empty. Pass through.
 			out = append(out, arg)
 		case len(arg) >= 2 && arg[0] == '-' && arg[1] == '-':
-			// Long option ("--foo" / "--foo=bar"): hand straight to flag.
+			// As for short options, a required value belongs to this
+			// option even when it looks like another cluster of flags.
 			out = append(out, arg)
+			name, inline := flagName(arg)
+			if !inline && fs.Lookup(name) != nil && !isBoolFlag(fs, name) && i+1 < len(args) {
+				i++
+				out = append(out, args[i])
+			}
 		case arg[0] == '-':
 			// Short-option cluster: "-XYZ...".
 			expanded, wantsNext, err := expandCluster(fs, arg)

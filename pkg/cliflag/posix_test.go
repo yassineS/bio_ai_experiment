@@ -323,3 +323,15 @@ func TestIsBoolFlag(t *testing.T) {
 		t.Fatalf("unknown flag should not report bool")
 	}
 }
+
+func TestLongOptionConsumesDashPrefixedValue(t *testing.T) {
+	fs := flag.NewFlagSet("long", flag.ContinueOnError)
+	threads := fs.Int("threads", 0, "")
+	name := fs.String("name", "", "")
+	if err := Parse(fs, []string{"reads.bam", "--threads", "-1", "--name", "-bS"}); err != nil {
+		t.Fatal(err)
+	}
+	if *threads != -1 || *name != "-bS" || !reflect.DeepEqual(fs.Args(), []string{"reads.bam"}) {
+		t.Fatalf("threads=%d name=%q args=%q", *threads, *name, fs.Args())
+	}
+}
