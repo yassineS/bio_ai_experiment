@@ -127,6 +127,12 @@ type Entry struct {
 	// Compare selects the comparison strategy. Defaults to ByteExact when empty.
 	Compare CompareMode
 
+	// ExpectedExit is the nonzero exit status required from both invocations
+	// for a usage case. Such cases require ByteExact with no output files,
+	// identical raw stdout and stderr, and a nonblank stderr diagnostic.
+	// Zero uses the regular successful-exit comparison.
+	ExpectedExit int
+
 	// Tolerance overrides the default relative numeric tolerance used by the
 	// Similarity comparison for THIS entry (0 means use the package default,
 	// 1e-6). It exists for paths whose only divergence is a glibc-version-

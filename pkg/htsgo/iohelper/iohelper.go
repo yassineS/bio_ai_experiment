@@ -135,7 +135,13 @@ func OpenReader(filename string) (io.ReadCloser, error) {
 		return &noCloseReader{os.Stdin}, nil
 	}
 
-	src, err := openSource(filename)
+	return OpenReaderAuto(filename)
+}
+
+// OpenReaderAuto opens a file like OpenReader but also recognizes gzip and
+// BGZF on standard input. Closing the reader leaves standard input open.
+func OpenReaderAuto(filename string) (io.ReadCloser, error) {
+	src, err := OpenRaw(filename)
 	if err != nil {
 		return nil, err
 	}

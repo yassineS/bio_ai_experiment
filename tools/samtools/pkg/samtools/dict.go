@@ -2,13 +2,13 @@ package samtools
 
 import (
 	"bufio"
-	"crypto/md5"
-	"encoding/hex"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/hfile"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/iohelper"
 )
 
@@ -30,17 +30,23 @@ type DictOptions struct {
 	AliasFromHeader bool
 	// NoHeader, when true (-H), suppresses the @HD line.
 	NoHeader bool
+	// AltPath is a SAM-like list of alternate loci. Nil omits the list.
+	AltPath *string
+	// Set flags distinguish explicitly empty tags from omitted options.
+	AssemblySet, SpeciesSet, URISet bool
 }
 
 // DictEntry is one @SQ row emitted by `samtools dict`.
 type DictEntry struct {
-	Name     string
-	Length   int
-	M5       string
-	URI      string
-	Assembly string
-	Species  string
-	Aliases  []string
+	Name                            string
+	Length                          int
+	M5                              string
+	URI                             string
+	Assembly                        string
+	Species                         string
+	Aliases                         []string
+	Alternate                       bool
+	AssemblySet, SpeciesSet, URISet bool
 }
 
 // FormatSAM returns the textual @SQ line for this entry, terminated by a
@@ -54,22 +60,22 @@ func (e DictEntry) FormatSAM() string {
 		sb.WriteString("\tM5:")
 		sb.WriteString(e.M5)
 	}
-	// Field order matches upstream `samtools dict` exactly:
-	// SN, LN, M5, [AN], [UR], [AS], [SP]. (AH — for alt-locus
-	// sequences — is not yet supported.)
+	if e.Alternate {
+		sb.WriteString("\tAH:*")
+	}
 	for _, al := range e.Aliases {
 		sb.WriteString("\tAN:")
 		sb.WriteString(al)
 	}
-	if e.URI != "" {
+	if e.URISet || e.URI != "" {
 		sb.WriteString("\tUR:")
 		sb.WriteString(e.URI)
 	}
-	if e.Assembly != "" {
+	if e.AssemblySet || e.Assembly != "" {
 		sb.WriteString("\tAS:")
 		sb.WriteString(e.Assembly)
 	}
-	if e.Species != "" {
+	if e.SpeciesSet || e.Species != "" {
 		sb.WriteString("\tSP:")
 		sb.WriteString(e.Species)
 	}
@@ -100,98 +106,143 @@ func aliasName(name string) string {
 	return an
 }
 
-// Dict streams a FASTA file and emits the corresponding sequence
-// dictionary (`@HD` + one `@SQ` per record) to w. The MD5 is computed
-// over the uppercased, whitespace-stripped sequence — matching
-// `samtools dict` (and Picard `CreateSequenceDictionary`).
+// Dict streams a FASTA or FASTQ input and writes SAM dictionary records.
 func Dict(in io.Reader, w io.Writer, opts DictOptions) error {
-	br := bufio.NewReader(in)
-	bw := bufio.NewWriter(w)
-	defer bw.Flush()
+	alt, err := readDictAlt(opts.AltPath)
+	if err != nil {
+		return err
+	}
+	return writeDict(in, w, opts, alt)
+}
 
+func writeDict(in io.Reader, w io.Writer, opts DictOptions, alt map[string]bool) error {
+	bw := bufio.NewWriter(w)
 	if !opts.NoHeader {
 		if _, err := bw.WriteString("@HD\tVN:1.0\tSO:unsorted\n"); err != nil {
 			return err
 		}
 	}
-
-	var (
-		entry  DictEntry
-		hasher = md5.New()
-		length int
-		open   bool
-	)
-
-	flush := func() error {
-		if !open {
-			return nil
+	err := readDictSequences(in, func(name string, length int, m5 string) error {
+		e := DictEntry{Name: name, Length: length, M5: m5, Alternate: alt[name],
+			Assembly: opts.Assembly, Species: opts.Species, URI: opts.URI,
+			AssemblySet: opts.AssemblySet, SpeciesSet: opts.SpeciesSet, URISet: opts.URISet}
+		if opts.AliasFromHeader {
+			e.Aliases = []string{aliasName(name)}
 		}
-		entry.Length = length
-		entry.M5 = hex.EncodeToString(hasher.Sum(nil))
-		_, err := bw.WriteString(entry.FormatSAM())
+		_, err := bw.WriteString(e.FormatSAM())
 		return err
-	}
-
-	scan := bufio.NewScanner(br)
-	scan.Buffer(make([]byte, 0, 64*1024), 32*1024*1024)
-	for scan.Scan() {
-		line := scan.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		if line[0] == '>' {
-			if err := flush(); err != nil {
-				return err
-			}
-			open = true
-			length = 0
-			hasher.Reset()
-			head := strings.TrimSpace(string(line[1:]))
-			fields := strings.Fields(head)
-			entry = DictEntry{
-				Assembly: opts.Assembly,
-				Species:  opts.Species,
-				URI:      opts.URI,
-			}
-			if len(fields) > 0 {
-				entry.Name = fields[0]
-				if opts.AliasFromHeader {
-					entry.Aliases = []string{aliasName(entry.Name)}
-				}
-			}
-			continue
-		}
-		// Sequence line — uppercase and feed to MD5.
-		for _, c := range line {
-			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-				continue
-			}
-			if c >= 'a' && c <= 'z' {
-				c -= 32
-			}
-			hasher.Write([]byte{c})
-			length++
-		}
-	}
-	if err := scan.Err(); err != nil {
-		return err
-	}
-	return flush()
-}
-
-// DictFile is the high-level CLI entry point: opens path (transparently
-// gunzipping if needed), fills in the URI default when none was given,
-// and writes the dictionary to w.
-func DictFile(path string, w io.Writer, opts DictOptions) error {
-	in, err := iohelper.OpenReader(path)
+	})
+	// Preserve completed records if the next one has malformed quality.
+	flushErr := bw.Flush()
 	if err != nil {
 		return err
 	}
-	defer in.Close()
-	if opts.URI == "" && path != "-" {
-		if abs, err := filepath.Abs(path); err == nil {
-			opts.URI = "file://" + abs
+	return flushErr
+}
+
+// The alternate-locus file may lack @SQ records. Only its first column
+// is significant and a space is not a column separator.
+func readDictAlt(path *string) (map[string]bool, error) {
+	if path == nil {
+		return nil, nil
+	}
+	if *path == "" {
+		return nil, fmt.Errorf("Cannot open empty alternate-locus path")
+	}
+	r, err := iohelper.OpenReaderAuto(*path)
+	if err != nil {
+		return nil, fmt.Errorf("Cannot open %s: %w", *path, err)
+	}
+	defer r.Close()
+	names := make(map[string]bool)
+	br := bufio.NewReader(r)
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil && err != io.EOF {
+			return nil, fmt.Errorf("Error reading %q: %w", *path, err)
+		}
+		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if line != "" && line[0] != '@' {
+			name, _, _ := strings.Cut(line, "\t")
+			names[name] = true
+		}
+		if err == io.EOF {
+			return names, nil
 		}
 	}
-	return Dict(in, w, opts)
+}
+
+// DictFile opens path, resolves the default URI and writes the dictionary to w.
+func DictFile(path string, w io.Writer, opts DictOptions) error {
+	return DictFileOutput(path, nil, w, opts)
+}
+
+// DictFileOutput opens both inputs before creating the optional output file.
+// A nil output writes to stdout. An explicit output is a literal filename.
+func DictFileOutput(path string, output *string, stdout io.Writer, opts DictOptions) error {
+	alt, err := readDictAlt(opts.AltPath)
+	if err != nil {
+		return err
+	}
+	if path == "" {
+		return fmt.Errorf("Cannot open empty input path")
+	}
+	in, err := iohelper.OpenReaderAuto(path)
+	if err != nil {
+		return fmt.Errorf("Cannot open %s: %w", path, err)
+	}
+	defer in.Close()
+	if !opts.URISet && opts.URI == "" && path != "-" && !hfile.IsRemote(path) {
+		// Preserve ".." until after symlinks in earlier components resolve.
+		absolute := path
+		if !filepath.IsAbs(path) {
+			wd, err := os.Getwd()
+			if err != nil {
+				return err
+			}
+			absolute = wd + string(filepath.Separator) + path
+		}
+		real, err := filepath.EvalSymlinks(absolute)
+		if err != nil {
+			return err
+		}
+		opts.URI = "file://" + real
+	}
+	if output == nil {
+		return writeDict(in, stdout, opts, alt)
+	}
+	// Opening the same inode for writing would truncate the input before
+	// reading the first record. Check links as well as identical paths.
+	if dst, err := os.Stat(*output); err == nil && dst.Mode().IsRegular() {
+		for _, input := range []*string{&path, opts.AltPath} {
+			if input == nil || hfile.IsRemote(*input) {
+				continue
+			}
+			var src os.FileInfo
+			if *input == "-" {
+				src, err = os.Stdin.Stat()
+			} else {
+				src, err = os.Stat(*input)
+			}
+			if err != nil {
+				return err
+			}
+			if os.SameFile(src, dst) {
+				return fmt.Errorf("Cannot open %s for writing: same file as input %s", *output, *input)
+			}
+		}
+	}
+	out, err := os.Create(*output)
+	if err != nil {
+		return fmt.Errorf("Cannot open %s for writing: %w", *output, err)
+	}
+	err = writeDict(in, out, opts, alt)
+	closeErr := out.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return fmt.Errorf("Error closing %q: %w", *output, closeErr)
+	}
+	return nil
 }

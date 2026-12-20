@@ -107,6 +107,8 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_consensus_pileup", "consensus -f pileup", NeedBAM, "consensus", "-f", "pileup", phBAM),
 
 		// metadata / index-like commands.
+		// The first tab-delimited column supplies the set of names for AH.
+		stdout(t, "samtools_dict_tags", "dict aliases and alternate loci", NeedRef|NeedBED, "dict", "--alternative-name", "--no-header", "--alt", phBED, "--assembly", "GRCh38", "--species", "Homo sapiens", "--uri", "urn:reference", phRef),
 		stdout(t, "samtools_dict", "dict", NeedRef, "dict", phRef),
 		{Tool: t, Name: "samtools_faidx", Subcommand: "faidx", Need: NeedRef, Post: PostFile, WriteOut: ".fai",
 			OurArgs: []string{"faidx", "--fai-idx", phOut, phRef}},

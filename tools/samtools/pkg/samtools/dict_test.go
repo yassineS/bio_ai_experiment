@@ -2,6 +2,9 @@ package samtools
 
 import (
 	"bytes"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -68,5 +71,36 @@ func TestDict_AliasChrPrefix(t *testing.T) {
 		if anIdx < 0 || m5Idx < 0 || anIdx < m5Idx {
 			t.Errorf("alias for %q: AN not positioned after M5 in %q", tc.name, got)
 		}
+	}
+}
+
+func TestDictRejectsInputAsOutput(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ref.fa")
+	link := filepath.Join(dir, "linked")
+	const fasta = ">toy\nACGT\n"
+	if err := os.WriteFile(path, []byte(fasta), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, out := range []string{path, link} {
+		if err := DictFileOutput(path, &out, io.Discard, DictOptions{}); err == nil {
+			t.Fatal("accepted input as output")
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != fasta {
+			t.Fatalf("input changed: %q %v", data, err)
+		}
+	}
+}
+
+type failingDictWriter struct{}
+
+func (failingDictWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestDictReportsFlushError(t *testing.T) {
+	if err := Dict(strings.NewReader(">toy\nACGT\n"), failingDictWriter{}, DictOptions{}); err != io.ErrClosedPipe {
+		t.Fatalf("got %v, want closed pipe", err)
 	}
 }

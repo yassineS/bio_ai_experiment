@@ -40,6 +40,7 @@ samtools view     [options] <in.bam|in.sam> [region ...]
 samtools sort     [options] <in.bam|in.sam>
 samtools index    [options] <input> [output.index]
 samtools index    -M [options] <input> [...]
+samtools dict     [options] <ref.fa|ref.fa.gz>
 samtools idxstats [-@ threads] [-X] <input> [index]
 samtools quickcheck [-qvu] <input> [...]
 samtools flagstat [-@ threads] [-O json|tsv] <in.bam|in.sam|in.cram>
@@ -360,6 +361,18 @@ samtools fastq -T NM paired.bam > tagged.fq
 Run `samtools flags` for the bit table. Pass decimal, octal, hexadecimal or
 comma-separated names to print the mask in each representation.
 For example, `samtools flags 65 0x41 PAIRED,READ1` prints three equivalent rows.
+
+### `samtools dict`
+
+Build a sequence dictionary with `samtools dict -A -l ref.alt -o ref.dict ref.fa`.
+The first column of the tab-delimited alternate-locus file identifies sequences
+that receive `AH:*`. The `-A` option adds aliases independently. Use `-H` to
+suppress the header and `-a`, `-s` and `-u` to set assembly, species and URI.
+The default URI resolves local symlinks. Standard input has no default URI.
+
+The dictionary streams long sequences in bounded chunks. Sequence lengths and
+M5 values use uppercase printable ASCII after removing whitespace. A malformed
+FASTQ quality section produces a nonzero exit and leaves completed entries intact.
 
 ### `samtools quickcheck`
 

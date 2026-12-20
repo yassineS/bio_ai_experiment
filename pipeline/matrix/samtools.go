@@ -5,6 +5,19 @@ package matrix
 // decoder for BAM output so compression choices do not affect the result.
 
 func init() {
+	for _, tc := range []struct{ name, option string }{{"help", "--help"}, {"short_help", "-h"}, {"usage", "-?"}} {
+		e := mkSam("dict", "dict_"+tc.name, InputFASTA, ByteExact, tc.option)
+		e.ExpectedExit = 1
+		Register(e)
+	}
+	Register(mkSam("dict", "dict_alias", InputFASTA, ByteExact, "--alias", "--assembly", "sample", "--species", "human", "--uri", "urn:sample", "--alt", "{dict_alt}", "{fasta}"))
+	Register(mkSam("dict", "dict_fastq", InputFASTQ, ByteExact, "--alternative-name", "--no-header", "{fastq}"))
+	for _, tc := range []struct{ name, option string }{{"short", "-o"}, {"long", "--output"}} {
+		e := mkSam("dict", "dict_output_"+tc.name, InputFASTA, DirContents, "-A", "-H", "-l", "{dict_alt}", "-u", "urn:alt", tc.option, "{out}.dict", "{fasta}")
+		e.OutputFiles = []string{".dict"}
+		Register(e)
+	}
+
 	Register(mkSam("quickcheck", "quickcheck_batch", InputBAM, ByteExact, "-vvv", "{sam}", "{bam}", "{cram}"))
 	Register(mkSam("quickcheck", "quickcheck_unmapped", InputFASTQ, ByteExact, "-q", "-v", "-u", "{fastq}", "{fasta}"))
 

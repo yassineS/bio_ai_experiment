@@ -1819,3 +1819,10 @@ directory” for an existing file containing the first 70 bytes of a valid
 CRAM. The Go command reports the header decoding error and preserves the
 failed filename and exit status 2. The regression case is in
 `tools/samtools/cmd/samtools/quickcheck_parity_test.go`.
+
+## samtools dict silently discards an incomplete FASTQ record
+
+Samtools 1.25 stops at a truncated FASTQ quality section and exits successfully,
+even if the dictionary is missing records. The Go command preserves complete
+entries and reports the quality error with exit status 1. See
+`tools/samtools/cmd/samtools/dict_parity_test.go`.

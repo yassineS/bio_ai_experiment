@@ -138,85 +138,95 @@ func runQuickcheck(args []string) int {
 
 // ----- dict -------------------------------------------------------------
 
-const dictUsage = `samtools dict - emit a sequence dictionary from FASTA.
+/*  Usage text from samtools 1.25 dict.c.
 
-Usage:
-  samtools dict [options] <ref.fa>
+    Copyright (C) 2015, 2020, 2026 Genome Research Ltd.
 
-Options:
-  -a, --assembly NAME    Populate the @SQ AS: tag.
-  -s, --species SPECIES  Populate the @SQ SP: tag.
-  -u, --uri URI          Populate the @SQ UR: tag (default file://<path>).
-  -A, --alias            Add an AN: tag of alternate names by adding or
-                         removing a leading "chr" prefix (with chrM/chrMT/MT
-                         mitochondrial synonyms).
-  -H                     Suppress the @HD header line.
-  -o, --output PATH      Output path (default stdout).
-  -h, --help             Show this help.
-  -v, --version          Show version.
+    Author: Shane McCarthy <sm15@sanger.ac.uk>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.  */
+
+const dictUsage = `
+About:   Create a sequence dictionary file from a fasta file
+Usage:   samtools dict [options] <file.fa|file.fa.gz>
+
+Options: -a, --assembly STR    assembly
+         -A, --alias, --alternative-name
+                               add AN tag by adding/removing 'chr'
+         -H, --no-header       do not print @HD line
+         -l, --alt FILE        add AH:* tag to alternate locus sequences
+         -o, --output FILE     file to write out dict file [stdout]
+         -s, --species STR     species
+         -u, --uri STR         URI [file:///abs/path/to/file.fa]
+
 `
 
 func runDict(args []string) int {
 	fs := flag.NewFlagSet("samtools dict", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var (
-		assembly string
-		species  string
-		uri      string
-		alias    bool
-		noHdr    bool
-		outPath  string
-		showHelp bool
-		showVer  bool
-	)
-	cliflag.StringVar(fs, &assembly, "a", "assembly", "", "")
-	cliflag.StringVar(fs, &species, "s", "species", "", "")
-	cliflag.StringVar(fs, &uri, "u", "uri", "", "")
-	cliflag.BoolVar(fs, &alias, "A", "alias", false, "")
-	fs.BoolVar(&noHdr, "H", false, "")
-	cliflag.StringVar(fs, &outPath, "o", "output", "", "")
-	fs.BoolVar(&showHelp, "h", false, "")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "v", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-	// Upstream dict (dict.c getopt "?AhHa:l:s:u:o:") accepts -l FILE, a file
-	// of alternative sequence names. This port does not emit AN: aliases from
-	// such a file yet, so -l is an accepted value-taking no-op kept for
-	// compatibility (and so bundled clusters parse).
-	var altNames string
-	cliflag.StringVar(fs, &altNames, "l", "alt-names", "", "Alt-names file (accepted no-op)")
-
-	if err := cliflag.Parse(fs, args); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	var opts samtools.DictOptions
+	var help, showVersion bool
+	var output *string
+	cliflag.StringVar(fs, &opts.Assembly, "a", "assembly", "", "")
+	cliflag.StringVar(fs, &opts.Species, "s", "species", "", "")
+	cliflag.StringVar(fs, &opts.URI, "u", "uri", "", "")
+	cliflag.BoolVar(fs, &opts.AliasFromHeader, "A", "alias", false, "")
+	fs.BoolVar(&opts.AliasFromHeader, "alternative-name", false, "")
+	cliflag.BoolVar(fs, &opts.NoHeader, "H", "no-header", false, "")
+	cliflag.BoolVar(fs, &help, "h", "help", false, "")
+	fs.BoolVar(&help, "?", false, "")
+	cliflag.BoolVar(fs, &showVersion, "v", "version", false, "")
+	for _, name := range []string{"l", "alt", "alt-names"} {
+		fs.Func(name, "Alternate-locus list", func(v string) error { opts.AltPath = &v; return nil })
+	}
+	for _, name := range []string{"o", "output"} {
+		fs.Func(name, "Output file", func(v string) error { output = &v; return nil })
+	}
+	if err := cliflag.Parse(fs, args); err != nil || help {
 		fmt.Fprint(os.Stderr, dictUsage)
-		return 2
+		return 1
 	}
-	_ = altNames
-	if showHelp {
-		fmt.Print(dictUsage)
-		return 0
-	}
-	if showVer {
+	if showVersion {
 		fmt.Println(version)
 		return 0
 	}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "a", "assembly":
+			opts.AssemblySet = true
+		case "s", "species":
+			opts.SpeciesSet = true
+		case "u", "uri":
+			opts.URISet = true
+		}
+	})
+	path := fs.Arg(0)
 	if fs.NArg() == 0 {
-		fmt.Fprint(os.Stderr, dictUsage)
-		return 2
+		if st, err := os.Stdin.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
+			if null, e := os.Stat(os.DevNull); e != nil || !os.SameFile(st, null) {
+				fmt.Fprint(os.Stderr, dictUsage)
+				return 1
+			}
+		}
+		path = "-"
 	}
-	out, err := openOut(outPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools dict: %v\n", err)
-		return 1
-	}
-	defer out.Close()
-	if err := samtools.DictFile(fs.Arg(0), out, samtools.DictOptions{
-		Assembly:        assembly,
-		Species:         species,
-		URI:             uri,
-		AliasFromHeader: alias,
-		NoHeader:        noHdr,
-	}); err != nil {
+	if err := samtools.DictFileOutput(path, output, os.Stdout, opts); err != nil {
 		fmt.Fprintf(os.Stderr, "samtools dict: %v\n", err)
 		return 1
 	}

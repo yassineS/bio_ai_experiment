@@ -7,6 +7,7 @@ package runner
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -85,6 +86,16 @@ func RunEntry(cfg Config, e matrix.Entry) Result {
 		res.Detail = e.Skip
 		return res
 	}
+	if e.ExpectedExit < 0 || e.ExpectedExit > 255 {
+		res.Status = StatusError
+		res.Detail = fmt.Sprintf("invalid ExpectedExit %d", e.ExpectedExit)
+		return res
+	}
+	if e.ExpectedExit != 0 && (e.CompareModeOrDefault() != matrix.ByteExact || len(e.OutputFiles) > 0) {
+		res.Status = StatusError
+		res.Detail = "nonzero ExpectedExit requires ByteExact with no output files"
+		return res
+	}
 
 	var oursBin string
 	var err error
@@ -103,6 +114,15 @@ func RunEntry(cfg Config, e matrix.Entry) Result {
 		res.Status = StatusError
 		res.Detail = err.Error()
 		return res
+	}
+	if e.ExpectedExit != 0 {
+		for _, bin := range []string{oursBin, upBin} {
+			if err := checkExpectedExitScript(bin); err != nil {
+				res.Status = StatusError
+				res.Detail = err.Error()
+				return res
+			}
+		}
 	}
 
 	// When the entry writes to an output prefix (vcftools/mosdepth), each side
@@ -199,7 +219,7 @@ func RunEntry(cfg Config, e matrix.Entry) Result {
 	// modes (BGZFDecoded/BAMDecoded need the full bytes to feed a decoder;
 	// Similarity needs field-by-field line comparison; OutputFiles reads files
 	// off disk) keep the buffered timedRun path below.
-	if !usesOutPrefix && e.CompareModeOrDefault() == matrix.ByteExact {
+	if e.ExpectedExit == 0 && !usesOutPrefix && e.CompareModeOrDefault() == matrix.ByteExact {
 		return runByteExactStreaming(res, oursBin, ourArgs, upBin, upArgs)
 	}
 
@@ -211,6 +231,33 @@ func RunEntry(cfg Config, e matrix.Entry) Result {
 	res.UpstreamMs = upDur.Milliseconds()
 	if upDur > 0 {
 		res.TimingRatio = float64(ourDur) / float64(upDur)
+	}
+
+	if e.ExpectedExit != 0 {
+		ourStatus, ourExited := numericExitStatus(ourRunErr)
+		upStatus, upExited := numericExitStatus(upRunErr)
+		switch {
+		case !ourExited || !upExited:
+			res.Status = StatusError
+			res.Detail = fmt.Sprintf("expected exit %d but a command could not exit normally: ours=%v upstream=%v",
+				e.ExpectedExit, ourRunErr, upRunErr)
+		case ourStatus != e.ExpectedExit || upStatus != e.ExpectedExit:
+			res.Status = StatusDiverge
+			res.Detail = fmt.Sprintf("expected exit %d: ours=%d upstream=%d\nours stderr: %s\nupstream stderr: %s",
+				e.ExpectedExit, ourStatus, upStatus, trunc(string(ourErr)), trunc(string(upErr)))
+		case !bytes.Equal(ourOut, upOut):
+			res.Status = StatusDiverge
+			res.Detail = "stdout differs: " + firstDiff(ourOut, upOut)
+		case !bytes.Equal(ourErr, upErr):
+			res.Status = StatusDiverge
+			res.Detail = "stderr differs: " + firstDiff(ourErr, upErr)
+		case len(bytes.TrimSpace(ourErr)) == 0:
+			res.Status = StatusDiverge
+			res.Detail = "expected a nonblank stderr diagnostic"
+		default:
+			res.Status = StatusPass
+		}
+		return res
 	}
 
 	if ourRunErr != nil && upRunErr != nil {
@@ -307,6 +354,37 @@ func RunEntry(cfg Config, e matrix.Entry) Result {
 		res.Detail = cmp.Detail
 	}
 	return res
+}
+
+// checkExpectedExitScript rejects missing or unreadable Perl script paths
+// before the interpreter can report their launch failure as its own exit code.
+func checkExpectedExitScript(bin string) error {
+	if !strings.HasSuffix(bin, ".pl") {
+		return nil
+	}
+	info, err := os.Stat(bin)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("cannot run %q: expected a regular script file", bin)
+	}
+	f, err := os.Open(bin)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func numericExitStatus(err error) (int, bool) {
+	if err == nil {
+		return 0, true
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.Exited() {
+		return exit.ExitCode(), true
+	}
+	return 0, false
 }
 
 // runByteExactStreaming runs both binaries with their stdout streamed through a

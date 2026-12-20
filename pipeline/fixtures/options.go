@@ -75,6 +75,7 @@ chr2	425	452	amp3_R	0	-
 		return err
 	}
 	for k, b := range map[string][]byte{
+		"dict_alt":          []byte("@HD\tVN:1.6\nchr2\t0\tchr1\nchr3\nchr2\n"),
 		"sample_references": []byte(m.Path("fasta") + "\n"),
 		"long_fastq_bgzf":   compressed.Bytes(),
 		"array":             array.Bytes(), "somvcf": vcf.Bytes(), "somtable": table.Bytes(),
