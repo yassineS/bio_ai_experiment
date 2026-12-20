@@ -38,13 +38,16 @@ func (c *countingReader) offset() int64 { return c.n }
 // alignment slices and contribute no entries.
 func BuildCRAI(r io.Reader) ([]CRAIEntry, error) {
 	cr := &countingReader{r: r}
-	br := bufio.NewReader(cr)
-	def, err := readFileDefinition(br)
+	rd, err := NewReader(cr)
 	if err != nil {
 		return nil, err
 	}
-	// readFileDefinition consumed the 26-byte file definition; the first
-	// container begins where the buffered reader's cursor now sits.
+	// Use the same file-header padding rules as sequential reads so the
+	// first indexed offset is the actual start of the data containers.
+	if _, err = rd.ReadSAMHeader(); err != nil {
+		return nil, err
+	}
+	br, def := rd.r, rd.def
 	var entries []CRAIEntry
 	for {
 		// The absolute offset of the next container is the bytes the

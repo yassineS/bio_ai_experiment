@@ -117,6 +117,10 @@ func (rd *Reader) ReadSAMHeader() (*sam.Header, error) {
 	if err != nil {
 		return nil, wrapf(err, "reading the CRAM file-header container")
 	}
+	return c.samHeader()
+}
+
+func (c *Container) samHeader() (*sam.Header, error) {
 	if len(c.Blocks) == 0 {
 		return nil, errFormat("the CRAM file-header container has no blocks")
 	}
@@ -204,6 +208,13 @@ func (rd *Reader) Next() (*Container, error) {
 	// own compressed size), and slices contribute their slice-header
 	// block plus data blocks to the same flat count.
 	limited := &io.LimitedReader{R: rd.r, N: int64(hdr.Length)}
+	// htslib sizes a v2 file-header container before adding 10,000
+	// bytes of padding. The two ITF-8 block sizes may each grow by
+	// one byte. Only allow this discrepancy for that raw header block.
+	v2Header := c.Index == 0 && rd.def.Major == 2 && hdr.NumRecords == 0 && hdr.NumBlocks == 1
+	if v2Header {
+		limited.N += 2
+	}
 	// Each block occupies at least one byte of the container body, so a
 	// declared block count larger than the body is corrupt.
 	if int64(hdr.NumBlocks) > int64(hdr.Length) {
@@ -225,6 +236,22 @@ func (rd *Reader) Next() (*Container, error) {
 		}
 		c.Blocks = append(c.Blocks, blk)
 	}
+	if v2Header {
+		limited.N -= 2
+		if limited.N == -2 && isPaddedV2Header(&c.Blocks[0]) {
+			limited.N = 0
+		}
+	}
+	// samtools reheader -i can leave unallocated space after the
+	// final file-header block. Data containers have no such padding.
+	if limited.N > 0 && c.Index == 0 && hdr.NumRecords == 0 && len(c.Blocks) > 0 &&
+		c.Blocks[0].ContentType == ContentFileHeader && rd.def.hasCRC() {
+		if err := readHeaderPadding(limited); err != nil {
+			rd.done = true
+			rd.lastErr = err
+			return nil, rd.lastErr
+		}
+	}
 	if limited.N != 0 {
 		rd.done = true
 		rd.lastErr = fmt.Errorf("cram: container %d declared length %d but %d bytes unconsumed after %d blocks",
@@ -232,6 +259,34 @@ func (rd *Reader) Next() (*Container, error) {
 		return nil, rd.lastErr
 	}
 	return c, nil
+}
+
+// htslib computes both ITF-8 widths from the unpadded payload size.
+// The text length itself may have changed after an in-place edit.
+func isPaddedV2Header(b *Block) bool {
+	if b.ContentType != ContentFileHeader || b.ContentID != 0 || b.Method != CompRaw ||
+		b.CompressedSize != b.UncompressedSize || b.CompressedSize < v2HeaderPadding+4 {
+		return false
+	}
+	return len(appendITF8(nil, b.CompressedSize)) == 1+len(appendITF8(nil, b.CompressedSize-v2HeaderPadding))
+}
+
+// Check zero fill before accepting spare header space. In particular, an
+// inflated length must not silently consume the start of a data container.
+func readHeaderPadding(r *io.LimitedReader) error {
+	var buf [4096]byte
+	for r.N > 0 {
+		n, err := io.ReadFull(r, buf[:min(r.N, int64(len(buf)))])
+		if err != nil {
+			return fmt.Errorf("cram: file-header padding: %w", eofToUnexpected(err, "padding"))
+		}
+		for _, b := range buf[:n] {
+			if b != 0 {
+				return errFormat("nonzero padding after the file-header blocks")
+			}
+		}
+	}
+	return nil
 }
 
 // Containers reads every remaining container from the stream and
