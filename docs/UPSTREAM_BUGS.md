@@ -1800,6 +1800,13 @@ starts with `ACGT`. The final two bases align at positions 8 and 9.
 The port emits `ACNNNNNGT` for the first nine positions, as checked by
 `TestReferenceSkippedBases`.
 
+## samtools ampliconclip crashes when it cannot open a report
+
+In samtools 1.25, an unavailable parent directory for `-f` or
+`--primer-counts` produced a warning and a segmentation fault on macOS.
+The port returns status 1 with the affected path. The regression in
+`TestAmpliconclipErrorsUpstream` tests these two failures on the port alone.
+
 ## samtools ampliconclip drops aligned bases at a terminal deletion
 
 In samtools 1.25 a right trim ending inside a terminal deletion or reference

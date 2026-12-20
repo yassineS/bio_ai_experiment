@@ -60,7 +60,19 @@ func (o AlignmentOutput) addProgram(h *sam.Header) {
 	}
 }
 
-func (o AlignmentOutput) write(h *sam.Header, emit func(sam.Writer) error) (err error) {
+func (o AlignmentOutput) write(h *sam.Header, emit func(sam.Writer) error) error {
+	return o.withDestination(func(dst alignmentDestination) error { return dst.write(h, emit) })
+}
+
+// Opening the output separately lets commands with multiple destinations
+// validate and open all of them before emitting a header.
+type alignmentDestination struct {
+	dst               io.Writer
+	format, reference string
+	level, threads    int
+}
+
+func (o AlignmentOutput) withDestination(use func(alignmentDestination) error) (err error) {
 	options := strings.Split(o.Format, ",")
 	format := strings.ToLower(options[0])
 	if format == "" {
@@ -104,14 +116,19 @@ func (o AlignmentOutput) write(h *sam.Header, emit func(sam.Writer) error) (err 
 		defer func() { err = errors.Join(err, f.Close()) }()
 		dst = f
 	}
+	return use(alignmentDestination{dst: dst, format: format, level: level, threads: o.Threads, reference: o.Reference})
+}
+
+func (d alignmentDestination) write(h *sam.Header, emit func(sam.Writer) error) error {
+	var err error
 	var w sam.Writer
-	if format == "bam" {
-		w, err = sam.NewBAMWriterOptions(dst, sam.BAMWriterOptions{Level: level, Uncompressed: level == 0, Threads: o.Threads})
+	if d.format == "bam" {
+		w, err = sam.NewBAMWriterOptions(d.dst, sam.BAMWriterOptions{Level: d.level, Uncompressed: d.level == 0, Threads: d.threads})
 		if err == nil {
 			err = w.WriteHeader(h)
 		}
 	} else {
-		w, err = openViewWriter(dst, h, ViewOptions{WithHeader: true, OutputCRAM: format == "cram", Threads: o.Threads, Reference: o.Reference})
+		w, err = openViewWriter(d.dst, h, ViewOptions{WithHeader: true, OutputCRAM: d.format == "cram", Threads: d.threads, Reference: d.reference})
 	}
 	if err != nil {
 		if w != nil {

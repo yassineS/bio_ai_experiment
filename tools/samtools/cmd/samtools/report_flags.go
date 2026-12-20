@@ -155,3 +155,21 @@ func (flags *reportFlags) parseOptions(fs *flag.FlagSet, args []string) error {
 	}
 	return parseErr
 }
+
+// Some samtools options use atoi. Parse the
+// signed decimal prefix regardless of any base prefix or trailing text.
+func decimalPrefixOption(dest *int) func(string) error {
+	return func(s string) error {
+		s = strings.TrimLeft(s, " \t\n\r\v\f")
+		i := 0
+		if len(s) > 0 && (s[0] == '+' || s[0] == '-') {
+			i++
+		}
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		n, _ := strconv.ParseInt(s[:i], 10, 64)
+		*dest = int(int32(n))
+		return nil
+	}
+}

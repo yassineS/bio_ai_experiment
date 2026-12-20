@@ -67,6 +67,8 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_cram_size", "cram-size -v", NeedCRAM, "cram-size", "-v", phCRAM),
 		stdout(t, "samtools_fasta", "fasta -n", NeedBAM, "fasta", "-n", phBAM),
 		stdout(t, "samtools_reset", "reset --no-PG", NeedBAM, "reset", "--no-PG", phBAM),
+		stdout(t, "samtools_ampliconclip_bam", "ampliconclip retained soft clips", NeedBAM|NeedBED, "ampliconclip", "--no-PG", "-b", phBED, "--clipped", "--no-excluded", "--both-ends", "--filter-len", "100", "--original", "-O", "sam", phBAM),
+		stdout(t, "samtools_ampliconclip_cram", "ampliconclip filtered hard clips", NeedCRAM|NeedBED, "ampliconclip", "--no-PG", "-b", phBED, "--hard-clip", "--clipped", "--no-excluded", "--filter-len", "80", "--input-fmt-option", "filter=mapq>30", "-O", "sam", phCRAM),
 		stdout(t, "samtools_bedcov", "bedcov -c -j", NeedBAM|NeedBED, "bedcov", "-c", "-j", phBED, phBAM),
 		stdout(t, "samtools_bedcov_depth", "bedcov filtered depth", NeedBAM|NeedBED, "bedcov", "-H", "-d", "4", "--max-depth", "2", "--min-mq", "20", "-c", "-g", "DUP", "-G", "SECONDARY", phBED, phBAM),
 		stdout(t, "samtools_bedcov_filter", "bedcov alignment filter", NeedBAM|NeedBED, "bedcov", "--input-fmt-option", "filter=mapq>=20 && !flag.dup", "-j", "-c", phBED, phBAM),

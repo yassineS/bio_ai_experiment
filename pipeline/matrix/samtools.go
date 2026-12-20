@@ -112,6 +112,15 @@ func init() {
 		"--primer-counts", "{out}.counts", "-f", "{out}.stats", "--reference", "{fasta}", "--verbosity", "2", "{cram}")
 	clip.OutputFiles = []string{".sam", ".reject.sam", ".counts"}
 	Register(clip)
+	clipFilter := mkSam("ampliconclip", "ampliconclip_input_filter", InputBAM, ByteExact,
+		"--no-PG", "-b", "{primers}", "--write-index", "--hard-clip", "--soft-clip", "-O", "sam", "-o", "{out}.sam",
+		"--input-fmt-option", "filter=mapq>=30 && !flag.dup", "--input-fmt-option", "nthreads=2", "--primer-counts", "{out}.counts", "{bam}")
+	clipFilter.OutputFiles = []string{".sam", ".counts"}
+	Register(clipFilter)
+	Register(mkSam("ampliconclip", "ampliconclip_cram_fields", InputCRAM, ByteExact,
+		"--no-PG", "-b", "{primers}", "--input-fmt-option", "required_fields=255", "-@", "2", "-O", "sam", "{cram}"))
+	Register(mkSam("ampliconclip", "ampliconclip_cram_tags", InputCRAM, ByteExact,
+		"--no-PG", "-b", "{primers}", "--input-fmt-option", "decode_md=0", "--input-fmt-option", "filter=mapq>30", "--both-ends", "--clipped", "--keep-tag", "-O", "sam", "{embedded_cram}"))
 
 	Register(mkSam("checksum", "checksum_default", InputBAM, ByteExact, "{bam}"))
 	Register(mkSam("checksum", "checksum_fields", InputBAM, ByteExact, "-PCMOqvT", "-N", "1000", "-t", "*", "-F", "SUPPLEMENTARY", "{bam}"))

@@ -1,6 +1,7 @@
 package samtools
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,9 @@ import (
 // AmpliconClipOptions selects clipping, filtering and report destinations.
 type AmpliconClipOptions struct {
 	AlignmentOutput
+	Filter                                                           *string
+	RequiredFields                                                   *int
+	DisableMDNM, IgnoreMD5                                           bool
 	BED, Stats, Rejects, Counts, Invocation                          string
 	Hard, Both, Strand, Clipped, Fail, NoExcluded, Original, KeepTag bool
 	Tolerance, FilterLen, FailLen, UnmapLen                          int
@@ -75,14 +79,14 @@ func (o AmpliconClipOptions) clipRecord(r *sam.Record, sites []primerSite, longe
 		return o.NoExcluded, nil
 	}
 	var oa string
-	if o.Original {
-		oa = clipOriginal(r)
-	}
 	reverse := r.Flag&sam.FlagReverse != 0
 	left, right := 0, 0
 	if o.Both || !reverse {
 		left = o.match(sites, int(r.Pos)-1, longest, false)
 		if left > 0 {
+			if o.Original {
+				oa = clipOriginal(r)
+			}
 			if err := trimAmplicon(r, left, true, o.Hard); err != nil {
 				return false, err
 			}
@@ -92,6 +96,9 @@ func (o AmpliconClipOptions) clipRecord(r *sam.Record, sites []primerSite, longe
 	if o.Both || reverse {
 		right = o.match(sites, int(r.Pos)-1+max(1, r.Cigar.ReferenceLength()), longest, true)
 		if right > 0 {
+			if o.Original && left == 0 {
+				oa = clipOriginal(r)
+			}
 			if err := trimAmplicon(r, right, false, o.Hard); err != nil {
 				return false, err
 			}
@@ -173,11 +180,17 @@ func (o AmpliconClipOptions) report(c clipReport, bed primerBED) error {
 	return os.WriteFile(o.Counts, []byte(b.String()), 0666)
 }
 
+// ErrAmpliconClipBED identifies a failure to load the clipping intervals.
+var ErrAmpliconClipBED = errors.New("unable to load bed file")
+
+// ErrAmpliconClipFilter identifies an invalid alignment filter.
+var ErrAmpliconClipFilter = errors.New("ampliconclip: invalid filter")
+
 // AmpliconClip trims alignments at BED intervals and counts affected reads.
 func AmpliconClip(input string, o AmpliconClipOptions) error {
 	bed, err := readPrimerBED(o.BED, o.Strand)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrAmpliconClipBED, err)
 	}
 	longest := make(map[string]int)
 	for name, sites := range bed.sites {
@@ -196,6 +209,23 @@ func AmpliconClip(input string, o AmpliconClipOptions) error {
 			return err
 		}
 	}
+	if cr, ok := rd.(interface {
+		SetRequiredFields(int) error
+		SetIgnoreMD5(bool)
+		DisableMDNM()
+	}); ok {
+		if o.RequiredFields != nil {
+			if err := cr.SetRequiredFields(*o.RequiredFields); err != nil {
+				return err
+			}
+		}
+		if o.DisableMDNM {
+			cr.DisableMDNM()
+		}
+		if o.IgnoreMD5 {
+			cr.SetIgnoreMD5(true)
+		}
+	}
 	h := rd.Header()
 	for _, line := range h.Lines {
 		if line.Tag == "HD" {
@@ -209,6 +239,7 @@ func AmpliconClip(input string, o AmpliconClipOptions) error {
 	o.addProgram(h)
 	var c clipReport
 	process := func(w, reject sam.Writer) error {
+		var keep func(*sam.Record) (bool, error)
 		for {
 			r, err := rd.Read()
 			if err == io.EOF {
@@ -216,6 +247,23 @@ func AmpliconClip(input string, o AmpliconClipOptions) error {
 			}
 			if err != nil {
 				return err
+			}
+			// The input filter runs before clipping, including before totals
+			// and routing to the rejected-read output.
+			if o.Filter != nil {
+				if keep == nil {
+					keep, err = compileRecordFilter(*o.Filter, h)
+					if err != nil {
+						return fmt.Errorf("%w: %w", ErrAmpliconClipFilter, err)
+					}
+				}
+				pass, err := keep(r)
+				if err != nil {
+					return fmt.Errorf("%w: %w", ErrAmpliconClipFilter, err)
+				}
+				if !pass {
+					continue
+				}
 			}
 			drop, err := o.clipRecord(r, bed.sites[r.RName], longest[r.RName], &c)
 			if err != nil {
@@ -245,12 +293,15 @@ func AmpliconClip(input string, o AmpliconClipOptions) error {
 		}
 		return out
 	}
-	err = destination(o.Path).write(h, func(w sam.Writer) error {
+	err = destination(o.Path).withDestination(func(main alignmentDestination) error {
 		if o.Rejects == "" {
-			return process(w, nil)
+			return main.write(h, func(w sam.Writer) error { return process(w, nil) })
 		}
-		out := destination(o.Rejects)
-		return out.write(h, func(reject sam.Writer) error { return process(w, reject) })
+		return destination(o.Rejects).withDestination(func(other alignmentDestination) error {
+			return main.write(h, func(w sam.Writer) error {
+				return other.write(h, func(reject sam.Writer) error { return process(w, reject) })
+			})
+		})
 	})
 	if err != nil {
 		return err

@@ -107,7 +107,10 @@ Clip alignment ends at BED intervals. Output defaults to BAM on stdout.
 Use `--both-ends` for both ends, `--strand` for BED6 strand matching and
 `--hard-clip` to trim the sequence and qualities. The `-f` option saves
 the summary. Use `--primer-counts` and `--rejects-file` for per-interval
-counts and filtered records.
+counts and filtered records. An input filter supplied through
+`--input-fmt-option` runs before the clipping statistics are counted.
+Clipping can change coordinate order. Like samtools 1.25, this command
+accepts `--write-index` without creating an index.
 
 ### `samtools ampliconstats`
 

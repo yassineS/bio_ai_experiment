@@ -22,6 +22,18 @@ type primerBED struct {
 	sites map[string][]primerSite
 }
 
+// PrimerBEDFormatError carries the input location and parsed column count.
+type PrimerBEDFormatError struct {
+	Line, Parsed, Required int
+	BadStrand              byte
+	cause                  error
+}
+
+func (e *PrimerBEDFormatError) Error() string { return e.cause.Error() }
+
+// Unwrap returns the original BED parsing error.
+func (e *PrimerBEDFormatError) Unwrap() error { return e.cause }
+
 // readPrimerBED keeps references in first-seen order and sites in input order.
 // Absent names and scores are represented by empty strings.
 func readPrimerBED(path string, strand bool) (primerBED, error) {
@@ -53,21 +65,26 @@ func readPrimerBED(path string, strand bool) (primerBED, error) {
 			continue
 		}
 		columns := strings.Fields(line)
-		if len(columns) < minColumns {
-			return primerBED{}, fmt.Errorf("amplicon: primer BED %q line %d has %d columns, need at least %d",
-				path, lineNo, len(columns), minColumns)
+		invalid := func(parsed int, strand byte, err error) (primerBED, error) {
+			return primerBED{}, &PrimerBEDFormatError{Line: lineNo, Parsed: parsed, Required: minColumns, BadStrand: strand, cause: err}
+		}
+		if len(columns) < 3 {
+			return invalid(len(columns), 0, fmt.Errorf("amplicon: primer BED %q line %d has %d columns, need at least %d", path, lineNo, len(columns), minColumns))
 		}
 		ref := columns[0]
 		if len(ref) > 1023 {
-			return primerBED{}, fmt.Errorf("amplicon: primer BED %q line %d reference name exceeds 1023 bytes", path, lineNo)
+			return invalid(1, 0, fmt.Errorf("amplicon: primer BED %q line %d reference name exceeds 1023 bytes", path, lineNo))
 		}
 		start, err := strconv.Atoi(columns[1])
 		if err != nil {
-			return primerBED{}, fmt.Errorf("amplicon: primer BED %q line %d invalid start: %w", path, lineNo, err)
+			return invalid(1, 0, fmt.Errorf("amplicon: primer BED %q line %d invalid start: %w", path, lineNo, err))
 		}
 		end, err := strconv.Atoi(columns[2])
 		if err != nil {
-			return primerBED{}, fmt.Errorf("amplicon: primer BED %q line %d invalid end: %w", path, lineNo, err)
+			return invalid(2, 0, fmt.Errorf("amplicon: primer BED %q line %d invalid end: %w", path, lineNo, err))
+		}
+		if len(columns) < minColumns {
+			return invalid(len(columns), 0, fmt.Errorf("amplicon: primer BED %q line %d has %d columns, need at least %d", path, lineNo, len(columns), minColumns))
 		}
 		site := primerSite{start: start, end: end}
 		if len(columns) > 3 {
@@ -82,8 +99,8 @@ func readPrimerBED(path string, strand bool) (primerBED, error) {
 			case '-':
 				site.reverse = true
 			default:
-				return primerBED{}, fmt.Errorf("amplicon: primer BED %q line %d invalid strand %q, expected '+' or '-'",
-					path, lineNo, columns[5][0])
+				return invalid(6, columns[5][0], fmt.Errorf("amplicon: primer BED %q line %d invalid strand %q, expected '+' or '-'",
+					path, lineNo, columns[5][0]))
 			}
 		}
 		if _, seen := bed.sites[ref]; !seen {

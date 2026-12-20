@@ -10,11 +10,15 @@ import (
 	"github.com/yassineS/bio_ai_experiment/tools/samtools/pkg/samtools"
 )
 
-func alignmentFlags(fs *flag.FlagSet, o *samtools.AlignmentOutput) {
+func alignmentOutputFlags(fs *flag.FlagSet, o *samtools.AlignmentOutput) {
 	cliflag.StringVar(fs, &o.Format, "O", "output-fmt", "", "Output format")
 	cliflag.StringVar(fs, &o.Reference, "T", "reference", "", "Reference FASTA")
 	cliflag.IntVar(fs, &o.Threads, "@", "threads", 0, "Worker threads")
 	fs.Func("output-fmt-option", "Output option", func(s string) error { o.FormatOptions = append(o.FormatOptions, s); return nil })
+}
+
+func alignmentFlags(fs *flag.FlagSet, o *samtools.AlignmentOutput) {
+	alignmentOutputFlags(fs, o)
 	fs.Func("input-fmt-option", "Input option", func(s string) error {
 		if strings.HasPrefix(s, "reference=") {
 			o.Reference = strings.TrimPrefix(s, "reference=")
