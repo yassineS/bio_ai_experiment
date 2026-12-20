@@ -347,6 +347,35 @@ func TestCompareOutputFiles_ByteExact(t *testing.T) {
 	}
 }
 
+func TestCompareOutputFilesOptionalAndMalformed(t *testing.T) {
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	compare := func() CompareResult {
+		return CompareOutputFiles(a, b, []string{".gz"}, matrix.ByteExact, 0)
+	}
+	if r := compare(); !r.Equal {
+		t.Fatalf("both optional files absent: %+v", r)
+	}
+	for _, prefix := range []string{a, b} {
+		if err := os.WriteFile(prefix+".gz", []byte("invalid gzip"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if r := compare(); r.Equal || !strings.Contains(r.Detail, "gzip: invalid header") {
+			t.Errorf("malformed gzip paired with absent or malformed output: %+v", r)
+		}
+	}
+}
+
+func TestReadOutputFileEmptyAlignment(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty.cram")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readOutputFile(path, matrix.BAMDecoded, ""); err != io.ErrUnexpectedEOF {
+		t.Errorf("empty alignment file: got %v, want unexpected EOF", err)
+	}
+}
+
 // TestCompareDigestsMatchesCompareByteExact proves the bounded-memory digest
 // comparison (CompareDigests over StreamDigester digests) yields the SAME
 // PASS/DIVERGE verdict as the buffered CompareByteExact for every provenance

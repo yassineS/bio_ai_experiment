@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -572,15 +573,14 @@ func CompareOutputFiles(ourPrefix, upPrefix string, suffixes []string, mode matr
 		}
 		ourBytes, ourErr := readOutputFile(ourPath, mode, samBin)
 		upBytes, upErr := readOutputFile(upPath, mode, samBin)
-		// Presence mismatch is a real divergence (one side wrote a file the
-		// other did not).
-		if (ourErr == nil) != (upErr == nil) {
-			return CompareResult{Equal: false, MaxDeviation: maxDev,
-				Detail: fmt.Sprintf("output file %q presence differs: ours_err=%v upstream_err=%v", sfx, ourErr, upErr)}
-		}
-		if ourErr != nil && upErr != nil {
-			// Neither side produced the file: nothing to compare for this suffix.
+		// Optional outputs may be absent on both sides. A pair of unreadable
+		// or malformed files cannot establish parity.
+		if errors.Is(ourErr, os.ErrNotExist) && errors.Is(upErr, os.ErrNotExist) {
 			continue
+		}
+		if ourErr != nil || upErr != nil {
+			return CompareResult{MaxDeviation: maxDev, MaxAbsDeviation: maxAbs,
+				Detail: fmt.Sprintf("output file %q: ours=%v upstream=%v", sfx, ourErr, upErr)}
 		}
 		var cmp CompareResult
 		if mode == matrix.Similarity {
@@ -613,6 +613,11 @@ func readOutputFile(path string, mode matrix.CompareMode, samBin string) ([]byte
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
+	}
+	// Empty stdout is valid for commands writing to files, but an alignment
+	// file must contain a header even when it has no records.
+	if len(raw) == 0 {
+		return nil, io.ErrUnexpectedEOF
 	}
 	return decodeBAM(samBin, raw)
 }
