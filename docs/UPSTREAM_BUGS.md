@@ -1811,3 +1811,11 @@ samtools 1.25 can record the failed fetch length of -2 as
 offset. The port keeps the empty output header, omits the missing region
 from the index and measures the next offset from the bytes written.
 See `TestFaidxOutputIndexAfterMissingRegion`.
+
+## samtools quickcheck reports a missing file for a truncated CRAM header
+
+On macOS, samtools 1.25 `quickcheck -vvvv` reported “No such file or
+directory” for an existing file containing the first 70 bytes of a valid
+CRAM. The Go command reports the header decoding error and preserves the
+failed filename and exit status 2. The regression case is in
+`tools/samtools/cmd/samtools/quickcheck_parity_test.go`.

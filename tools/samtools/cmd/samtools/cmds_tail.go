@@ -43,70 +43,97 @@ func runIdxstats(args []string) int {
 
 // ----- quickcheck -------------------------------------------------------
 
-const quickcheckUsage = `samtools quickcheck - fast BAM sanity check.
+/*  Usage text from samtools 1.25 bam_quickcheck.c.
 
-Usage:
-  samtools quickcheck [options] <in.bam> [<in2.bam> ...]
+    Copyright (C) 2015-2017 Genome Research Ltd.
 
-Checks each input file for a BGZF leading header, the trailing 28-byte
-BGZF EOF block, and a parseable BAM header. Returns 0 on success.
+    Author: Joshua C. Randall <jcrandall@alum.mit.edu>
 
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.  */
+
+const quickcheckUsage = `Usage: samtools quickcheck [options] <input> [...]
 Options:
-  -q                   Quiet (suppress per-failure path on stdout).
-  -u                   Unmapped expected (allow header without @SQ lines).
-  -v, --verbose        Per-file PASS/FAIL output.
-  -h, --help           Show this help.
-      --version        Show version.
+  -v              verbose output (repeat for more verbosity)
+  -q              suppress warning messages
+  -u              unmapped input (do not require targets in header)
+
+Notes:
+
+1. By default quickcheck will emit a warning message if and only if a file
+   fails the checks, in which case the exit status is non-zero.  Under normal
+   behaviour with valid data it will be silent and has a zero exit status.
+   The warning messages are purely for manual inspection and should not be` + " " + `
+   parsed by scripts.
+
+2. In order to use this command programmatically, you should check its exit
+   status.  One way to use quickcheck might be as a check that all BAM files in
+   a directory are okay:
+
+	samtools quickcheck *.bam && echo 'all ok' \
+	   || echo 'fail!'
+
+   The first level of verbosity lists only files that fail to stdout.
+   To obtain a parsable list of files that have failed, use this option:
+
+	samtools quickcheck -qv *.bam > bad_bams.fofn \
+	   && echo 'all ok' \
+	   || echo 'some files failed check, see bad_bams.fofn'
 `
 
 func runQuickcheck(args []string) int {
 	fs := flag.NewFlagSet("samtools quickcheck", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var (
-		quiet    bool
-		unmapped bool
-		verbose  bool
-		showHelp bool
-		showVer  bool
-	)
-	fs.BoolVar(&quiet, "q", false, "")
-	fs.BoolVar(&unmapped, "u", false, "")
-	cliflag.BoolVar(fs, &verbose, "v", "verbose", false, "")
-	fs.BoolVar(&showHelp, "h", false, "")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-	// Route through cliflag.Parse so POSIX getopt-style short-flag bundling
-	// (-qu == -q -u) works the way upstream quickcheck's getopt parser
-	// (bam_quickcheck.c getopt "vqu") accepts it.
+	opts := samtools.QuickcheckOptions{Diagnostics: os.Stderr}
+	var help, versionFlag bool
+	var level countFlag
+	fs.BoolVar(&opts.Quiet, "q", false, "")
+	fs.BoolVar(&opts.UnmappedExpected, "u", false, "")
+	fs.Var(&level, "v", "")
+	fs.Var(&level, "verbose", "")
+	cliflag.BoolVar(fs, &help, "h", "help", false, "")
+	fs.BoolVar(&versionFlag, "version", false, "")
 	if err := cliflag.Parse(fs, args); err != nil {
-		fmt.Fprintln(os.Stderr, err)
 		fmt.Fprint(os.Stderr, quickcheckUsage)
-		return 2
+		return 1
 	}
-	if showHelp {
-		fmt.Print(quickcheckUsage)
-		return 0
-	}
-	if showVer {
+	if versionFlag {
 		fmt.Println(version)
 		return 0
 	}
-	if fs.NArg() == 0 {
-		fmt.Fprint(os.Stderr, quickcheckUsage)
-		return 2
-	}
-	out := io.Writer(os.Stdout)
-	if quiet {
-		out = io.Discard
-	}
-	_, err := samtools.Quickcheck(fs.Args(), samtools.QuickcheckOptions{
-		Verbose:          verbose,
-		UnmappedExpected: unmapped,
-	}, out)
-	if err != nil {
+	if help || fs.NArg() == 0 {
+		fmt.Print(quickcheckUsage)
+		if help {
+			return 0
+		}
 		return 1
 	}
-	return 0
+	opts.Verbosity = int(level)
+	results, err := samtools.Quickcheck(fs.Args(), opts, os.Stdout)
+	status := 0
+	for _, r := range results {
+		status |= r.Status
+	}
+	if err != nil && err != samtools.ErrQuickcheck {
+		fmt.Fprintln(os.Stderr, err)
+		status |= 1
+	}
+	return status
 }
 
 // ----- dict -------------------------------------------------------------

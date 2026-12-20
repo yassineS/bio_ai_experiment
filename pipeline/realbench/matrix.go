@@ -110,6 +110,8 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_dict", "dict", NeedRef, "dict", phRef),
 		{Tool: t, Name: "samtools_faidx", Subcommand: "faidx", Need: NeedRef, Post: PostFile, WriteOut: ".fai",
 			OurArgs: []string{"faidx", "--fai-idx", phOut, phRef}},
+		{Tool: t, Name: "samtools_quickcheck_batch", Subcommand: "quickcheck batch", Need: NeedBAM | NeedCRAM, Post: PostNone, OurArgs: []string{"quickcheck", "-vvv", phBAM, phCRAM}},
+		{Tool: t, Name: "samtools_quickcheck_unmapped", Subcommand: "quickcheck -u", Need: NeedFastq1 | NeedRef, Post: PostNone, OurArgs: []string{"quickcheck", "-qvu", phFastq1, phRef}},
 		{Tool: t, Name: "samtools_quickcheck", Subcommand: "quickcheck", Need: NeedBAM, Post: PostNone,
 			OurArgs: []string{"quickcheck", phBAM}},
 

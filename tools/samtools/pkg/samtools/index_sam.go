@@ -65,7 +65,7 @@ func samIndexReferences(header *sam.Header) (map[string]int, []int64, error) {
 	refIDs := make(map[string]int, len(header.Refs))
 	for i, ref := range header.Refs {
 		if _, duplicate := refIDs[ref.Name]; duplicate {
-			return nil, nil, fmt.Errorf("duplicate @SQ name %q", ref.Name)
+			return nil, nil, fmt.Errorf("Duplicate entry %q in sam header", ref.Name)
 		}
 		refIDs[ref.Name] = i
 	}
@@ -81,23 +81,26 @@ func samIndexReferences(header *sam.Header) (map[string]int, []int64, error) {
 		default:
 			return nil, nil, fmt.Errorf("invalid SAM header type @%s", line.Tag)
 		}
-		var name string
-		var length int64
-		haveName := false
-		for _, field := range line.Fields {
-			switch field.Tag {
-			case "SN":
-				name, haveName = field.Value, true
-			case "LN":
-				n, err := strconv.ParseInt(field.Value, 10, 64)
-				if err != nil || n <= 0 || (length != 0 && length != n) {
-					return nil, nil, fmt.Errorf("invalid @SQ length %q", field.Value)
-				}
-				length = n
-			}
+		name, ok := line.Get("SN")
+		if !ok {
+			return nil, nil, fmt.Errorf("Header includes @SQ line with no SN: tag")
 		}
-		if !haveName || length == 0 {
-			return nil, nil, fmt.Errorf("@SQ %q requires SN and a positive LN", name)
+		var length int64
+		for _, field := range line.Fields {
+			if field.Tag != "LN" {
+				continue
+			}
+			n, err := strconv.ParseInt(field.Value, 10, 64)
+			if err != nil || n <= 0 {
+				return nil, nil, fmt.Errorf("Header includes @SQ line %q with invalid or no LN: tag", name)
+			}
+			if length != 0 && length != n {
+				return nil, nil, fmt.Errorf("Header includes @SQ line %q with multiple LN: tag with different values.", name)
+			}
+			length = n
+		}
+		if length == 0 {
+			return nil, nil, fmt.Errorf("Header includes @SQ line %q with invalid or no LN: tag", name)
 		}
 		id, ok := refIDs[name]
 		if !ok {

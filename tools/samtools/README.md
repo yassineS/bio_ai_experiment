@@ -40,6 +40,8 @@ samtools view     [options] <in.bam|in.sam> [region ...]
 samtools sort     [options] <in.bam|in.sam>
 samtools index    [options] <input> [output.index]
 samtools index    -M [options] <input> [...]
+samtools idxstats [-@ threads] [-X] <input> [index]
+samtools quickcheck [-qvu] <input> [...]
 samtools flagstat [-@ threads] [-O json|tsv] <in.bam|in.sam|in.cram>
 samtools depth    [options] <in1.bam> [<in2.bam> ...]
 samtools fastq    [options] <in.bam|in.sam>
@@ -358,6 +360,18 @@ samtools fastq -T NM paired.bam > tagged.fq
 Run `samtools flags` for the bit table. Pass decimal, octal, hexadecimal or
 comma-separated names to print the mask in each representation.
 For example, `samtools flags 65 0x41 PAIRED,READ1` prints three equivalent rows.
+
+### `samtools quickcheck`
+
+Check sequence headers and seekable BGZF or CRAM end markers. This command
+does not verify records in the middle of a file. Use `-u` to allow inputs
+without reference targets, including FASTA and FASTQ. Use `-qv` to list
+only failed paths on stdout. Repeating `-v` adds diagnostics on stderr.
+
+The exit status combines all failures across the batch using bitwise OR.
+The bits are 2 for open failure, 4 for non-sequence input, 8 for a bad
+header or missing targets, 16 for an end marker failure and 32 for a
+close failure. Zero means all inputs passed.
 
 ### `samtools flagstat`
 

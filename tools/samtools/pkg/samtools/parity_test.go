@@ -1213,16 +1213,16 @@ func TestParity_Quickcheck_T01_GoodBAM(t *testing.T) {
 	}
 }
 
-// quickcheck.t02 — a plain-text SAM file is NOT a BAM, must fail magic check.
-func TestParity_Quickcheck_T02_TextSAMRejected(t *testing.T) {
+// quickcheck.t02 — plain SAM requires a valid header but no BGZF terminator.
+func TestParity_Quickcheck_T02_TextSAMAccepted(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "text.sam")
 	if err := os.WriteFile(p, readParity(t, "basic.sam"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	res := QuickcheckOne(p, QuickcheckOptions{})
-	if res.OK {
-		t.Errorf("expected SAM text to fail BAM quickcheck; got OK")
+	if !res.OK {
+		t.Errorf("SAM quickcheck failed: %s", res.Reason)
 	}
 }
 
