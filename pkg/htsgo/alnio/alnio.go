@@ -265,5 +265,11 @@ func (s *samReader) ReadDepthInto(dst *sam.Record, needQual bool) error {
 // SetReferenceFASTA selects the reference before the first CRAM record is read.
 func (c *cramReader) SetReferenceFASTA(path string) error { return c.rr.SetReferenceFASTA(path) }
 
+// SetRequiredFields sets the CRAM field mask before the first read.
+func (c *cramReader) SetRequiredFields(mask int) error { return c.rr.SetRequiredFields(mask) }
+
+// SetIgnoreMD5 controls CRAM reference checksum verification.
+func (c *cramReader) SetIgnoreMD5(ignore bool) { c.rr.SetIgnoreMD5(ignore) }
+
 // DisableMDNM disables CRAM tag regeneration before the first read.
 func (c *cramReader) DisableMDNM() { c.rr.DisableMDNM() }

@@ -100,7 +100,7 @@ type RecordReader struct {
 	skipMDNM       bool
 	mappingOnly    bool
 	flagstatOnly   bool
-	requiredFields *int // nil unless set by an indexed region reader
+	requiredFields *int
 }
 
 // SetRawAuxBAMSink toggles the memory-lean raw-aux decode mode. When enabled
@@ -422,10 +422,8 @@ func (rr *RecordReader) decodeSlice(h *CompressionHeader, sl *Slice, containerId
 	}
 	var refBases []byte
 	var refStart int32
-	// Embedded references are available even when a region scan does
-	// not request SEQ. External references are loaded only for SEQ.
-	needSeq := rr.requiredFields == nil || *rr.requiredFields&cramSeq != 0
-	if !rr.mappingOnly && !rr.flagstatOnly && (needSeq || sl.HasEmbeddedReference()) {
+	// Embedded references are available even without a request for SEQ.
+	if !rr.mappingOnly && !rr.flagstatOnly && (rr.needSequence() || sl.HasEmbeddedReference()) {
 		refBases, refStart, err = rr.resolveSliceReference(sl, h.Preservation.ReferenceRequired)
 		if err != nil {
 			return nil, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
@@ -436,10 +434,11 @@ func (rr *RecordReader) decodeSlice(h *CompressionHeader, sl *Slice, containerId
 		return nil, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
 	}
 	dec.namePrefix = rr.namePrefix
-	dec.rawAuxBAMSink = rr.rawAuxBAMSink && !rr.flagstatOnly
+	dec.rawAuxBAMSink = rr.rawAuxBAMSink && !rr.flagstatOnly && rr.requiredFields == nil
 	dec.mappingOnly = rr.mappingOnly
 	dec.flagstat = flagstat
 	dec.requiredFields = rr.requiredFields
+	dec.containerStart = sl.containerStart
 	if dec.rawAuxBAMSink {
 		// Reuse the RecordReader's persistent arena across slices: it is created
 		// once and its backing buffers are rewound (not reallocated) per slice, so
@@ -483,9 +482,16 @@ func (rr *RecordReader) decodeSlice(h *CompressionHeader, sl *Slice, containerId
 	if rr.flagstatOnly {
 		return recs, nil
 	}
-	if dec.needsReference {
+	if dec.needsReference && rr.needSequence() {
 		rr.needsReference = true
 	}
+	rr.finishSlice(dec, recs, suppress)
+	return recs, nil
+}
+
+// finishSlice applies the same tag and sequence selection in sequential
+// and parallel readers, after the slice has resolved its mate links.
+func (rr *RecordReader) finishSlice(dec *recordDecoder, recs []*sam.Record, suppress []mdnmSuppress) {
 	// MD/NM are regenerated whenever the slice HAS a reference — external (a
 	// FASTA or REF_CACHE attached via SetReference / SetRefCache) OR embedded
 	// (the reference bytes stored in the slice itself) — and skipped only for a
@@ -506,12 +512,11 @@ func (rr *RecordReader) decodeSlice(h *CompressionHeader, sl *Slice, containerId
 	// to `samtools view`.
 	if !rr.skipMDNM && (rr.requiredFields == nil || *rr.requiredFields&cramAux != 0) {
 		omitCigar := rr.requiredFields != nil && *rr.requiredFields&cramCigarFields == 0
-		regenerateMDNMFields(recs, suppress, refBases, refStart, omitCigar)
+		regenerateMDNMFields(recs, suppress, dec.refBases, dec.refStart, omitCigar)
 	}
-	if !needSeq {
-		projectRegionSequence(recs, *rr.requiredFields, refBases == nil && h.Preservation.ReferenceRequired)
+	if !rr.needSequence() {
+		projectSequence(recs, *rr.requiredFields, dec.refBases == nil && dec.h.Preservation.ReferenceRequired)
 	}
-	return recs, nil
 }
 
 // mdnmSuppress carries the per-record MD/NM regeneration suppression an

@@ -333,7 +333,7 @@ func (rr *RecordReader) decodeSliceParallel(h *CompressionHeader, sl *Slice, con
 	}
 	var refBases []byte
 	var refStart int32
-	if !rr.mappingOnly && !rr.flagstatOnly {
+	if !rr.mappingOnly && !rr.flagstatOnly && (rr.needSequence() || sl.HasEmbeddedReference()) {
 		refBases, refStart, err = rr.resolveSliceReferenceLocked(sl, h.Preservation.ReferenceRequired)
 		if err != nil {
 			return nil, false, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
@@ -344,9 +344,11 @@ func (rr *RecordReader) decodeSliceParallel(h *CompressionHeader, sl *Slice, con
 		return nil, false, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
 	}
 	dec.namePrefix = rr.namePrefix
-	dec.rawAuxBAMSink = rr.rawAuxBAMSink && !rr.flagstatOnly
+	dec.rawAuxBAMSink = rr.rawAuxBAMSink && !rr.flagstatOnly && rr.requiredFields == nil
 	dec.mappingOnly = rr.mappingOnly
 	dec.flagstat = flagstat
+	dec.requiredFields = rr.requiredFields
+	dec.containerStart = sl.containerStart
 	// A FRESH per-slice record-field arena for BOTH the rawAuxBAMSink and the eager
 	// path. Each worker decodes a whole slice single-threaded, so the arena is
 	// scoped to this slice and never shared across slices or workers. It is never
@@ -367,16 +369,8 @@ func (rr *RecordReader) decodeSliceParallel(h *CompressionHeader, sl *Slice, con
 	if rr.flagstatOnly {
 		return recs, false, nil
 	}
-	// Regenerate MD/NM whenever the slice has a reference (external or embedded),
-	// skipping only no_ref/RR=0 slices — see the rationale on the sequential
-	// path in iterator.go. regenerateMDNM no-ops when refBases is nil, so the
-	// call reproduces htslib's `s->ref != NULL` gate; suppress carries the
-	// per-record cF "no MD/NM" bits an embed_ref=2 CRAM stores so a reduced
-	// reference whose reads lacked MD/NM stays bare, exactly like upstream.
-	if !rr.skipMDNM {
-		regenerateMDNM(recs, suppress, refBases, refStart)
-	}
-	return recs, dec.needsReference, nil
+	rr.finishSlice(dec, recs, suppress)
+	return recs, dec.needsReference && rr.needSequence(), nil
 }
 
 // resolveSliceReferenceLocked is resolveSliceReference guarded by the

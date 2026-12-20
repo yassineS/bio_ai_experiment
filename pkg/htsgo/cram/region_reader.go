@@ -3,7 +3,6 @@ package cram
 import (
 	"bufio"
 	"io"
-	"strings"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/region"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
@@ -59,81 +58,11 @@ func NewRegionReader(rs io.ReadSeeker, idx *CRAIIndex) (*RegionReader, error) {
 // caller resolves region chrom names against.
 func (rg *RegionReader) Header() *sam.Header { return rg.rr.Header() }
 
-// htslib's sam_fields mask used by CRAM's required_fields option.
-const (
-	cramQName       = 0x001
-	cramMapQ        = 0x010
-	cramCigar       = 0x020
-	cramRNext       = 0x040
-	cramPNext       = 0x080
-	cramTLen        = 0x100
-	cramSeq         = 0x200
-	cramQual        = 0x400
-	cramAux         = 0x800
-	cramRGAux       = 0x1000
-	cramCigarFields = cramCigar | cramTLen | cramSeq | cramQual
-)
-
 // SetRequiredFields applies htslib's required_fields mask to indexed
 // CRAM reads. The default is to decode all fields. An explicit zero
 // selects only the fields needed to perform a coordinate query.
 func (rg *RegionReader) SetRequiredFields(mask int) error {
-	if mask < 0 || mask > 0x1fff {
-		return errFormat("invalid required_fields mask %d", mask)
-	}
-	rg.rr.requiredFields = &mask
-	return nil
-}
-
-// Indexed CRAM scans always decode the reference, position and flags.
-// The mask also affects the values seen by input filters and the pileup.
-func projectRegionRecord(dr *decodedRecord, fields int) {
-	r := dr.rec
-	if fields&cramQName == 0 {
-		r.QName = "?"
-	}
-	if fields&cramMapQ == 0 && !r.IsUnmapped() {
-		r.MapQ = 40
-	}
-	// Mates linked within a slice share all three reconstructed fields
-	// whenever one is requested. Detached mates store each independently.
-	if dr.mateIndex < 0 || fields&(cramRNext|cramPNext|cramTLen) == 0 {
-		if fields&cramRNext == 0 {
-			r.RNext = ""
-		}
-		if fields&cramPNext == 0 {
-			r.PNext = 0
-		}
-		if fields&cramTLen == 0 {
-			r.TLen = 0
-		}
-	}
-	if fields&cramQual == 0 {
-		r.Qual = nil
-	}
-	if fields&cramAux == 0 {
-		var aux []sam.Aux
-		if fields&cramRGAux != 0 {
-			if rg, ok := r.GetAux("RG"); ok {
-				aux = []sam.Aux{rg}
-			}
-		}
-		r.Aux, r.RawAux = aux, nil
-		r.InvalidateAuxIndex()
-	}
-}
-
-// Hiding SEQ must follow MD/NM synthesis. A quality-only request retains
-// the read length. For reference-dependent data without a fetched reference,
-// htslib represents the missing bases with BAM code zero ('=').
-func projectRegionSequence(recs []*sam.Record, fields int, missingRef bool) {
-	for _, r := range recs {
-		if fields&cramQual == 0 {
-			r.Seq = ""
-		} else if missingRef {
-			r.Seq = strings.Repeat("=", len(r.Seq))
-		}
-	}
+	return rg.rr.SetRequiredFields(mask | cramRName | cramPos)
 }
 
 // DisableMDNM disables synthesis of reference-derived MD and NM tags.
@@ -143,10 +72,7 @@ func (rg *RegionReader) DisableMDNM() { rg.rr.DisableMDNM() }
 // SetIgnoreMD5 controls verification of reference spans against the slice
 // header. Verification is enabled by default.
 func (rg *RegionReader) SetIgnoreMD5(ignore bool) {
-	if rg.rr.refResolver == nil {
-		rg.rr.refResolver = &referenceResolver{}
-	}
-	rg.rr.refResolver.ignoreMD5 = ignore
+	rg.rr.SetIgnoreMD5(ignore)
 }
 
 // SetReference attaches an external reference source so reference-backed

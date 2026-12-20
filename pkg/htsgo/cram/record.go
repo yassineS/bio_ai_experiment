@@ -54,6 +54,7 @@ const (
 // reference metadata a record needs to resolve its coordinates.
 type recordDecoder struct {
 	requiredFields *int
+	containerStart int64
 	h              *CompressionHeader
 	src            *SeriesSource
 	slice          *SliceHeader
@@ -812,11 +813,8 @@ func (rd *recordDecoder) decodeSliceRecords(nRecords int32) ([]*sam.Record, []md
 		if rd.flagstat != nil {
 			rd.flagstat.prepare(dr)
 		}
-		// TLEN for linked mates depends on their decoded CIGAR spans.
-		// Apply the mask before resolving mates to get point spans when
-		// none of the requested series requires a CIGAR.
-		if rd.requiredFields != nil && *rd.requiredFields&cramCigarFields == 0 {
-			dr.rec.Cigar = nil
+		if rd.requiredFields != nil {
+			rd.prepareRequiredFields(dr)
 		}
 		decoded = append(decoded, dr)
 		// Every record must consume series input. If one did not, the
@@ -845,7 +843,7 @@ func (rd *recordDecoder) decodeSliceRecords(nRecords int32) ([]*sam.Record, []md
 		} else if rd.flagstat != nil {
 			finishFlagstatRecord(dr)
 		} else if rd.requiredFields != nil {
-			projectRegionRecord(dr, *rd.requiredFields)
+			projectRequiredFields(dr, *rd.requiredFields)
 		}
 		suppress[i] = mdnmSuppress{md: dr.suppressMD, nm: dr.suppressNM}
 	}
