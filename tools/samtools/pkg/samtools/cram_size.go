@@ -2,7 +2,10 @@ package samtools
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
+	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -31,21 +34,24 @@ type cramStats struct {
 	containers, slices, records, bases int64
 }
 
-func (s *cramStats) add(c *cram.Container, enc io.Writer) error {
+func (s *cramStats) add(c *cram.Container, enc, diagnostics io.Writer) error {
 	if err := c.DescribeEncodings(enc, s.series); err != nil {
 		return err
 	}
-	parts, err := c.ParseSlices()
-	if err != nil {
-		return err
-	}
+	parts := c.SizeSliceHeaders()
 	s.containers++
 	s.slices += int64(len(parts))
 	s.records += int64(c.Header.NumRecords)
 	s.bases += c.Header.NumBases
 	for _, sl := range parts {
-		if sl.HasEmbeddedReference() && s.embedded < 0 {
-			s.embedded = int(sl.Header.EmbeddedRefID)
+		id := int(sl.EmbeddedRefID)
+		if id < 0 {
+			continue
+		}
+		if s.embedded < 0 {
+			s.embedded = id
+		} else if id != s.embedded && diagnostics != nil {
+			fmt.Fprintln(diagnostics, "Embedded reference is not consistently using the same Content-Id.\nReported figures for reference will be invalid.")
 		}
 	}
 	for i := range c.Blocks {
@@ -138,37 +144,84 @@ func (s *cramStats) report(w io.Writer, verbose bool) int64 {
 
 // CRAMSize summarizes on-disk block sizes without decoding individual reads.
 func CRAMSize(src io.Reader, out io.Writer, verbose, encodings bool) error {
-	var count cramByteCounter
-	r, err := cram.NewReader(io.TeeReader(src, &count))
-	if err != nil {
-		return err
+	return CRAMSizeWithOptions(src, out, CRAMSizeOptions{Verbose: verbose, Encodings: encodings})
+}
+
+// CRAMSizeOptions selects the report layout and HTS diagnostics.
+type CRAMSizeOptions struct {
+	Verbose, Encodings bool
+	Verbosity          int
+	Diagnostics        io.Writer
+}
+
+var (
+	// ErrCRAMSizeUnrecognized indicates there is no sequence header to report.
+	ErrCRAMSizeUnrecognized = errors.New("unrecognized input")
+	// ErrCRAMSizeNotCRAM indicates sequence input in a different format.
+	ErrCRAMSizeNotCRAM = errors.New("input is not a CRAM file")
+	// ErrCRAMSizeHeader indicates a CRAM file with a corrupt initial header.
+	ErrCRAMSizeHeader = errors.New("invalid CRAM header")
+)
+
+// CRAMSizeWithOptions includes completed blocks in a partial report when a
+// subsequent block fails. A missing end marker alone is a warning.
+func CRAMSizeWithOptions(src io.Reader, out io.Writer, opts CRAMSizeOptions) error {
+	br := bufio.NewReader(src)
+	head, _ := br.Peek(6)
+	if !bytes.HasPrefix(head, []byte("CRAM")) {
+		if bytes.HasPrefix(head, []byte{31, 139}) {
+			z, err := gzip.NewReader(br)
+			if err != nil {
+				return ErrCRAMSizeUnrecognized
+			}
+			defer z.Close()
+			br = bufio.NewReader(z)
+		}
+		prefix, _ := br.Peek(1024)
+		if bytes.HasPrefix(prefix, []byte("BAM\x01")) || quickcheckTextKind(prefix) != "" {
+			return ErrCRAMSizeNotCRAM
+		}
+		return ErrCRAMSizeUnrecognized
 	}
+	var count cramByteCounter
+	r, err := cram.NewReader(io.TeeReader(br, &count))
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrCRAMSizeHeader, err)
+	}
+	defer r.Close()
 	if _, err = r.ReadSAMHeader(); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrCRAMSizeHeader, err)
 	}
 	s := cramStats{methods: make(map[int]map[int]*methodSize), series: make(map[int][]string), embedded: -1}
 	w := bufio.NewWriter(out)
 	var enc io.Writer
-	if encodings {
+	if opts.Encodings {
 		enc = w
 	}
 	for {
-		c, e := r.Next()
+		c, e := r.NextForSize()
 		if e == io.EOF {
 			break
 		}
-		if e == nil {
-			e = s.add(c, enc)
+		if c != nil && len(c.Blocks) > 0 {
+			if addErr := s.add(c, enc, opts.Diagnostics); e == nil {
+				e = addErr
+			}
 		}
 		if e != nil {
 			if s.containers > 0 {
-				s.report(w, verbose)
-				w.Flush()
+				s.report(w, opts.Verbose)
 			}
-			return e
+			return errors.Join(e, w.Flush())
 		}
 	}
-	total := s.report(w, verbose)
+	if r.MissingEOF() && opts.Diagnostics != nil && (opts.Verbosity >= 3 || opts.Verbosity < 0) {
+		fmt.Fprintln(opts.Diagnostics, "[W::hts_close] EOF marker is absent. The input is probably truncated")
+	}
+	if s.containers == 0 {
+		return errors.New("cram-size: no data containers")
+	}
+	total := s.report(w, opts.Verbose)
 	fmt.Fprintln(w)
 	for _, row := range []struct {
 		label string

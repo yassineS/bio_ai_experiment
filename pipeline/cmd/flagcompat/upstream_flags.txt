@@ -171,7 +171,7 @@ samtools/ampliconclip b o f u soft-clip hard-clip both-ends strand clipped fail 
                output-fmt output-fmt-option reference @ threads write-index verbosity
 samtools/checksum f require-flags F exclude-flags b flag-mask c no-rev-comp t tags O in-order P check-pos C check-cigar M check-mate z sanitize N count o output q show-qc v verbose a all T tabs m merge B bamseqchksum V version-1 input-fmt-option @ threads
 samtools/depad s S u 1 C T reference o no-PG ? input-fmt-option output-fmt output-fmt-option write-index verbosity
-samtools/cram-size o output v verbose e encodings
+samtools/cram-size o output v verbose e encodings input-fmt-option verbosity write-index
 samtools/reference o output r region q quiet e embedded @ threads
 samtools/collate O o u f r l n T no-PG input-fmt-option output-fmt output-fmt-option reference @ threads verbosity
 samtools/reset o x remove-tag keep-tag reject-PG no-RG no-PG dupflag input-fmt-option O output-fmt output-fmt-option T reference @ threads

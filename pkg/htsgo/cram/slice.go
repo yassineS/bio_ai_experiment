@@ -82,6 +82,14 @@ func ParseDataContainer(c *Container) (*DataContainer, error) {
 	return &DataContainer{Compression: ch, Slices: slices}, nil
 }
 
+func (b *Block) decodeSliceHeader(major uint8) (*SliceHeader, error) {
+	payload, err := b.Decompress()
+	if err != nil {
+		return nil, err
+	}
+	return parseSliceHeader(payload, major)
+}
+
 // ParseSlices parses a data container's slice headers and groups the slice
 // data blocks. It leaves alignment compression metadata and data untouched.
 func (c *Container) ParseSlices() ([]*Slice, error) {
@@ -107,11 +115,7 @@ func (c *Container) ParseSlices() ([]*Slice, error) {
 			return nil, fmt.Errorf("cram: container %d block %d is %s, expected a slice header",
 				c.Index, i, hdrBlk.ContentType)
 		}
-		hdrPayload, err := hdrBlk.Decompress()
-		if err != nil {
-			return nil, fmt.Errorf("cram: container %d slice %d header: %w", c.Index, len(slices), err)
-		}
-		sh, err := parseSliceHeader(hdrPayload, major)
+		sh, err := hdrBlk.decodeSliceHeader(major)
 		if err != nil {
 			return nil, fmt.Errorf("cram: container %d slice %d header: %w", c.Index, len(slices), err)
 		}

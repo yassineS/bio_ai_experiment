@@ -30,6 +30,9 @@ type Container struct {
 	// on it. Containers produced by Reader.Next carry it; a zero value
 	// (only possible for a hand-built Container) is treated as v3+.
 	Major uint8
+
+	// sizeHeaders retains the headers decoded while walking slices for NextForSize.
+	sizeHeaders []*SliceHeader
 }
 
 // Reader walks the structural tree of a CRAM stream: its file
@@ -40,14 +43,15 @@ type Container struct {
 //
 // A Reader is not safe for concurrent use; Next advances shared state.
 type Reader struct {
-	def     FileDefinition
-	r       *bufio.Reader
-	seeker  io.ReadSeeker
-	closer  io.Closer
-	count   int
-	done    bool
-	sawEOF  bool
-	lastErr error
+	def        FileDefinition
+	r          *bufio.Reader
+	seeker     io.ReadSeeker
+	closer     io.Closer
+	count      int
+	done       bool
+	sawEOF     bool
+	lastErr    error
+	missingEOF bool
 
 	// namePrefix is the basename of the opened file, used to synthesise
 	// read names for records whose names were dropped by a lossy-names
@@ -151,6 +155,7 @@ func (rd *Reader) SeekContainer(offset int64) error {
 	rd.count = 0
 	rd.done = false
 	rd.sawEOF = false
+	rd.missingEOF = false
 	rd.lastErr = nil
 	return nil
 }

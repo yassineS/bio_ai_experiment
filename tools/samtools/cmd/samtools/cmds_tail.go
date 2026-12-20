@@ -177,6 +177,15 @@ Options: -a, --assembly STR    assembly
 
 `
 
+func stdinIsTerminal() bool {
+	st, err := os.Stdin.Stat()
+	if err != nil || st.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	null, e := os.Stat(os.DevNull)
+	return e != nil || !os.SameFile(st, null)
+}
+
 func runDict(args []string) int {
 	fs := flag.NewFlagSet("samtools dict", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -218,11 +227,9 @@ func runDict(args []string) int {
 	})
 	path := fs.Arg(0)
 	if fs.NArg() == 0 {
-		if st, err := os.Stdin.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
-			if null, e := os.Stat(os.DevNull); e != nil || !os.SameFile(st, null) {
-				fmt.Fprint(os.Stderr, dictUsage)
-				return 1
-			}
+		if stdinIsTerminal() {
+			fmt.Fprint(os.Stderr, dictUsage)
+			return 1
 		}
 		path = "-"
 	}

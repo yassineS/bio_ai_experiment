@@ -83,7 +83,9 @@ coverage summaries.
 
 Report CRAM block sizes and compression methods. Use `-v` to separate
 methods, `-e` to include each container's encodings, and `-o` to save
-the report.
+the report. A missing EOF marker produces a warning. If a data block
+is truncated, the command reports completed blocks, omits file totals
+and exits with status 1.
 
 ### `samtools depad`
 

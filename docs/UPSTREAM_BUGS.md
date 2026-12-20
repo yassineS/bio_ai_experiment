@@ -1826,3 +1826,11 @@ Samtools 1.25 stops at a truncated FASTQ quality section and exits successfully,
 even if the dictionary is missing records. The Go command preserves complete
 entries and reports the quality error with exit status 1. See
 `tools/samtools/cmd/samtools/dict_parity_test.go`.
+
+## samtools cram-size misreports truncated file definitions
+
+On macOS, samtools 1.25 reports “No such file or directory” when given the
+first 24 bytes of an existing CRAM file, even on stdin. The port identifies
+the truncated CRAM file definition and exits with status 1. It also rejects
+output paths that would truncate the input, including hard links. Both
+checks are in `tools/samtools/cmd/samtools/cram_size_parity_test.go`.

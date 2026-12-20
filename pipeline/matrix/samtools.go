@@ -121,6 +121,12 @@ func init() {
 	Register(mkSam("depad", "depad_text", InputBAM, ByteExact, "--no-PG", "-s", "--reference", "{fasta}", "{bam}"))
 	Register(mkSam("cram-size", "cram_size", InputCRAM, ByteExact, "{cram}"))
 	Register(mkSam("cram-size", "cram_size_detail", InputCRAM, ByteExact, "--verbose", "--encodings", "{cram}"))
+	Register(mkSam("cram-size", "cram_size_encodings", InputCRAM, ByteExact, "-e", "--input-fmt-option", "required_fields=6", "{cram}"))
+	for _, tc := range []struct{ name, option string }{{"short", "-o"}, {"long", "--output"}} {
+		e := mkSam("cram-size", "cram_size_output_"+tc.name, InputCRAM, DirContents, "-v", "-e", "--verbosity", "0", "--write-index", tc.option, "{out}.txt", "{cram}")
+		e.OutputFiles = []string{".txt"}
+		Register(e)
+	}
 	Register(mkSam("reference", "reference_md", InputCRAM, ByteExact, "-q", "-@2", "{cram}"))
 	Register(mkSam("reference", "reference_region", InputCRAM, ByteExact, "--quiet", "--region", "chr1:10-850", "{cram}"))
 	Register(mkSam("collate", "collate_standard", InputBAM, BAMDecoded, "-O", "--no-PG", "-n", "4", "-@2", "{bam}"))
