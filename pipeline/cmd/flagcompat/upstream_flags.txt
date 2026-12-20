@@ -143,7 +143,8 @@ samtools/sort  l m n N o O T @ t M I K u R w H threads no-PG template-coordinate
 # index handles only threads from SAM_OPT_GLOBAL_OPTIONS. The other
 # registered globals reach the usage-error branch in bam_index.c.
 samtools/index b c m M o @ output bai csi min-shift threads
-samtools/flagstat @ O threads output-fmt input-fmt input-fmt-option reference write-index verbosity
+# flagstat rejects --input-fmt and --reference in 1.25.
+samtools/flagstat @ O threads output-fmt input-fmt-option write-index verbosity
 samtools/depth @ q Q J H d m l g G o a r X f b s min-MQ min-mq min-BQ min-bq excl-flags \
                incl-flags require-flags threads input-fmt input-fmt-option reference write-index verbosity
 samtools/fastq 0 1 2 o f F G n i N O s c t T v @ d D require-flags excl-flags exclude-flags \

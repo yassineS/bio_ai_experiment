@@ -25,7 +25,8 @@ import (
 // v7: added a samples rename file (samples.txt) for bcftools reheader -s.
 // v8: added a phased multi-sample VCF (variants.phased.vcf) for vcftools --hap-r2.
 // v9: add reference-derived edit distances to alignment records for -ed.
-const manifestVersion = 9
+// v10: expose the original unsorted SAM for text reader comparisons.
+const manifestVersion = 10
 
 // Manifest records what was generated for one scale tier so the runner can
 // resolve fixture paths and decide whether a cached set is still valid.

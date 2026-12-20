@@ -7,10 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/alnio"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bam"
-	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bgzf"
-	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/cram"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/iohelper"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/tabix"
@@ -29,10 +26,8 @@ type IdxstatsRow struct {
 
 // IdxstatsOptions specifies a custom index, scan settings and diagnostics.
 type IdxstatsOptions struct {
-	Index, Reference   string
-	Filter             *string // nil means no filter, unlike an explicitly empty expression
-	Threads, Verbosity int
-	Diagnostics        io.Writer
+	Index string
+	CountOptions
 }
 
 // Idxstats counts alignments by reference, using a BAM index when available.
@@ -40,7 +35,7 @@ func Idxstats(path string) ([]IdxstatsRow, error) { return IdxstatsThreaded(path
 
 // IdxstatsThreaded allows parallel decompression during a fallback scan.
 func IdxstatsThreaded(path string, threads int) ([]IdxstatsRow, error) {
-	return IdxstatsWithOptions(path, IdxstatsOptions{Threads: threads})
+	return IdxstatsWithOptions(path, IdxstatsOptions{CountOptions: CountOptions{Threads: threads}})
 }
 
 // IdxstatsWithOptions opens each alignment stream once so a failed index
@@ -54,47 +49,11 @@ func IdxstatsWithOptions(path string, o IdxstatsOptions) ([]IdxstatsRow, error) 
 		return nil, fmt.Errorf("failed to open %q: %w", path, err)
 	}
 	defer f.Close()
-	format, src, err := iohelper.DetectFormat(f)
+	rd, closeReader, err := newCountReader(f, o.CountOptions, byReference)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to open %q: %w", path, err)
 	}
-	// BGZF may wrap either text SAM or binary BAM. Identify the format
-	// from the decoded prefix before deciding whether an index is usable.
-	var rd sam.Reader
-	raw := bufio.NewReader(src)
-	head, _ := raw.Peek(2)
-	if format == iohelper.FormatCRAM {
-		// Counting requires only reference identifiers and flags. Do not
-		// resolve REF_PATH or REF_CACHE for bases that will never be read.
-		rr, e := cram.NewRecordReader(raw)
-		if e != nil {
-			return nil, e
-		}
-		if o.Reference != "" {
-			if err := rr.SetReferenceFASTA(o.Reference); err != nil {
-				rr.Close()
-				return nil, fmt.Errorf("failed to open %q: %w", path, err)
-			}
-		}
-		rr.SetMappingOnly(true)
-		rr.SetThreads(o.Threads)
-		rd = rr
-	} else if format == iohelper.FormatBAM && len(head) == 2 && head[0] == 0x1f {
-		z, e := bgzf.NewMultiReader(raw, o.Threads)
-		if e != nil {
-			return nil, e
-		}
-		defer z.Close()
-		rd, err = sam.NewReader(idxstatsBGZF{z, o})
-	} else {
-		rd, err = alnio.NewReaderThreaded(raw, o.Reference, o.Threads)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if c, ok := rd.(io.Closer); ok {
-		defer c.Close()
-	}
+	defer closeReader()
 	h := rd.Header()
 	rows := make([]IdxstatsRow, len(h.Refs)+1)
 	for i, ref := range h.Refs {
@@ -170,24 +129,6 @@ func readIndexCounts(path, custom string, rows []IdxstatsRow) error {
 	return nil
 }
 
-// Report a missing BGZF terminator at the stream boundary. The SAM/BAM
-// parser still sees a short read as an error inside a record.
-type idxstatsBGZF struct {
-	io.Reader
-	opts IdxstatsOptions
-}
-
-func (r idxstatsBGZF) Read(p []byte) (int, error) {
-	n, err := r.Reader.Read(p)
-	if err == bgzf.ErrTruncated {
-		if r.opts.Diagnostics != nil && r.opts.Verbosity >= 3 {
-			fmt.Fprintln(r.opts.Diagnostics, "[W::bam_hdr_read] EOF marker is absent. The input is probably truncated")
-		}
-		err = io.EOF
-	}
-	return n, err
-}
-
 func idxstatsFromScan(rd sam.Reader, rows []IdxstatsRow, o IdxstatsOptions) ([]IdxstatsRow, error) {
 	h := rd.Header()
 	var names map[string]int
@@ -202,76 +143,9 @@ func idxstatsFromScan(rd sam.Reader, rows []IdxstatsRow, o IdxstatsOptions) ([]I
 			rows[i].Length = n
 		}
 	}
-	var filter func(*sam.Record) (bool, error)
-	if o.Filter != nil {
-		var err error
-		filter, err = compileRecordFilter(*o.Filter, h)
-		if err != nil {
-			return nil, err
-		}
-	}
-	_, isCRAM := rd.(*cram.RecordReader)
-	bamReader, _ := rd.(*sam.BAMReader)
-	var scratch sam.Record
 	last := -1
-	for {
-		var rec *sam.Record
-		var err error
-		if bamReader != nil && filter == nil {
-			rec = &scratch
-			err = bamReader.ReadDepthInto(rec, false)
-		} else {
-			rec, err = rd.Read()
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
+	err := scanCounts(rd, o.CountOptions, names, byReference, func(rec *sam.Record) error {
 		id := h.RefIndex(rec.RName)
-		mapped := !rec.IsUnmapped()
-		if names != nil {
-			if !rec.IsUnmapped() && o.Diagnostics != nil && o.Verbosity >= 3 {
-				if _, known := names[rec.RName]; known {
-					if rec.Pos == 0 {
-						fmt.Fprintln(o.Diagnostics, "[W::sam_parse1] mapped query cannot have zero coordinate; treated as unmapped")
-					} else if len(rec.Cigar) == 0 {
-						fmt.Fprintln(o.Diagnostics, "[W::sam_parse1] mapped query must have a CIGAR; treated as unmapped")
-					}
-				}
-			}
-			id, mapped, err = samMapping(rec, names)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if filter != nil {
-			// slow_idxstats requests only SAM_RNAME | SAM_FLAG from CRAM.
-			// The HTS decoder supplies a synthetic name and mapping quality.
-			if isCRAM {
-				rec.QName = "?"
-				if mapped {
-					rec.MapQ = 40
-				}
-			} else if names != nil {
-				if !mapped {
-					rec.Flag |= sam.FlagUnmapped
-				}
-				if id < 0 {
-					rec.RName = ""
-				} else {
-					rec.RName = rows[id].Name
-				}
-			}
-			keep, err := filter(rec)
-			if err != nil {
-				return nil, err
-			}
-			if !keep {
-				continue
-			}
-		}
 		if id < 0 {
 			id = len(rows) - 1
 		}
@@ -279,16 +153,17 @@ func idxstatsFromScan(rd sam.Reader, rows []IdxstatsRow, o IdxstatsOptions) ([]I
 		// slow_idxstats requires contiguous reference blocks, but permits
 		// positions in either order within a single reference.
 		if id != last && row.Mapped+row.Unmapped > 0 {
-			return nil, fmt.Errorf("file is not position sorted")
+			return fmt.Errorf("file is not position sorted")
 		}
 		last = id
-		if !mapped || id == len(rows)-1 {
+		if rec.IsUnmapped() || id == len(rows)-1 {
 			row.Unmapped++
 		} else {
 			row.Mapped++
 		}
-	}
-	return rows, nil
+		return nil
+	})
+	return rows, err
 }
 
 // WriteIdxstats serialises rows as the canonical text table:

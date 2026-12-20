@@ -40,7 +40,7 @@ samtools view     [options] <in.bam|in.sam> [region ...]
 samtools sort     [options] <in.bam|in.sam>
 samtools index    [options] <input> [output.index]
 samtools index    -M [options] <input> [...]
-samtools flagstat <in.bam|in.sam>
+samtools flagstat [-@ threads] [-O json|tsv] <in.bam|in.sam|in.cram>
 samtools depth    [options] <in1.bam> [<in2.bam> ...]
 samtools fastq    [options] <in.bam|in.sam>
 samtools bam2fq   [options] <in.bam|in.sam>   # alias for fastq
@@ -361,7 +361,12 @@ For example, `samtools flags 65 0x41 PAIRED,READ1` prints three equivalent rows.
 
 ### `samtools flagstat`
 
-Emits the classic 16-line summary:
+Use `-O json` or `-O tsv` for a machine-readable report. Pairing counts
+include primary records only. An unmapped record cannot contribute to
+the properly paired count. Input filters such as
+`--input-fmt-option 'filter=mapq>=30 && !flag.unmap'` apply before counting.
+
+The default 16-line summary for a sample with no QC failures looks like this.
 
 ```text
 N + 0 in total (QC-passed reads + QC-failed reads)
@@ -648,10 +653,6 @@ follow-up PRs.
   tie-break) which differs subtly from upstream samtools, which uses an
   unstable parallel sort and may permute records that share their primary
   key.
-- `flagstat` always reports `N + 0` (i.e. all records counted on the
-  QC-passed side); QC-failed totals are derived from the 0x200 flag bit so
-  this is correct, but the `0` after `+` reflects that no extra QC-fail
-  filtering is performed in v1.
 - `samtools depth` requires identical `@SQ` ordering across all inputs and
   surfaces an explicit error when they differ — matching upstream's
   positional-output contract. Depth contributions follow the conservative

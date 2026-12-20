@@ -5,6 +5,11 @@ package matrix
 // decoder for BAM output so compression choices do not affect the result.
 
 func init() {
+	Register(mkSam("flagstat", "flagstat_json", InputBAM, ByteExact, "-@", "3", "-O", "json", "--write-index", "{bam}"))
+	Register(mkSam("flagstat", "flagstat_tsv", InputCRAM, ByteExact, "--threads", "2", "--output-fmt", "TSV", "--verbosity", "0", "{cram}"))
+	Register(mkSam("flagstat", "flagstat_filter", InputBAM, ByteExact, "--input-fmt-option", "filter=flag.paired && mapq>=20", "-O", "JSON", "{bam}"))
+	Register(mkSam("flagstat", "flagstat_sam", InputSAM, ByteExact, "-O", "tsv", "{sam}"))
+
 	Register(mkSam("idxstats", "idxstats_custom", InputBAM, ByteExact, "-X", "--verbosity", "1", "--write-index", "{bam}", "{bam}.bai"))
 	Register(mkSam("idxstats", "idxstats_cram", InputCRAM, ByteExact, "--threads", "2", "--input-fmt-option", "reference={fasta}", "--input-fmt-option", "required_fields=6", "{cram}"))
 	scan := mkSam("idxstats", "idxstats_scan", InputBAM, ByteExact, "-@", "3", "{out}.bam")

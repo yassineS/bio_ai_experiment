@@ -18,6 +18,7 @@ type InputKind string
 // The set of fixture kinds the generator produces. They share one coordinate
 // space so that, e.g., a BED file and a BAM file refer to the same contigs.
 const (
+	InputSAM         InputKind = "sam"             // original unsorted SAM text
 	InputBAM         InputKind = "bam"             // sorted+indexed BAM over the reference
 	InputCRAM        InputKind = "cram"            // same alignments as CRAM (+ reference)
 	InputVCF         InputKind = "vcf"             // bgzipped+tabixed VCF

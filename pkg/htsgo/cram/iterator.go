@@ -99,6 +99,7 @@ type RecordReader struct {
 	rawAuxBAMSink bool
 	skipMDNM      bool
 	mappingOnly   bool
+	flagstatOnly  bool
 }
 
 // SetRawAuxBAMSink toggles the memory-lean raw-aux decode mode. When enabled
@@ -403,13 +404,24 @@ func (rr *RecordReader) decodeSlice(h *CompressionHeader, sl *Slice, containerId
 			return recs, nil
 		}
 	}
+	var flagstat *flagstatProjection
+	if rr.flagstatOnly {
+		flagstat = newFlagstatProjection(h, sl)
+		recs, used, err := rr.decodeFlagstatSlice(h, sl, flagstat)
+		if err != nil {
+			return nil, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
+		}
+		if used {
+			return recs, nil
+		}
+	}
 	src, err := sl.NewSource()
 	if err != nil {
 		return nil, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
 	}
 	var refBases []byte
 	var refStart int32
-	if !rr.mappingOnly {
+	if !rr.mappingOnly && !rr.flagstatOnly {
 		refBases, refStart, err = rr.resolveSliceReference(sl, h.Preservation.ReferenceRequired)
 		if err != nil {
 			return nil, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
@@ -420,8 +432,9 @@ func (rr *RecordReader) decodeSlice(h *CompressionHeader, sl *Slice, containerId
 		return nil, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
 	}
 	dec.namePrefix = rr.namePrefix
-	dec.rawAuxBAMSink = rr.rawAuxBAMSink
+	dec.rawAuxBAMSink = rr.rawAuxBAMSink && !rr.flagstatOnly
 	dec.mappingOnly = rr.mappingOnly
+	dec.flagstat = flagstat
 	if dec.rawAuxBAMSink {
 		// Reuse the RecordReader's persistent arena across slices: it is created
 		// once and its backing buffers are rewound (not reallocated) per slice, so
@@ -460,6 +473,9 @@ func (rr *RecordReader) decodeSlice(h *CompressionHeader, sl *Slice, containerId
 	}
 	if rr.mappingOnly {
 		retainMappingFields(recs, sl.containerStart)
+		return recs, nil
+	}
+	if rr.flagstatOnly {
 		return recs, nil
 	}
 	if dec.needsReference {

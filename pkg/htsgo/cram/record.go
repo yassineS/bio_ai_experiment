@@ -130,6 +130,7 @@ type recordDecoder struct {
 	// mappingOnly retains the stored BF flags through full traversal of
 	// a slice whose mapping data interleaves with other fields.
 	mappingOnly bool
+	flagstat    *flagstatProjection
 
 	// arena is the per-slice record-field allocation arena, used only on the
 	// rawAuxBAMSink (view -b -T) path. It collapses the per-record make() of a
@@ -474,6 +475,10 @@ type decodedRecord struct {
 	rec *sam.Record
 	// rawFlags holds BF before mate resolution, for the mapping projection.
 	rawFlags uint16
+	// rgFromTag distinguishes an explicit RG tag from one built from the RG series.
+	rgFromTag bool
+	// detachedMateReverse records a decoded MF reverse-strand bit.
+	detachedMateReverse bool
 	// mateDownstream is true when the CRAM flags marked this record as
 	// having its mate stored later in the same slice.
 	mateDownstream bool
@@ -534,7 +539,7 @@ func (rd *recordDecoder) decodeRecord(index int) (*decodedRecord, error) {
 		return nil, wrapf(err, "record %d bit flags", index)
 	}
 	rec.Flag = uint16(bf)
-	if rd.mappingOnly {
+	if rd.mappingOnly || rd.flagstat != nil {
 		if bf < 0 || bf >= 1<<12 {
 			return nil, errFormat("record %d has invalid BF flags %d", index, bf)
 		}
@@ -613,6 +618,9 @@ func (rd *recordDecoder) decodeRecord(index int) (*decodedRecord, error) {
 	}
 	dr.suppressMD = suppress.md
 	dr.suppressNM = suppress.nm
+	if rd.flagstat != nil {
+		dr.rgFromTag = rgEmitted
+	}
 
 	// The reconstructed sequence/quality/CIGAR depends on whether the
 	// record is mapped: a mapped record stores read features, an
@@ -800,6 +808,9 @@ func (rd *recordDecoder) decodeSliceRecords(nRecords int32) ([]*sam.Record, []md
 		if err != nil {
 			return nil, nil, err
 		}
+		if rd.flagstat != nil {
+			rd.flagstat.prepare(dr)
+		}
 		decoded = append(decoded, dr)
 		// Every record must consume series input. If one did not, the
 		// declared count has outrun the data — stop rather than loop to
@@ -815,13 +826,17 @@ func (rd *recordDecoder) decodeSliceRecords(nRecords int32) ([]*sam.Record, []md
 	if err := resolveMates(decoded); err != nil {
 		return nil, nil, err
 	}
-	rd.reconstructDroppedNames(decoded)
+	if rd.flagstat == nil {
+		rd.reconstructDroppedNames(decoded)
+	}
 	out := make([]*sam.Record, len(decoded))
 	suppress := make([]mdnmSuppress, len(decoded))
 	for i, dr := range decoded {
 		out[i] = dr.rec
 		if rd.mappingOnly {
 			dr.rec.Flag = dr.rawFlags
+		} else if rd.flagstat != nil {
+			finishFlagstatRecord(dr)
 		}
 		suppress[i] = mdnmSuppress{md: dr.suppressMD, nm: dr.suppressNM}
 	}
@@ -994,7 +1009,9 @@ func (rd *recordDecoder) decodeReadName(dr *decodedRecord, cf int32, index int) 
 		if err != nil {
 			return wrapf(err, "record %d read name", index)
 		}
-		dr.rec.QName = string(name)
+		if rd.flagstat == nil {
+			dr.rec.QName = string(name)
+		}
 		dr.nameStored = true
 		return nil
 	}
@@ -1048,6 +1065,7 @@ func (rd *recordDecoder) decodeMate(dr *decodedRecord, cf int32, index int) erro
 		}
 		if mf&mfMateReverse != 0 {
 			rec.Flag |= sam.FlagMateReverse
+			dr.detachedMateReverse = true
 		}
 		if mf&mfMateUnmapped != 0 {
 			rec.Flag |= sam.FlagMateUnmapped
@@ -1067,7 +1085,9 @@ func (rd *recordDecoder) decodeMate(dr *decodedRecord, cf int32, index int) erro
 				return wrapf(nerr, "record %d detached read name", index)
 			}
 			if ok {
-				rec.QName = string(name)
+				if rd.flagstat == nil {
+					rec.QName = string(name)
+				}
 				dr.nameStored = true
 			}
 		}

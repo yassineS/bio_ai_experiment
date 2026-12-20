@@ -316,13 +316,24 @@ func (rr *RecordReader) decodeSliceParallel(h *CompressionHeader, sl *Slice, con
 			return recs, false, nil
 		}
 	}
+	var flagstat *flagstatProjection
+	if rr.flagstatOnly {
+		flagstat = newFlagstatProjection(h, sl)
+		recs, used, err := rr.decodeFlagstatSlice(h, sl, flagstat)
+		if err != nil {
+			return nil, false, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
+		}
+		if used {
+			return recs, false, nil
+		}
+	}
 	src, err := sl.NewSource()
 	if err != nil {
 		return nil, false, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
 	}
 	var refBases []byte
 	var refStart int32
-	if !rr.mappingOnly {
+	if !rr.mappingOnly && !rr.flagstatOnly {
 		refBases, refStart, err = rr.resolveSliceReferenceLocked(sl, h.Preservation.ReferenceRequired)
 		if err != nil {
 			return nil, false, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
@@ -333,8 +344,9 @@ func (rr *RecordReader) decodeSliceParallel(h *CompressionHeader, sl *Slice, con
 		return nil, false, wrapf(err, "container %d slice %d", containerIdx, sliceIdx)
 	}
 	dec.namePrefix = rr.namePrefix
-	dec.rawAuxBAMSink = rr.rawAuxBAMSink
+	dec.rawAuxBAMSink = rr.rawAuxBAMSink && !rr.flagstatOnly
 	dec.mappingOnly = rr.mappingOnly
+	dec.flagstat = flagstat
 	// A FRESH per-slice record-field arena for BOTH the rawAuxBAMSink and the eager
 	// path. Each worker decodes a whole slice single-threaded, so the arena is
 	// scoped to this slice and never shared across slices or workers. It is never
@@ -350,6 +362,9 @@ func (rr *RecordReader) decodeSliceParallel(h *CompressionHeader, sl *Slice, con
 	}
 	if rr.mappingOnly {
 		retainMappingFields(recs, sl.containerStart)
+		return recs, false, nil
+	}
+	if rr.flagstatOnly {
 		return recs, false, nil
 	}
 	// Regenerate MD/NM whenever the slice has a reference (external or embedded),

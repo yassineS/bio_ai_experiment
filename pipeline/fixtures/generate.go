@@ -141,6 +141,9 @@ func Generate(opt Options) (*Manifest, error) {
 	if err := writeSAM(samPath, contigs, p, rng); err != nil {
 		return nil, err
 	}
+	if err := m.recordFile("sam", samPath, true); err != nil {
+		return nil, err
+	}
 	bamPath := filepath.Join(dir, "reads.bam")
 	if err := run(samtools, "sort", "-o", bamPath, samPath); err != nil {
 		return nil, fmt.Errorf("samtools sort: %w", err)

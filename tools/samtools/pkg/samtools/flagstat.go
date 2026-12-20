@@ -5,12 +5,12 @@ import (
 	"io"
 	"strings"
 
-	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/alnio"
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/iohelper"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
 )
 
 // FlagstatCounts is the tally of flag combinations needed to render the
-// 13-line samtools-style flagstat report. Each counter is a [QC-passed,
+// samtools flagstat report. Each counter is a [QC-passed,
 // QC-failed] pair where QC-failed sums records with the 0x200 flag bit set.
 type FlagstatCounts struct {
 	Total             [2]int
@@ -42,14 +42,28 @@ func CountFlagstat(r io.Reader) (*FlagstatCounts, error) {
 // a BGZF-wrapped BAM, its blocks are inflated concurrently; the tallies are
 // identical for any thread count because the decoded record stream is identical.
 func CountFlagstatThreaded(r io.Reader, threads int) (*FlagstatCounts, error) {
-	rd, err := alnio.NewReaderThreaded(r, "", threads)
+	return countFlags(r, "stream", CountOptions{Threads: threads})
+}
+
+func countFlags(r io.Reader, path string, o CountOptions) (*FlagstatCounts, error) {
+	rd, closeReader, err := newCountReader(r, o, byFlag)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("Failed to read header for %q: %w", path, err)
 	}
-	if rc, ok := rd.(io.Closer); ok {
-		defer rc.Close()
+	defer closeReader()
+	var names map[string]int
+	if _, ok := rd.(*sam.SAMReader); ok {
+		names, _, err = samIndexReferences(rd.Header())
+		if err != nil {
+			return nil, fmt.Errorf("Failed to read header for %q: %w", path, err)
+		}
 	}
-	return countFromReader(rd)
+	c := &FlagstatCounts{}
+	err = scanCounts(rd, o, names, byFlag, func(rec *sam.Record) error { c.add(rec); return nil })
+	if err != nil {
+		return nil, fmt.Errorf("error reading from %q: %w", path, err)
+	}
+	return c, nil
 }
 
 // add updates the counters for one record.
@@ -60,28 +74,30 @@ func (c *FlagstatCounts) add(r *sam.Record) {
 	}
 	c.Total[idx]++
 
-	primary := r.IsPrimary()
+	mapped, duplicate := r.IsMapped(), r.IsDuplicate()
+	if mapped {
+		c.Mapped[idx]++
+	}
+	if duplicate {
+		c.Duplicates[idx]++
+	}
+
 	switch {
 	case r.IsSecondary():
 		c.Secondary[idx]++
+		return
 	case r.IsSupplementary():
 		c.Supplementary[idx]++
+		return
 	default:
 		c.Primary[idx]++
 	}
 
-	if r.IsDuplicate() {
-		c.Duplicates[idx]++
-		if primary {
-			c.PrimaryDuplicates[idx]++
-		}
+	if mapped {
+		c.PrimaryMapped[idx]++
 	}
-
-	if r.IsMapped() {
-		c.Mapped[idx]++
-		if primary {
-			c.PrimaryMapped[idx]++
-		}
+	if duplicate {
+		c.PrimaryDuplicates[idx]++
 	}
 
 	if !r.IsPaired() {
@@ -94,44 +110,38 @@ func (c *FlagstatCounts) add(r *sam.Record) {
 	if r.IsRead2() {
 		c.Read2[idx]++
 	}
+	if !mapped {
+		return
+	}
 	if r.IsProperPair() {
 		c.ProperlyPaired[idx]++
 	}
-	// Mate-related accounting only applies to mapped records.
-	if r.IsUnmapped() {
+	if r.IsMateUnmapped() {
+		c.Singletons[idx]++
 		return
 	}
-	if !r.IsMateUnmapped() {
-		c.WithItselfAndMate[idx]++
-		// Mate on a different chromosome. Upstream (bam_stat.c
-		// flagstat_loop) compares decoded reference ids, c->mtid != c->tid,
-		// inside the both-mates-mapped branch. Here the read is mapped
-		// (RNAME != "*") and the mate is mapped (FMUNMAP clear), so the mate
-		// id differs from the read id unless RNEXT names the read's own
-		// reference — either via the "=" reflexive marker or by spelling the
-		// same RNAME. Every other RNEXT value, including "*"/"" (which htslib
-		// decodes to mtid=-1, distinct from a mapped read's tid>=0), counts as
-		// a different chr. Comparing ref ids rather than the raw RNEXT string
-		// fixes both the RNEXT==RNAME over-count and the RNEXT=="*"-with-mate-
-		// mapped under-count.
-		if r.RNext != "=" && r.RNext != r.RName {
-			c.MateDiffChr[idx]++
-			if r.MapQ >= 5 {
-				c.MateDiffChrMapq5[idx]++
-			}
+	c.WithItselfAndMate[idx]++
+	// RNEXT can refer to the read's reference by name or by "=".
+	if r.RNext != "=" && r.RNext != r.RName {
+		c.MateDiffChr[idx]++
+		if r.MapQ >= 5 {
+			c.MateDiffChrMapq5[idx]++
 		}
-	} else {
-		c.Singletons[idx]++
 	}
 }
 
-// Format writes the 13-line samtools-style flagstat report to w.
+// flagstatPercent divides in single precision to match samtools's rounding.
+func flagstatPercent(num, denom int) float64 {
+	return float64(float32(num)/float32(denom)) * 100
+}
+
+// Format writes the 16-line samtools flagstat report to w.
 func (c *FlagstatCounts) Format(w io.Writer) error {
 	pct := func(num, denom int) string {
 		if denom == 0 {
 			return "N/A"
 		}
-		return fmt.Sprintf("%.2f%%", 100.0*float64(num)/float64(denom))
+		return fmt.Sprintf("%.2f%%", flagstatPercent(num, denom))
 	}
 
 	lines := []string{
@@ -189,22 +199,28 @@ func FlagstatFile(path string, w io.Writer, threads int) error {
 
 // FlagstatFileFormat emits the requested text, JSON or TSV report.
 func FlagstatFileFormat(path string, w io.Writer, threads int, format string) error {
-	rd, err := alnio.OpenReaderThreaded(path, "", threads)
+	return FlagstatWithOptions(path, w, format, CountOptions{Threads: threads})
+}
+
+// FlagstatWithOptions counts alignments using the selected input and report options.
+func FlagstatWithOptions(path string, w io.Writer, format string, o CountOptions) error {
+	f, err := iohelper.OpenRaw(path)
+	if err != nil {
+		return fmt.Errorf("Cannot open input file %q: %w", path, err)
+	}
+	defer f.Close()
+	c, err := countFlags(f, path, o)
 	if err != nil {
 		return err
 	}
-	defer rd.Close()
-	c, err := countFromReader(rd)
-	if err != nil {
-		return err
-	}
+	// Upstream recognizes only the exact lower- and upper-case spellings.
 	switch format {
-	case "", "default":
-		return c.Format(w)
-	case "json", "tsv":
-		return c.formatTable(w, format == "json")
+	case "json", "JSON":
+		return c.formatTable(w, true)
+	case "tsv", "TSV":
+		return c.formatTable(w, false)
 	default:
-		return fmt.Errorf("unknown output format %q", format)
+		return c.Format(w)
 	}
 }
 
@@ -234,7 +250,7 @@ func (c *FlagstatCounts) formatTable(w io.Writer, json bool) error {
 			}
 			return "N/A"
 		}
-		v := fmt.Sprintf("%.2f", 100*float64(r.n[i])/float64(r.denom[i]))
+		v := fmt.Sprintf("%.2f", flagstatPercent(r.n[i], r.denom[i]))
 		if !json {
 			v += "%"
 		}
@@ -265,59 +281,4 @@ func (c *FlagstatCounts) formatTable(w io.Writer, json bool) error {
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
-}
-
-// countFromReader tallies flagstat counts from rd, preferring the reader's
-// shallow decode (fixed-prefix fields only) when available, then the
-// allocation-free ReadInto, then a plain Read. flagstat never retains a record
-// past add, so reusing one record across calls is safe. The shallow path is
-// the common BAM case and skips the variable-length region (name/CIGAR/SEQ/
-// QUAL/aux) that flagstat never reads.
-func countFromReader(rd interface {
-	Read() (*sam.Record, error)
-}) (*FlagstatCounts, error) {
-	c := &FlagstatCounts{}
-	if rs, ok := rd.(interface {
-		ReadShallowInto(*sam.Record) error
-	}); ok {
-		var rec sam.Record
-		for {
-			err := rs.ReadShallowInto(&rec)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return nil, err
-			}
-			c.add(&rec)
-		}
-		return c, nil
-	}
-	if ri, ok := rd.(interface {
-		ReadInto(*sam.Record) error
-	}); ok {
-		var rec sam.Record
-		for {
-			err := ri.ReadInto(&rec)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return nil, err
-			}
-			c.add(&rec)
-		}
-		return c, nil
-	}
-	for {
-		rec, err := rd.Read()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		c.add(rec)
-	}
-	return c, nil
 }

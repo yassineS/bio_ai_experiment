@@ -593,51 +593,23 @@ func runView(args []string) int {
 	return 0
 }
 
-const flagstatUsage = `samtools flagstat - print flag statistics for SAM/BAM.
+const flagstatUsage = `Usage: samtools flagstat [options] <in.bam>
+      --input-fmt-option OPT[=VAL]
+               Specify a single input file format option in the form
+               of OPTION or OPTION=VALUE
+  -@, --threads INT
+               Number of additional threads to use [0]
+      --verbosity INT
+               Set level of verbosity
 
-Usage:
-  samtools flagstat [-@ threads] [-O default|json|tsv] <in.bam|in.sam>
+See https://www.htslib.org/doc/samtools.html#GLOBAL_COMMAND_OPTIONS
+for more details.
+  -O, --output-fmt FORMAT[,OPT[=VAL]]...
+               Specify output format (json, tsv)
 `
 
 func runFlagstat(args []string) int {
-	fs := flag.NewFlagSet("samtools flagstat", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	var showHelp, showVer bool
-	fs.BoolVar(&showHelp, "h", false, "")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-	// Upstream flagstat (bam_stat.c getopt "@:O:") accepts -@ (threads) and
-	// -O (output format). -@ now drives block-parallel BGZF *input* decode for
-	// BAM. -O selects the report format.
-	var (
-		fsThreads int
-		fsOutFmt  string
-	)
-	cliflag.IntVar(fs, &fsThreads, "@", "threads", 0, "BGZF input decode worker count")
-	cliflag.StringVar(fs, &fsOutFmt, "O", "output-fmt", "", "Output format (default, json, tsv)")
-	if err := cliflag.Parse(fs, args); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprint(os.Stderr, flagstatUsage)
-		return 2
-	}
-
-	if showHelp {
-		fmt.Print(flagstatUsage)
-		return 0
-	}
-	if showVer {
-		fmt.Println(version)
-		return 0
-	}
-	if fs.NArg() == 0 {
-		fmt.Fprint(os.Stderr, flagstatUsage)
-		return 2
-	}
-	if err := samtools.FlagstatFileFormat(fs.Arg(0), os.Stdout, fsThreads, fsOutFmt); err != nil {
-		fmt.Fprintf(os.Stderr, "samtools flagstat: %v\n", err)
-		return 1
-	}
-	return 0
+	return runCountCommand("flagstat", flagstatUsage, args)
 }
 
 const sortUsage = `samtools sort - sort SAM/BAM records by coordinate, name, or tag.

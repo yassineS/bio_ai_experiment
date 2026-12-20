@@ -12,6 +12,9 @@ func (rr *RecordReader) SetMappingOnly(on bool) {
 		return
 	}
 	rr.mappingOnly = on
+	if on {
+		rr.flagstatOnly = false
+	}
 }
 
 type mappingInputKind uint8
@@ -77,6 +80,35 @@ func (in mappingInput) sharesBlock(enc *Encoding) bool {
 	}
 }
 
+// newProjectedSeriesSource decompresses the selected blocks through the
+// usual series source. An absent optional block is left absent so a codec
+// only reports an error if the record traversal needs a value from it.
+func newProjectedSeriesSource(sl *Slice, inputs []mappingInput) (*seriesSource, error) {
+	projected := Slice{major: sl.major, external: make(map[int32]*Block, len(inputs))}
+	for _, in := range inputs {
+		switch in.kind {
+		case mappingCore:
+			projected.core = sl.core
+		case mappingExternal:
+			if block := sl.external[in.id]; block != nil {
+				projected.external[in.id] = block
+			}
+		}
+	}
+	return projected.newSeriesSource()
+}
+
+// projectedRecordLimit bounds the record count when at least one codec
+// consumes input per record. An external value needs at least one byte
+// and a nonconstant CORE value needs at least one bit.
+func projectedRecordLimit(src *seriesSource) int64 {
+	limit := int64(len(src.core.data)) * 8
+	for _, data := range src.blocks {
+		limit += int64(len(data))
+	}
+	return limit
+}
+
 // decodeMappingSlice returns used=false when a skipped field shares an
 // input cursor with BF or RI. The caller then decodes those interleaved
 // fields through the regular record traversal.
@@ -118,29 +150,19 @@ func (rr *RecordReader) decodeMappingSlice(h *CompressionHeader, sl *Slice) ([]*
 
 	// Reuse the regular decoder's block decompression on just the inputs
 	// whose independence was established above.
-	projected := Slice{major: sl.major, external: make(map[int32]*Block, 2)}
-	for _, in := range [2]mappingInput{bfInput, riInput} {
-		switch in.kind {
-		case mappingCore:
-			projected.core = sl.core
-		case mappingExternal:
-			block := sl.external[in.id]
-			if block == nil {
-				return nil, true, errFormat("no external block with content id %d", in.id)
-			}
-			projected.external[in.id] = block
+	inputs := []mappingInput{bfInput, riInput}
+	for _, in := range inputs {
+		if in.kind == mappingExternal && sl.external[in.id] == nil {
+			return nil, true, errFormat("no external block with content id %d", in.id)
 		}
 	}
-	src, err := projected.newSeriesSource()
+	src, err := newProjectedSeriesSource(sl, inputs)
 	if err != nil {
 		return nil, true, err
 	}
 	// At least one selected codec consumes input on every record. The
 	// decoded sizes bound the record count before allocating its slab.
-	limit := int64(len(src.core.data)) * 8
-	for _, data := range src.blocks {
-		limit += int64(len(data))
-	}
+	limit := projectedRecordLimit(src)
 	n := int(sl.Header.NumRecords)
 	if int64(n) > limit {
 		return nil, true, errFormat("slice declares %d records but its mapping data can encode at most %d", n, limit)

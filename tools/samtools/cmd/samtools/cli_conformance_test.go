@@ -63,9 +63,9 @@ func TestSamtoolsHelpVersionConformance(t *testing.T) {
 				}
 			}
 			want := 2
-			if sub == "index" {
+			if sub == "index" || sub == "flagstat" {
 				want = 1
-			} // samtools 1.25 bam_index() returns EXIT_FAILURE.
+			} // Both return EXIT_FAILURE in samtools 1.25.
 			if _, _, code := runSam(t, bin, sub, "--no-such-flag"); code != want {
 				t.Errorf("%s --no-such-flag: exit=%d, want %d", sub, code, want)
 			}
