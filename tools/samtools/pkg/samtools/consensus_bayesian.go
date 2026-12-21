@@ -40,6 +40,7 @@ const (
 // bayesOptions carries the bayesian-specific knobs, mirroring the relevant
 // fields of upstream's consensus_opts struct.
 type bayesOptions struct {
+	calibration *qualityCalibration
 	mode        bayesianMode
 	useMQual    bool
 	adjQual     bool
@@ -196,22 +197,25 @@ type bayesProbSet struct {
 // buildBayesProbSet constructs the consProbs matrices for a given mode,
 // mirroring the consensus_init calls in upstream main_consensus.
 func buildBayesProbSet(o bayesOptions) bayesProbSet {
-	q := &flatQCal
+	s, u, v := &flatQCal, &flatQCal, &flatQCal
+	if o.calibration != nil {
+		s, u, v = &o.calibration[0], &o.calibration[1], &o.calibration[2]
+	}
 	var ps bayesProbSet
 	switch o.mode {
 	case modePrecise:
 		ps.precise = consensusInit(o.pHet, o.pIndel, 0.3*o.hetScale,
-			o.homopolyRed, q, q, q, modePrecise)
+			o.homopolyRed, s, u, v, modePrecise)
 	case modeMixed:
 		ps.precise = consensusInit(math.Pow(o.pHet, 0.7), math.Pow(o.pIndel, 0.7),
-			0.3*o.hetScale, o.homopolyRed, q, q, q, modePrecise)
+			0.3*o.hetScale, o.homopolyRed, s, u, v, modePrecise)
 	}
 	recallPoly := 0.01
 	if o.mode == modeRecall {
 		recallPoly = o.homopolyRed
 	}
 	ps.recall = consensusInit(o.pHet, o.pIndel, o.hetScale, recallPoly,
-		q, q, q, modeRecall)
+		s, u, v, modeRecall)
 	return ps
 }
 
@@ -299,7 +303,7 @@ func nmInit(rec *sam.Record, o bayesOptions) *bayesRead {
 			if o.mode == modeBayes116 {
 				t = (int(qual[i]) + 5*qmin) / 4
 			} else {
-				t = int(qual[i])/3 + int(float64(qminp-pl*2)*polyAdj)
+				t = int(float64(int(qual[i])/3) + float64(qminp-pl*2)*polyAdj)
 			}
 			if t < int(qual[i]) {
 				localNM[i] += int32(int(qual[i]) - t)

@@ -160,6 +160,8 @@ func samtoolsCells() []CellSpec {
 
 		// consensus.
 		stdout(t, "samtools_consensus_fa", "consensus -f fasta", NeedBAM, "consensus", "-f", "fasta", phBAM),
+		stdout(t, "samtools_consensus_simple", "consensus filtered FASTQ", NeedBAM|NeedVCF, "consensus", "-m", "simple", "-f", "fastq", "-q", "-A", "-d3", "--min-MQ", "20", "--min-BQ", "10", "--rf", "PAIRED", "--ff", "2304", "--show-del", "yes", "--mark-ins", "-r", phVCFRegion, phBAM),
+		stdout(t, "samtools_consensus_cram", "consensus HiSeq calibration", NeedCRAM|NeedRef|NeedVCF, "consensus", "--reference", phRef, "-@2", "-X", "hiseq", "-C5", "-p", "-f", "pileup", "-r", phVCFRegion, phCRAM),
 		stdout(t, "samtools_consensus_pileup", "consensus -f pileup", NeedBAM, "consensus", "-f", "pileup", phBAM),
 
 		// metadata / index-like commands.

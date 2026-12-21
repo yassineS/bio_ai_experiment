@@ -105,6 +105,12 @@ const DefaultConsensusMinBaseQ = 0
 // initialisers (`call_fract=0.75`, `het_fract=0.5`, `min_depth=1`,
 // `line_len=70`, `show_ins=1`, `show_del=0`, `use_qual=0`, `ambig=0`).
 type ConsensusOptions struct {
+	Alignment                  AlignmentInput
+	RegionsFile                string
+	RequireIndex               bool
+	RequireFlags, ExcludeFlags *uint16
+	BlockSize                  int
+	calibration                *qualityCalibration
 	// Input is the path to a BAM/SAM file. When empty, ConsensusReader
 	// is used instead.
 	Input string
@@ -143,6 +149,8 @@ type ConsensusOptions struct {
 	// (CLI -H/--het-fract, default 0.5). Only meaningful with
 	// AmbigCodes=true. Upstream: bam_consensus.c:1982.
 	MinHetFraction float64
+	// FractionsSet preserves explicit zero thresholds from the CLI.
+	FractionsSet bool
 	// MinMAPQ skips reads with MAPQ below this value (CLI --min-MQ).
 	// Note: there is NO short alias for this flag upstream — `-q`
 	// upstream is `--use-qual`, not min MAPQ.
@@ -288,20 +296,7 @@ type ConsensusOptions struct {
 // API compatibility; both bayesian and simple modes are fully implemented,
 // so no fallback warning is emitted.
 //
-// Indexed region fast path: a single coordinate-sorted BAM restricted to -r
-// regions and carrying a .csi/.bai index is read by seeking to the region's
-// index chunks (the same openBAMRegionReader helper MpileupFile uses), so only
-// the region's reads are decoded — instead of draining every record of a
-// whole-genome BAM into bucketByChrom (an ~11.5 GB OOM on a chromosome-wide
-// query). openBAMRegionReader returns nil for anything it cannot seek (no
-// index, CRAM/SAM, unsorted), and -a/-aa are deliberately routed to the linear
-// path too (a region-restricted all-positions emit is rare and the linear path
-// stays correct, just not memory-bounded), so the unchanged linear path below
-// remains the fallback. Output is byte-identical: consensusFromReader tiles the
-// same region windows over the records the region filter (buildRegionFilter /
-// UnionChunks) keeps — overlap reads that start before beg are retained exactly
-// as htslib's iterator does — so the fast path just feeds the engine the same
-// reads from fewer file bytes.
+// Indexed input is decoded one region at a time to bound memory.
 func ConsensusFile(opts ConsensusOptions, out io.Writer, errOut io.Writer) error {
 	if opts.Input == "" {
 		return fmt.Errorf("samtools consensus: no input file")
@@ -318,28 +313,14 @@ func ConsensusFile(opts ConsensusOptions, out io.Writer, errOut io.Writer) error
 	prevGC := debug.SetGCPercent(30)
 	defer debug.SetGCPercent(prevGC)
 
-	if len(opts.Regions) > 0 && !opts.AllPositions && !opts.AllContigs && opts.Input != "-" {
-		rr, rerr := openBAMRegionReader(opts.Input, opts.Regions)
-		if rerr != nil {
-			return fmt.Errorf("samtools consensus: %w", rerr)
+	applyConsensusDefaults(&opts)
+	if opts.RegionsFile != "" {
+		if len(opts.Regions) > 0 {
+			return fmt.Errorf("-r and --regions-file cannot be combined")
 		}
-		if rr != nil {
-			defer rr.Close()
-			applyConsensusDefaults(&opts)
-			// The region reader yields records in coordinate order, so the
-			// memory-bounded streaming engine processes the contig block-by-block
-			// without buffering the whole region (the source of the whole-contig
-			// `-r 20` peak RSS). Output is byte-identical to consensusFromReader.
-			return consensusFromSortedReader(rr, rr.Header(), out, opts)
-		}
+		return consensusBED(opts, out)
 	}
-
-	f, err := os.Open(opts.Input)
-	if err != nil {
-		return fmt.Errorf("samtools consensus: %w", err)
-	}
-	defer f.Close()
-	return Consensus(f, out, opts)
+	return consensusInput(opts, out)
 }
 
 // Consensus is the streaming entry point: read records from `in` and
@@ -387,6 +368,7 @@ func consensusFromReader(rd sam.Reader, hdr *sam.Header, out io.Writer, opts Con
 	// always accept orphan mates (matching upstream consensus, which
 	// only excludes UNMAP|SECONDARY|QCFAIL|DUP).
 	mpopts := MpileupOptions{
+		PileupFormat: opts.consensusFilter(),
 		MinMAPQ:      opts.MinMAPQ,
 		MinBaseQ:     opts.MinBaseQ,
 		CountOrphans: true,
@@ -502,6 +484,7 @@ func consensusFromReader(rd sam.Reader, hdr *sam.Header, out io.Writer, opts Con
 // to drive for an unseen contig.
 func consensusFromSortedReader(rd sam.Reader, hdr *sam.Header, out io.Writer, opts ConsensusOptions) error {
 	mpopts := MpileupOptions{
+		PileupFormat: opts.consensusFilter(),
 		MinMAPQ:      opts.MinMAPQ,
 		MinBaseQ:     opts.MinBaseQ,
 		CountOrphans: true,
@@ -694,10 +677,10 @@ func applyConsensusDefaults(opts *ConsensusOptions) {
 	if opts.MinDepth <= 0 {
 		opts.MinDepth = 1
 	}
-	if opts.MinCallFraction <= 0 {
+	if !opts.FractionsSet && opts.MinCallFraction <= 0 {
 		opts.MinCallFraction = 0.75
 	}
-	if opts.MinHetFraction <= 0 {
+	if !opts.FractionsSet && opts.MinHetFraction <= 0 {
 		opts.MinHetFraction = 0.5
 	}
 	// Bayesian-mode defaults, mirroring upstream main_consensus's
@@ -753,6 +736,7 @@ func applyConsensusDefaults(opts *ConsensusOptions) {
 // ConsensusOptions.
 func bayesOptionsFrom(opts ConsensusOptions) bayesOptions {
 	return bayesOptions{
+		calibration: opts.calibration,
 		mode:        opts.BayesianSubMode,
 		useMQual:    opts.UseMQual,
 		adjQual:     opts.AdjQual,
@@ -1222,8 +1206,12 @@ func emitConsensusContig(bw *bufio.Writer, chrom string, refLen int, windows [][
 		// inner tile loop (and every cross-block accumulator) is unchanged.
 		src.rewind()
 		var carry []*sam.Record
-		for blkBeg := beg0; blkBeg < end0; blkBeg += consensusBlockWidth {
-			blkEnd := blkBeg + consensusBlockWidth
+		width := consensusBlockWidth
+		if opts.BlockSize > 0 {
+			width = min(opts.BlockSize, end0-beg0)
+		}
+		for blkBeg := beg0; blkBeg < end0; blkBeg += width {
+			blkEnd := blkBeg + width
 			if blkEnd > end0 {
 				blkEnd = end0
 			}
@@ -1278,6 +1266,13 @@ func emitConsensusContig(bw *bufio.Writer, chrom string, refLen int, windows [][
 				blockBayes = make([]*bayesRead, len(blockRecs))
 				for i, rec := range blockRecs {
 					blockBayes[i] = nmInit(rec, bayes)
+					// Upstream adjusts the read before generating pileup events.
+					// Keep the original for reinitialisation across block edges.
+					if bayes.homopolyFix != 0 && blockBayes[i] != nil {
+						adjusted := *rec
+						adjusted.Qual = blockBayes[i].qual
+						blockRecs[i] = &adjusted
+					}
 				}
 			}
 
@@ -1344,6 +1339,11 @@ func emitConsensusContig(bw *bufio.Writer, chrom string, refLen int, windows [][
 						call, totalDepth = callConsensusBayesian(events[col], blockRecs, blockBayes, bayes, bayesProbs)
 					} else {
 						call, totalDepth = callConsensus(events[col], opts)
+					}
+					// A covered column with no usable qualities is a no-call,
+					// not a gap: retain N and process any following insertion.
+					if call.base == 0 && hasPileupColumn(events[col]) {
+						call.base = 'N'
 					}
 
 					switch opts.Format {
@@ -1697,6 +1697,9 @@ func callConsensus(evs []pileupEvent, opts ConsensusOptions) (consensusCall, int
 		// gap alike) before bucketing, using the event's carried quality
 		// (bam_consensus.c:1925-1931). A pad/deletion event below the
 		// floor is therefore dropped just like a base.
+		if e.kind == pileupEventDel && e.delPileupQual != 0 {
+			e.qual = e.delPileupQual - 1
+		}
 		if opts.MinBaseQ > 0 && e.qual < opts.MinBaseQ {
 			continue
 		}

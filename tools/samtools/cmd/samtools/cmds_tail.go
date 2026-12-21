@@ -1813,8 +1813,8 @@ Options:
                             (default bayesian, i.e. bayesian_r/RECALL).
   -a                        Output all bases; repeat (-aa) to also emit
                             contigs with no reads.
-      --rf, --incl-flags N  Require ALL these flag bits set (accepted; v1 has
-                            a fixed include set).
+      --regions-file FILE   Call each BED interval independently.
+      --rf, --incl-flags N  Require any selected flag bit.
       --ff, --excl-flags N  Drop reads with ANY of these flag bits set
                             (default UNMAP,SECONDARY,QCFAIL,DUP).
       --min-MQ INT          Skip reads with MAPQ below INT (default 0).
@@ -1823,7 +1823,7 @@ Options:
       --show-del yes|no     Show deletions as '*' (default no).
                             Honoured in pileup mode too.
       --show-ins yes|no     Include insertions in FASTA/FASTQ (default yes).
-      --mark-ins            Prepend '+' before inserted base/qual (default off).
+      --mark-ins            Prepend '_' before inserted base/qual (default off).
   -A, --ambig               Emit IUPAC ambiguity codes for hets.
   -d, --min-depth INT       Minimum depth (default 1).
       --het-only            Restrict output to heterozygous-called positions;
@@ -1835,15 +1835,15 @@ Options:
                             (default 0; used with -T/--reference).
       --default-qual INT    Default qual when a base has none (accepted; v1
                             uses the per-base qual unchanged).
-  -Z, --block-size INT      Chromosome block size (accepted; v1 is single-pass).
+  -Z, --block-size INT      Chromosome block size.
       --input-fmt-option OPT[=VAL]
-                            Input-format option (accepted; ignored).
+                            Input decoder option or record filter.
       --verbosity INT       Verbosity level (accepted; ignored).
   -O, --output-fmt FMT      Output format (accepted; v1 honours -f).
       --write-index         Write index alongside output (accepted; v1
                             emits text).
 
-For simple mode (the v1 fallback):
+For simple mode:
   -q, --use-qual            Use base quality in the score (default off).
       --no-use-qual         Force frequency-only counting (the default).
   -c, --call-fract FLOAT    Minimum (best+second)/total score required to
@@ -1869,15 +1869,14 @@ For the bayesian mode (the default):
   -p, --homopoly-fix        Spread low-qual bases at homopolymer ends.
       --homopoly-score FLOAT  Quality fraction adjustment for -p.
       --homopoly-redux FLOAT  Quality reduction for -p (default 0.01).
-  -t, --qual-calibration STR  Quality calibration file or :preset
-                            (accepted; the FLAT identity table is used).
-  -X, --config STR          Predefined config (accepted; not applied).
+  -t, --qual-calibration STR  Quality calibration file or :preset.
+  -X, --config STR          hiseq, hifi, r10.4_sup, r10.4_dup or ultima.
 
 Global options:
   -T, --reference FILE      Reference FASTA. No-coverage / gap positions are
                             filled from the reference instead of 'N' (pileup,
                             FASTA and FASTQ; FASTQ gap quality is --ref-qual).
-  -@, --threads INT         Threads (accepted; v1 is single-threaded).
+  -@, --threads INT         Additional input decode workers.
       --ignore-overlaps     Accepted; v1 does not deduplicate mate overlaps.
   -h, --help                Show this help.
   -v, --version             Show version.
@@ -1888,10 +1887,8 @@ Notes:
     implemented.
   - Frequency-only counting is the default for simple mode (upstream
     use_qual=0). Pass -q/--use-qual to weight by per-base quality.
-  - -t/--qual-calibration and -X/--config are accepted but apply the
-    FLAT identity calibration only. -T/--reference no-coverage fill is
-    implemented (pileup/FASTA/FASTQ, byte-validated vs upstream).
-    Tracked in docs/PARITY_ROADMAP.md#samtools.
+  - -X selects a machine profile. A subsequent -t overrides its quality
+    calibration without changing the other scoring parameters.
 `
 
 // consensusBayesianFlags collects the bayesian-only flag values so the
@@ -1899,11 +1896,8 @@ Notes:
 type consensusBayesianFlags struct {
 	cutoff        int
 	adjQual       bool
-	noAdjQual     bool
 	useMQ         bool
-	noUseMQ       bool
 	adjMQ         bool
-	noAdjMQ       bool
 	nmHalo        int
 	scCost        int
 	scaleMQ       float64
@@ -1912,11 +1906,9 @@ type consensusBayesianFlags struct {
 	pHet          float64
 	pIndel        float64
 	hetScale      float64
-	homopolyFix   bool
 	homopolyScore float64
 	homopolyRedux float64
 	qualCal       string
-	config        string
 }
 
 // countFlag is a boolean-style flag that counts repeats, used for the
@@ -2019,7 +2011,6 @@ func runConsensus(args []string) int {
 		minDepth  int
 		ambig     bool
 		useQual   bool
-		noUseQual bool
 
 		// Filtering.
 		inclFlags string
@@ -2040,7 +2031,8 @@ func runConsensus(args []string) int {
 		blockSize  int
 		threads    int
 		ignoreOvl  bool
-		inFmtOpt   multiString
+		input      samtools.AlignmentInput
+		ioOpts     samtools.AlignmentOutput
 		verbosity  int
 		outputFmt  string
 		writeIndex bool
@@ -2065,7 +2057,7 @@ func runConsensus(args []string) int {
 	cliflag.IntVar(fs, &minDepth, "d", "min-depth", 1, "Min depth")
 	cliflag.BoolVar(fs, &ambig, "A", "ambig", false, "Emit IUPAC ambig codes")
 	cliflag.BoolVar(fs, &useQual, "q", "use-qual", false, "Use base quality")
-	fs.BoolVar(&noUseQual, "no-use-qual", false, "")
+	fs.BoolFunc("no-use-qual", "Count bases without quality weighting", func(string) error { useQual = false; return nil })
 
 	// Upstream spells these --rf/--incl-flags and --ff/--excl-flags.
 	cliflag.StringVar(fs, &inclFlags, "", "incl-flags", "", "Required flag bits")
@@ -2086,19 +2078,18 @@ func runConsensus(args []string) int {
 	cliflag.IntVar(fs, &blockSize, "Z", "block-size", 500000, "Block size")
 	cliflag.IntVar(fs, &threads, "@", "threads", 0, "Threads")
 	cliflag.BoolVar(fs, &ignoreOvl, "", "ignore-overlaps", false, "Ignore overlapping mates (accepted; not implemented)")
-	fs.Var(&inFmtOpt, "input-fmt-option", "")
+	alignmentInputFlags(fs, &reportFlags{}, &input, &ioOpts)
+	bedPath := fs.String("regions-file", "", "BED intervals")
 	cliflag.IntVar(fs, &verbosity, "", "verbosity", 0, "Verbosity")
 	cliflag.StringVar(fs, &outputFmt, "O", "output-fmt", "", "Output format (accepted; v1 honours -f instead)")
 	cliflag.BoolVar(fs, &writeIndex, "", "write-index", false, "Write index alongside output (accepted; v1 emits text)")
 
 	// Bayesian-only flag landing pads.
 	cliflag.IntVar(fs, &bay.cutoff, "C", "cutoff", 10, "Bayesian cutoff (accepted)")
-	cliflag.BoolVar(fs, &bay.adjQual, "", "adj-qual", false, "Bayesian adj-qual on (accepted)")
-	cliflag.BoolVar(fs, &bay.noAdjQual, "", "no-adj-qual", false, "Bayesian adj-qual off (accepted)")
-	cliflag.BoolVar(fs, &bay.useMQ, "", "use-MQ", false, "Bayesian use-MQ on (accepted)")
-	cliflag.BoolVar(fs, &bay.noUseMQ, "", "no-use-MQ", false, "Bayesian use-MQ off (accepted)")
-	cliflag.BoolVar(fs, &bay.adjMQ, "", "adj-MQ", false, "Bayesian adj-MQ on (accepted)")
-	cliflag.BoolVar(fs, &bay.noAdjMQ, "", "no-adj-MQ", false, "Bayesian adj-MQ off (accepted)")
+	for name, dst := range map[string]*bool{"adj-qual": &bay.adjQual, "use-MQ": &bay.useMQ, "adj-MQ": &bay.adjMQ} {
+		fs.BoolVar(dst, name, true, "Enable "+name)
+		fs.BoolFunc("no-"+name, "Disable "+name, func(string) error { *dst = false; return nil })
+	}
 	cliflag.IntVar(fs, &bay.nmHalo, "", "NM-halo", 50, "Bayesian NM-halo (accepted)")
 	cliflag.IntVar(fs, &bay.scCost, "", "SC-cost", 60, "Bayesian SC-cost (accepted)")
 	cliflag.Float64Var(fs, &bay.scaleMQ, "", "scale-MQ", 1.0, "Bayesian scale-MQ (accepted)")
@@ -2107,11 +2098,31 @@ func runConsensus(args []string) int {
 	cliflag.Float64Var(fs, &bay.pHet, "", "P-het", 1.0e-3, "Bayesian P-het (accepted)")
 	cliflag.Float64Var(fs, &bay.pIndel, "", "P-indel", 2.0e-4, "Bayesian P-indel")
 	cliflag.Float64Var(fs, &bay.hetScale, "", "het-scale", 1.0, "Bayesian het-scale (accepted)")
-	cliflag.BoolVar(fs, &bay.homopolyFix, "p", "homopoly-fix", false, "Homopolymer fix (accepted)")
+	for _, name := range []string{"p", "homopoly-fix"} {
+		fs.BoolFunc(name, "Homopolymer fix", func(string) error { bay.homopolyScore = 0.5; return nil })
+	}
 	cliflag.Float64Var(fs, &bay.homopolyScore, "", "homopoly-score", 0.0, "Homopolymer score (accepted)")
 	cliflag.Float64Var(fs, &bay.homopolyRedux, "", "homopoly-redux", 0.01, "Homopolymer redux (accepted)")
 	cliflag.StringVar(fs, &bay.qualCal, "t", "qual-calibration", "", "Quality calibration (accepted)")
-	cliflag.StringVar(fs, &bay.config, "X", "config", "", "Predefined config (accepted)")
+	for _, name := range []string{"X", "config"} {
+		fs.Func(name, "Machine profile", func(s string) error {
+			s = strings.ToLower(s)
+			switch s {
+			case "hiseq":
+			case "hifi", "r10.4_sup", "r10.4_dup", "ultima":
+				bay.homopolyScore, bay.lowMQ, bay.scaleMQ, bay.hetScale = 0.3, 5, 1.5, 0.37
+				if s == "ultima" {
+					bay.lowMQ, bay.scaleMQ = 10, 2
+				}
+			default:
+				return fmt.Errorf("unknown configuration %q", s)
+			}
+			modeStr = "bayesian"
+			bay.qualCal = ":" + s
+			bay.homopolyRedux = 0.01
+			return nil
+		})
+	}
 
 	// Upstream consensus' getopt string ("...r:5f:...") reserves a bare -5
 	// flag that its switch never handles (a no-op). Register it so a bundled
@@ -2151,7 +2162,7 @@ func runConsensus(args []string) int {
 		}
 		fmt.Fprintln(os.Stderr, err)
 		fmt.Fprint(os.Stderr, consensusUsage)
-		return 2
+		return 1
 	}
 	if showHelp {
 		fmt.Print(consensusUsage)
@@ -2173,16 +2184,31 @@ func runConsensus(args []string) int {
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 
-	// The accepted-but-not-implemented knobs (incl-flags, excl-flags,
-	// block-size, input-fmt-option, verbosity, and the -t/-X bayesian config
-	// knobs) live in the symbol table because cliflag took their address; we
-	// deliberately don't route them into ConsensusOptions yet. They're listed
-	// in consensusUsage and tracked in docs/PARITY_ROADMAP.md. -T/--reference
-	// and --ref-qual ARE routed (see opts.Reference / opts.RefQual below).
-	_ = inclFlags
-	_ = exclFlags
-	_ = blockSize
-	_ = inFmtOpt
+	var require, exclude *uint16
+	for _, entry := range []struct {
+		raw string
+		dst **uint16
+	}{{inclFlags, &require}, {exclFlags, &exclude}} {
+		if entry.raw == "" {
+			continue
+		}
+		v, ok := samtools.ParseFlagWord(entry.raw)
+		if !ok {
+			fmt.Fprintf(os.Stderr, "samtools consensus: invalid mask %q\n", entry.raw)
+			return 1
+		}
+		mask := uint16(v)
+		*entry.dst = &mask
+	}
+	if blockSize <= 0 || fs.NArg() != 1 {
+		return 1
+	}
+	if refFasta == "" {
+		refFasta = ioOpts.Reference
+	}
+	if threads == 0 {
+		threads = ioOpts.Threads
+	}
 	_ = verbosity
 	_ = outputFmt
 	_ = writeIndex
@@ -2198,15 +2224,14 @@ func runConsensus(args []string) int {
 		return 2
 	}
 
-	// --no-use-qual wins over -q/--use-qual when both are given (last
-	// flag wins is what upstream does; flag package gives us either
-	// "both seen" or "only one"; if both, we default to the explicit
-	// "no" since that's the safer fallback for accidental composition).
-	if noUseQual {
-		useQual = false
+	if lineLen == 0 {
+		lineLen = 1 << 30
 	}
 
 	opts := samtools.ConsensusOptions{
+		FractionsSet: true,
+		Alignment:    input, RegionsFile: *bedPath, RequireIndex: true,
+		RequireFlags: require, ExcludeFlags: exclude, BlockSize: blockSize,
 		Input:           fs.Arg(0),
 		Format:          format,
 		Mode:            mode,
@@ -2247,40 +2272,15 @@ func runConsensus(args []string) int {
 	opts.LowMQual = bay.lowMQ
 	opts.HighMQual = bay.highMQ
 	opts.DefaultQual = defaultQ
-	// adj-qual: default on; --no-adj-qual disables, --adj-qual forces on.
-	opts.AdjQual = true
-	if explicit["no-adj-qual"] {
-		opts.AdjQual = false
-	}
-	if explicit["adj-qual"] {
-		opts.AdjQual = true
-	}
-	opts.AdjQualSet = explicit["no-adj-qual"] || explicit["adj-qual"]
-	// use-MQ: default on; --no-use-MQ disables.
-	opts.UseMQual = true
-	if explicit["no-use-MQ"] {
-		opts.UseMQual = false
-	}
-	if explicit["use-MQ"] {
-		opts.UseMQual = true
-	}
-	opts.UseMQualSet = explicit["no-use-MQ"] || explicit["use-MQ"]
-	// adj-MQ: default on; --no-adj-MQ disables.
-	opts.NMAdjust = true
-	if explicit["no-adj-MQ"] {
-		opts.NMAdjust = false
-	}
-	if explicit["adj-MQ"] {
-		opts.NMAdjust = true
-	}
-	opts.NMAdjustSet = explicit["no-adj-MQ"] || explicit["adj-MQ"]
+	opts.AdjQual, opts.AdjQualSet = bay.adjQual, true
+	opts.UseMQual, opts.UseMQualSet = bay.useMQ, true
+	opts.NMAdjust, opts.NMAdjustSet = bay.adjMQ, true
 	// homopoly-fix: -p sets the P_HOMOPOLY (0.5) multiplier;
 	// --homopoly-score overrides it with an explicit value.
-	if bay.homopolyFix {
-		opts.HomopolyFix = 0.5
-	}
-	if explicit["homopoly-score"] {
-		opts.HomopolyFix = bay.homopolyScore
+	opts.HomopolyFix = bay.homopolyScore
+	if err := opts.LoadCalibration(bay.qualCal); err != nil {
+		fmt.Fprintln(os.Stderr, "samtools consensus:", err)
+		return 1
 	}
 	opts.HomopolyRedux = bay.homopolyRedux
 	opts.HomopolyReduxSet = explicit["homopoly-redux"]
