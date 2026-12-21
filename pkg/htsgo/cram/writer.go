@@ -1102,7 +1102,7 @@ func (rw *RecordWriter) flushContainer() error {
 		return err
 	}
 	if rw.encodeThreads <= 1 {
-		container, err := encodeContainer(rw.version, rw.binning, rw.buf, rw.refIndex, window, winStart, hasRef, rw.recordCounter)
+		container, err := encodeContainer(rw.version, rw.binning, rw.buf, rw.refIndex, window, winStart, hasRef, rw.disableM5, rw.recordCounter)
 		if err != nil {
 			rw.err = err
 			return err
@@ -1149,7 +1149,7 @@ func (rw *RecordWriter) startPipeline() {
 		go func() {
 			defer rw.pipeWG.Done()
 			for job := range rw.jobs {
-				data, err := encodeContainer(rw.version, rw.binning, job.records, rw.refIndex, job.refWindow, job.refWindowStart, job.hasRef, job.counter)
+				data, err := encodeContainer(rw.version, rw.binning, job.records, rw.refIndex, job.refWindow, job.refWindowStart, job.hasRef, rw.disableM5, job.counter)
 				job.out <- encodeResult{data: data, err: err}
 			}
 		}()

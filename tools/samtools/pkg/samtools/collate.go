@@ -13,6 +13,7 @@ import (
 
 // CollateOptions controls name grouping and the fast-mode mate buffer.
 type CollateOptions struct {
+	AlignmentInput
 	AlignmentOutput
 	Prefix            string
 	Fast              bool
@@ -84,19 +85,16 @@ func writeCollatedBucket(path string, w sam.Writer) error {
 // Fast mode emits pairs matched within its circular buffer before spilling
 // unmatched reads to the same partitioning path.
 func Collate(path string, o CollateOptions) error {
-	if o.Buckets < 1 || o.Fast && o.Capacity < 1 {
-		return fmt.Errorf("invalid bucket count or mate buffer size")
+	if o.Buckets < 1 {
+		return fmt.Errorf("invalid bucket count")
 	}
-	r, err := alnio.OpenReaderThreaded(path, o.Reference, o.Threads)
+	// Upstream reserves at least two slots even when -r is zero or one.
+	o.Capacity = max(2, o.Capacity)
+	r, err := o.AlignmentInput.open(path, o.Reference, o.Threads)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	if o.Reference == "" {
-		if err := attachLocalReference(r); err != nil {
-			return err
-		}
-	}
 	h := r.Header()
 	collateHeader(h)
 	o.addProgram(h)

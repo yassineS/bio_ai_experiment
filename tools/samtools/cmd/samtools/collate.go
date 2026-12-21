@@ -27,17 +27,12 @@ func runCollate(args []string) int {
 	fs.Int("verbosity", 3, "Diagnostic level")
 	cliflag.IntVar(fs, &o.Threads, "@", "threads", 0, "Worker threads")
 	fs.Func("output-fmt-option", "Output option", func(s string) error { o.FormatOptions = append(o.FormatOptions, s); return nil })
-	fs.Func("input-fmt-option", "Input option", func(s string) error {
-		if strings.HasPrefix(s, "reference=") {
-			o.Reference = strings.TrimPrefix(s, "reference=")
-			return nil
-		}
-		return fmt.Errorf("unsupported input option %q", s)
-	})
+	alignmentInputFlags(fs, &reportFlags{}, &o.AlignmentInput, &o.AlignmentOutput)
+	// collate 1.25 treats help requests as usage errors.
+	for _, name := range []string{"h", "?", "help"} {
+		fs.BoolFunc(name, "Show usage", func(string) error { return flag.ErrHelp })
+	}
 	if err := cliflag.Parse(fs, args); err != nil {
-		if err == flag.ErrHelp {
-			return 0
-		}
 		return 1
 	}
 	if fs.NArg() == 2 {
@@ -57,10 +52,12 @@ func runCollate(args []string) int {
 	}
 	if *plain {
 		*level = 0
+	} else if *level < 0 || *level > 9 {
+		*level = 1
 	}
 	o.BAMLevel = level
 	if !*noPG {
-		o.Command = "samtools collate " + strings.Join(args, " ")
+		o.Command = strings.Join(append([]string{os.Args[0], "collate"}, args...), " ")
 		o.Version = version
 	}
 	if err := samtools.Collate(fs.Arg(0), o); err != nil {

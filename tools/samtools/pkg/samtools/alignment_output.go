@@ -186,10 +186,13 @@ func (d alignmentDestination) write(h *sam.Header, emit func(sam.Writer) error) 
 	var err error
 	var w sam.Writer
 	if d.format == "bam" {
-		w, err = sam.NewBAMWriterOptions(d.dst, sam.BAMWriterOptions{Level: d.level, Uncompressed: d.level == 0, Threads: d.threads})
-		if err == nil {
-			err = w.WriteHeader(h)
+		// Do not put a typed nil in w: cleanup would call Close on it.
+		bw, openErr := sam.NewBAMWriterOptions(d.dst, sam.BAMWriterOptions{Level: d.level, Uncompressed: d.level == 0, Threads: d.threads})
+		if openErr != nil {
+			return openErr
 		}
+		w = bw
+		err = w.WriteHeader(h)
 	} else {
 		w, err = openViewWriter(d.dst, h, ViewOptions{WithHeader: true, OutputCRAM: d.format == "cram", Threads: d.threads, Reference: d.reference})
 	}

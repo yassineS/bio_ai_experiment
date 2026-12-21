@@ -30,11 +30,18 @@ func TestAuxForEncoding(t *testing.T) {
 	}
 
 	tests := []struct {
-		name    string
-		rec     *sam.Record
-		reorder bool
-		want    []string
+		name         string
+		rec          *sam.Record
+		reorder      bool
+		preserveMDNM bool
+		want         []string
 	}{
+		{
+			name:    "partial reference keeps inline NM and MD but migrates RG",
+			rec:     mapped([]sam.Aux{{Tag: "RG"}, {Tag: "NM"}, {Tag: "MD"}, {Tag: "PG"}}),
+			reorder: true, preserveMDNM: true,
+			want: []string{"NM", "MD", "PG", "RG"},
+		},
 		{
 			name: "inline MD NM RG migrate to tail in order",
 			rec: mapped([]sam.Aux{
@@ -98,7 +105,7 @@ func TestAuxForEncoding(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := auxForEncoding(tc.rec, tc.reorder)
+			got := auxForEncoding(tc.rec, tc.reorder, tc.preserveMDNM)
 			names := make([]string, 0, len(got))
 			for _, a := range got {
 				names = append(names, a.Tag)

@@ -60,6 +60,9 @@ adjacent	99	chr1	11	60	4M	=	10	-5	GCTA	IIII
 		{"fast", []string{"-f", "-l", "3", "-n", "3"}, "out.bam", true},
 		{"fast_tiny", []string{"-f", "-r", "2", "-n", "1", "-O", "--output-fmt", "sam"}, "", true},
 		{"fast_one", []string{"-f", "-r", "1", "-n", "3"}, "prefix.bam", true},
+		{"fast_zero", []string{"-f", "-r", "0", "-n", "3"}, "prefix.bam", true},
+		{"level_fallback", []string{"-O", "-l", "10", "-n", "3"}, "", false},
+		{"primary_filter", []string{"-O", "-n", "3", "--input-fmt-option", "filter=!flag.secondary && !flag.supplementary && (flag.read1 || flag.read2) && !(flag.read1 && flag.read2)", "--output-fmt", "sam"}, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			check := func(bin string) string {
@@ -128,7 +131,7 @@ adjacent	99	chr1	11	60	4M	=	10	-5	GCTA	IIII
 			}
 		})
 	}
-	for _, args := range [][]string{{bam}, {"-n", "0", "-O", bam}, {"-o", filepath.Join(dir, "conflict.bam"), "-O", bam}} {
+	for _, args := range [][]string{{bam}, {"--help"}, {"-h"}, {"-?"}, {"-n", "0", "-O", bam}, {"-o", filepath.Join(dir, "conflict.bam"), "-O", bam}} {
 		args = append([]string{"collate"}, args...)
 		_, _, want := runSam(t, upstream, args...)
 		if _, msg, got := runSam(t, ours, args...); want == 0 || got != want {

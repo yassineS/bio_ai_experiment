@@ -86,7 +86,11 @@ Upstream permits shrinking the dictionary without inspecting the records.
 Group alignments by read name with `samtools collate -O input.bam`.
 The default mode partitions reads into temporary BAM files. Use `-n` to
 set the number of files and `-T` for a temporary prefix. Fast mode (`-f`)
-keeps primary mate reads and uses a circular buffer sized by `-r`.
+keeps primary mate reads and uses a circular buffer sized by `-r` (minimum
+two slots). Input filters run before grouping, for example
+`--input-fmt-option 'filter=mapq>=50'`. For CRAM input, use `--reference`
+and repeat `--input-fmt-option` to select fields or set `decode_md=0`.
+The default BAM compression level is 1. Use `-u` for uncompressed output.
 
 ### `samtools reference`
 

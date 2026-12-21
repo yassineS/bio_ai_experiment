@@ -54,7 +54,7 @@ func newSeriesBuffers() *seriesBuffers {
 // lossy quality-binning scheme applied to each record's QUAL (BinningNone
 // leaves quality untouched). recordCounter is the running record total of
 // all earlier containers.
-func encodeContainer(version Version, binning QualityBinning, records []*sam.Record, refIndex map[string]int32, refWindow []byte, refWindowStart int32, hasRef bool, recordCounter int64) ([]byte, error) {
+func encodeContainer(version Version, binning QualityBinning, records []*sam.Record, refIndex map[string]int32, refWindow []byte, refWindowStart int32, hasRef, preserveMDNM bool, recordCounter int64) ([]byte, error) {
 	if len(records) == 0 {
 		return nil, fmt.Errorf("cram: cannot encode an empty container")
 	}
@@ -72,6 +72,7 @@ func encodeContainer(version Version, binning QualityBinning, records []*sam.Rec
 		refWindow:      refWindow,
 		refWindowStart: refWindowStart,
 		hasRef:         hasRef,
+		preserveMDNM:   preserveMDNM,
 		binning:        binning,
 		buffers:        newSeriesBuffers(),
 	}
@@ -389,6 +390,8 @@ type recordEncoder struct {
 	refWindow      []byte
 	refWindowStart int32
 	hasRef         bool
+	// On partial-reference fallback htslib stores MD and NM inline.
+	preserveMDNM bool
 	// binning is the lossy quality-binning scheme applied to each
 	// record's QUAL before it is appended to the QS series. BinningNone
 	// leaves quality untouched.
@@ -772,7 +775,7 @@ func mateRefsSelf(rec *sam.Record) bool {
 // the record's tag combination in the dictionary, registering a new
 // combination the first time it is seen.
 func (e *recordEncoder) tagLine(rec *sam.Record) int32 {
-	keys := recordTagKeys(rec, e.reorderTrailingTags())
+	keys := recordTagKeys(rec, e.reorderTrailingTags(), e.preserveMDNM)
 	for _, k := range keys {
 		e.tagKeySet[k] = true
 	}
@@ -798,8 +801,8 @@ func (e *recordEncoder) reorderTrailingTags() bool { return !e.version.usesUint7
 // auxiliary fields. The order is the record's own Aux order — with MD, NM
 // and RG migrated to the tail by auxForEncoding when reorder is set — which
 // the reader reproduces, so tag order round-trips byte-exact with upstream.
-func recordTagKeys(rec *sam.Record, reorder bool) []tagKey {
-	aux := auxForEncoding(rec, reorder)
+func recordTagKeys(rec *sam.Record, reorder, preserveMDNM bool) []tagKey {
+	aux := auxForEncoding(rec, reorder, preserveMDNM)
 	keys := make([]tagKey, 0, len(aux))
 	for _, a := range aux {
 		keys = append(keys, auxTagKey(a))
@@ -830,11 +833,11 @@ func recordTagKeys(rec *sam.Record, reorder bool) []tagKey {
 // tags is preserved. When no migration applies the record's own Aux slice is
 // returned unchanged so the common no-tag / already-ordered case allocates
 // nothing.
-func auxForEncoding(rec *sam.Record, reorder bool) []sam.Aux {
+func auxForEncoding(rec *sam.Record, reorder, preserveMDNM bool) []sam.Aux {
 	if !reorder {
 		return rec.Aux
 	}
-	mappedOnRef := rec.Flag&sam.FlagUnmapped == 0 && rec.RName != "" && rec.RName != "*"
+	mappedOnRef := !preserveMDNM && rec.Flag&sam.FlagUnmapped == 0 && rec.RName != "" && rec.RName != "*"
 	var mdIdx, nmIdx, rgIdx = -1, -1, -1
 	for i, a := range rec.Aux {
 		switch a.Tag {
@@ -943,7 +946,7 @@ func comboID(keys []tagKey) string {
 // each tag's value-series order matches the TD dictionary order the same
 // helper produces for tagLine.
 func (e *recordEncoder) encodeTags(rec *sam.Record) error {
-	for _, a := range auxForEncoding(rec, e.reorderTrailingTags()) {
+	for _, a := range auxForEncoding(rec, e.reorderTrailingTags(), e.preserveMDNM) {
 		key := auxTagKey(a)
 		raw, err := encodeTagValue(a)
 		if err != nil {

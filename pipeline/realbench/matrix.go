@@ -86,6 +86,8 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_tview_html", "tview filtered HTML", NeedBAM|NeedVCF, "tview", "-d", "H", "-p", phVCFRegion, "-w", "97", "-i", "--input-fmt-option", "filter=mapq>=20 && !flag.dup", phBAM),
 		{Tool: t, Name: "samtools_tview_cram", Subcommand: "tview CRAM at first variant", Need: NeedCRAM | NeedVCF | NeedRef, NeedsCRAMEnv: true, OurArgs: []string{"tview", "-d", "H", "-p", phVCFRegion, "-w", "120", "--reference", phRef, "--verbosity", "0", phCRAM}},
 		stdout(t, "samtools_collate", "collate -O", NeedBAM, "collate", "-O", "--no-PG", "--output-fmt", "sam", "-n", "16", phBAM),
+		stdout(t, "samtools_collate_fast", "collate fast with small buffer", NeedBAM, "collate", "-Of", "-r", "1", "--no-PG", "--output-fmt", "sam", "-n", "7", phBAM),
+		stdout(t, "samtools_collate_filtered", "collate CRAM filtered", NeedCRAM|NeedRef, "collate", "-O", "--no-PG", "--reference", phRef, "--input-fmt-option", "decode_md=0", "--input-fmt-option", "filter=mapq>=50", "--output-fmt", "sam", "-@2", "-n", "16", phCRAM),
 		stdout(t, "samtools_reference", "reference -q", NeedBAM, "reference", "-q", phBAM),
 		stdout(t, "samtools_reference_cram", "reference -@2", NeedCRAM, "reference", "-@2", phCRAM),
 		{Tool: t, Name: "samtools_reference_site", Subcommand: "reference -r at first variant", Need: NeedBAM | NeedVCF, Post: PostFile, WriteOut: ".fa",
