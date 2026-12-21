@@ -410,7 +410,7 @@ warning.
 
 ### `samtools depth`
 
-Prints per-position depth (1-based coordinates) across one or more BAM/SAM
+Prints per-position depth (1-based coordinates) across one or more BAM/SAM/CRAM
 inputs. The output is `chrom\tpos\tdepth1[\tdepth2 ...]\n`, with the
 depths of each input file in positional order. All inputs must share the
 same `@SQ` ordering.
@@ -418,21 +418,30 @@ same `@SQ` ordering.
 | Short | Long                 | Description                                  |
 |-------|----------------------|----------------------------------------------|
 | `-a`  | `--all`              | Emit every position (1..LN) of every read-bearing reference. |
-| `-A`  | `--all-trans`        | Emit every position of every reference.      |
-| `-r`  | `--region chr[:S-E]` | Limit to region (repeatable).                |
+| `-aa` | `--all-trans`        | Include unused references within the requested intervals. |
+| `-r`  | `--region chr[:S-E]` | Query an indexed region, intersected with BED if present. |
 | `-b`  | `--bed FILE`         | Limit to BED regions.                        |
 | `-q`  | `--min-BQ N`         | Skip bases with base quality below N. (Upstream `-q`/`--min-BQ`.) |
 | `-Q`  | `--min-MQ N`         | Skip reads with mapping quality below N. (Upstream `-Q`/`--min-MQ`.) |
-| `-l`  | `--min-readlen N`    | Skip reads shorter than N query bases.       |
-| `-f`  | `--include-flags N`  | Require ALL flag bits in N to be set.        |
-| `-F`  | `--exclude-flags N`  | Drop reads with ANY of these flag bits (default `0x4`). |
-| `-d`  | `--max-depth N`      | Cap reported depth (`0` = no cap).           |
+| `-l`  | `--min-readlen N`    | Require N aligned query bases, including insertions. |
+| `-f`  | `--file-list FILE`   | Read paths from FILE instead of positional inputs. |
+| `-X`  |                      | Supply index paths after all inputs in matching order. |
+| `-H`  |                      | Print column labels (index paths under `-X`, as in 1.25). |
+| `-g`  |                      | Remove bits from the exclusion mask. |
+| `-G`  | `--excl-flags`       | Add bits to the exclusion mask. |
+|       | `--incl-flags`       | Require any listed bit. |
+|       | `--require-flags`    | Require all listed bits. |
+| `-s`  |                      | Count overlapping mates once per input. |
+| `-J`  |                      | Count deletions using the next query quality if present. |
+|       | `--reference FILE`   | Supply the CRAM reference FASTA. |
+|       | `--input-fmt-option` | Apply input options such as `filter=mapq>20`. |
 | `-o`  | `--output PATH`      | Output path (default stdout).                |
-| `-@`  | `--threads N`        | Accepted; single-threaded.                   |
+| `-@`  | `--threads N`        | Set workers for sequential input decoding. |
 
 Depth is incremented for every reference base covered by a `M`, `=`, or
 `X` CIGAR operation; `I`/`S`/`H`/`N`/`P` ops do not contribute. The
-default `-F 0x4` filters out unmapped reads, matching upstream.
+default mask excludes unmapped, secondary, QC-failed and duplicate reads.
+Upstream 1.25 accepts but ignores the old depth limits `-d` and `-m`.
 
 Note the upstream flag convention (matched here): `-q`/`--min-BQ` is the
 per-**base** quality floor (applied per base) and `-Q`/`--min-MQ` is the
@@ -824,10 +833,7 @@ follow-up PRs.
   unstable parallel sort and may permute records that share their primary
   key.
 - `samtools depth` requires identical `@SQ` ordering across all inputs and
-  surfaces an explicit error when they differ — matching upstream's
-  positional-output contract. Depth contributions follow the conservative
-  rule "only `M`/`=`/`X` CIGAR ops count for reference coverage"; `D`/`N`
-  advance the reference but do not add depth (consistent with upstream).
+  reports an error when they differ to avoid mislabelling columns.
 - `samtools fastq` requires **name-sorted** input when `-1`/`-2` are used
   for paired-split output. Coordinate-sorted input is detected from the
   `@HD SO:` field and falls back to writing every record through `-o` (or
