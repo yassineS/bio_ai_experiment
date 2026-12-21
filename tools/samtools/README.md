@@ -91,6 +91,23 @@ for exact overlaps. Add `-f` to copy complete overlapping containers.
 Parts (`-p N/M`) are one-based and split on container boundaries, including
 when no region is provided (see [upstream bugs](../../docs/UPSTREAM_BUGS.md)).
 
+### `samtools split`
+
+By default, each header read group gets a numbered BAM file. Use
+`-d RG` to include groups seen only in records, or `-d TAG` to split by
+another string or integer tag. Missing or excess values require a fallback
+file (`-u FILE`). Use `-h FILE` to replace just its header.
+
+```sh
+samtools split --reference chr20.fa -d PG -M 8 -p 3 -f 'part_%#.%.' -u other.bam chr20.cram
+```
+
+The pattern accepts `%*` (input stem), `%#` (zero-based index), `%!` (value),
+`%.` (output extension) and `%%`. Use `--output-fmt` to select a format.
+Tag values cannot introduce directories. For inputs marked as sorted by
+the selected tag, the previous file closes before the next group opens,
+so the open-file limit does not cap the total number of groups.
+
 ### `samtools fixmate`
 
 Use `samtools fixmate -m names.bam fixed.bam` on name-grouped input.

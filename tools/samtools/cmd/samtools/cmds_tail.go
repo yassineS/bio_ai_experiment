@@ -894,88 +894,71 @@ func runCoverage(args []string) int {
 
 // ----- split ------------------------------------------------------------
 
-const splitUsage = `samtools split - split BAM by @RG.
-
-Usage:
-  samtools split [options] <in.bam>
-
-Options:
-  -f PATTERN     Output filename pattern. Tokens: %! (RG ID), %* (input
-                 basename), %. (input extension). Default "%*_%!.bam".
-  -u FILE        Output for unidentified reads.
-  -d, --no-PG    Accepted; v1 never injects @PG.
-  -v             Verbose progress (accepted; no-op). Matches upstream split,
-                 where -v is verbose rather than version.
-  -@, --threads N  Worker threads for BGZF input inflate. Default 0
-                 (single-threaded). Output writers stay single-threaded.
-  -M, -p N       Accepted upstream compatibility stubs (no-op).
-  -h, --help     Show this help.
-      --version  Show version.
+const splitUsage = `Usage: samtools split [options] <input>
+  -f PATTERN     Filenames: %* basename, %# index, %! value, %. format, %% percent
+  -u FILE        Collect unassigned reads (otherwise fail)
+  -h FILE        Use this header for unassigned reads
+  -d TAG         Split by tag value instead of header read groups
+  -p N           Pad numeric values and indices to N digits
+  -M, --max-split N  Limit dynamic outputs [100], negative for unlimited
+  -v             Report read group count
+  --no-PG        Suppress program line
+  --input-fmt-option OPT
+  --output-fmt FORMAT[,OPT...]
+  --output-fmt-option OPT
+  --reference FILE
+  -@, --threads N
+  --write-index
+  --verbosity N
+  --help, --version
 `
 
 func runSplit(args []string) int {
 	fs := flag.NewFlagSet("samtools split", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	var (
-		pattern  string
-		unident  string
-		noPG     bool
-		showHelp bool
-		showVer  bool
-	)
-	fs.StringVar(&pattern, "f", "", "")
-	fs.StringVar(&unident, "u", "", "")
-	cliflag.BoolVar(fs, &noPG, "d", "no-PG", false, "")
-	fs.BoolVar(&showHelp, "h", false, "")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-	// Upstream split (bam_split.c getopt "vf:h:u:d:M:p:@:") exposes a few
-	// flags this port does not act on. Register them as accepted stubs so
-	// legacy command lines and bundled clusters parse:
-	//   -v        verbose progress (accepted no-op)
-	//   -M N      maximum number of split files (accepted no-op)
-	//   -p N      per-file read budget (accepted no-op)
-	//   -@ N      threads: parallel BGZF input inflate (output stays serial)
-	// (-v is upstream's verbose switch here, not version; this port keeps
-	// --version for the version banner.)
-	var (
-		splitVerbose  bool
-		splitMaxSplit int
-		splitPerFile  int
-		splitThreads  int
-	)
-	fs.BoolVar(&splitVerbose, "v", false, "")
-	fs.IntVar(&splitMaxSplit, "M", 0, "")
-	fs.IntVar(&splitPerFile, "p", 0, "")
-	cliflag.IntVar(fs, &splitThreads, "@", "threads", 0, "Threads for parallel BGZF input inflate")
-
+	fs.Usage = func() { fmt.Fprint(fs.Output(), splitUsage) }
+	var o samtools.SplitOptions
+	fs.StringVar(&o.Pattern, "f", "", "")
+	fs.StringVar(&o.Unidentified, "u", "", "")
+	fs.StringVar(&o.Header, "h", "", "")
+	fs.StringVar(&o.Tag, "d", "", "")
+	fs.IntVar(&o.Pad, "p", 0, "")
+	cliflag.IntVar(fs, &o.MaxSplit, "M", "max-split", 100, "")
+	fs.BoolVar(&o.Verbose, "v", false, "")
+	fs.BoolVar(&o.NoPG, "no-PG", false, "")
+	fs.BoolVar(&o.WriteIndex, "write-index", false, "")
+	fs.Int("verbosity", 3, "")
+	help := fs.Bool("help", false, "")
+	ver := fs.Bool("version", false, "")
+	fs.StringVar(&o.Output.Format, "output-fmt", "", "")
+	fs.StringVar(&o.Output.Reference, "reference", "", "")
+	cliflag.IntVar(fs, &o.Output.Threads, "@", "threads", 0, "")
+	fs.Func("output-fmt-option", "", func(opt string) error {
+		o.Output.FormatOptions = append(o.Output.FormatOptions, opt)
+		return nil
+	})
+	alignmentInputFlags(fs, &reportFlags{}, &o.Input, &o.Output)
 	if err := cliflag.Parse(fs, args); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprint(os.Stderr, splitUsage)
-		return 2
+		return 1
 	}
-	_ = splitVerbose
-	_ = splitMaxSplit
-	_ = splitPerFile
-	if showHelp {
+	if *help {
 		fmt.Print(splitUsage)
 		return 0
 	}
-	if showVer {
+	if *ver {
 		fmt.Println(version)
 		return 0
 	}
-	if fs.NArg() == 0 {
-		fmt.Fprint(os.Stderr, splitUsage)
-		return 2
+	if fs.NArg() != 1 || o.MaxSplit == 0 {
+		fs.Usage()
+		return 1
 	}
-	if err := samtools.SplitFile(fs.Arg(0), samtools.SplitOptions{
-		Pattern:      pattern,
-		Unidentified: unident,
-		NoPG:         noPG,
-		Threads:      splitThreads,
-	}); err != nil {
-		fmt.Fprintf(os.Stderr, "samtools split: %v\n", err)
+	o.Threads = o.Output.Threads
+	if !o.NoPG {
+		o.Output.Command = strings.Join(append([]string{os.Args[0], "split"}, args...), " ")
+		o.Output.Version = version
+	}
+	if err := samtools.SplitFile(fs.Arg(0), o); err != nil {
+		fmt.Fprintln(os.Stderr, "samtools split:", err)
 		return 1
 	}
 	return 0

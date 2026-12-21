@@ -1,190 +1,306 @@
 package samtools
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
-	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/alnio"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
 )
 
-// SplitOptions configures Split. The default output filename pattern is
-// "%*_%!.bam" — i.e. `<basename>_<RG-id>.bam` next to the input.
+// SplitOptions selects the partition key, naming scheme and alignment formats.
 type SplitOptions struct {
-	// Pattern controls the output filename. Substitutions:
-	//   %!  the read-group ID
-	//   %*  the input file basename without extension
-	//   %.  the input file extension (with leading '.', or "" when none)
-	// Defaults to "%*_%!.bam" when empty.
-	Pattern string
-	// Unidentified is the path to write reads with no RG (or whose RG ID
-	// is not in the @RG table). Empty means "discard them".
-	Unidentified string
-	// NoPG is accepted; v1 never injects @PG lines.
-	NoPG bool
-	// Threads is upstream's -@/--threads worker count. When > 1 it drives
-	// block-parallel BGZF inflate on the single input stream (bam_split.c
-	// attaches the shared pool to the input via HTS_OPT_THREAD_POOL). The
-	// per-@RG output writers stay single-threaded: split fans one input out to
-	// N outputs, and giving each of N writers its own pool would spawn
-	// N*Threads goroutines — upstream instead shares ONE pool across the reader
-	// and all writers, which pkg/htsgo/bgzf has no equivalent for yet (parallel
-	// output deflate is deferred pending a shared-pool BGZF writer). Only the
-	// BGZF I/O is parallelised, so every output is byte-identical for any
-	// worker count. Parallel input decode is opt-in (0/1 stays single-threaded)
-	// because each worker adds block buffers to peak RSS.
-	Threads int
+	Input                              AlignmentInput
+	Output                             AlignmentOutput
+	Pattern, Unidentified, Header, Tag string
+	MaxSplit, Pad, Threads             int
+	NoPG, Verbose, WriteIndex          bool
 }
 
-// splitOut wraps one open per-RG output file.
 type splitOut struct {
+	d    alignmentDestination
+	w    sam.Writer
 	path string
-	f    *os.File
-	w    *sam.BAMWriter
 }
 
-// SplitFile splits the BAM at inPath into one output file per @RG ID
-// recorded in its header. Records without an RG aux tag, or whose RG ID
-// isn't in the @RG table, go to opts.Unidentified (or are dropped when
-// that path is empty).
-func SplitFile(inPath string, opts SplitOptions) error {
-	// -@ >= 2 engages block-parallel BGZF inflate on the input; the raw file
-	// handle is opened internally by alnio (no iohelper pre-inflate pitfall).
-	br, err := alnio.OpenReaderThreaded(inPath, "", ReadDecodeThreads(opts.Threads))
+func (s *splitOut) finish(index bool) error {
+	if s.w == nil {
+		return nil
+	}
+	err := errors.Join(s.w.Close(), s.d.close())
+	s.w = nil
+	if err == nil && index && s.path != "-" {
+		err = IndexFile(s.path, "", IndexOptions{SelectCSI: true})
+	}
+	return err
+}
+
+func splitName(pattern, base, ext, id string, n, pad int) (string, error) {
+	var b strings.Builder
+	for i := 0; i < len(pattern); i++ {
+		if pattern[i] != '%' {
+			b.WriteByte(pattern[i])
+			continue
+		}
+		i++
+		if i == len(pattern) {
+			return "", errors.New("trailing % in filename format string")
+		}
+		switch pattern[i] {
+		case '%':
+			b.WriteByte('%')
+		case '*':
+			b.WriteString(base)
+		case '.':
+			b.WriteString(ext)
+		case '#':
+			fmt.Fprintf(&b, "%0*d", pad, n)
+		case '!':
+			// Never allow a tag in an input file to select an arbitrary directory.
+			if strings.ContainsAny(id, "/\\\x00") || id == ".." || id == "." {
+				return "", fmt.Errorf("unsafe filename value %q", id)
+			}
+			b.WriteString(id)
+		default:
+			return "", fmt.Errorf("unknown filename specifier %%%c", pattern[i])
+		}
+	}
+	return b.String(), nil
+}
+
+func splitKey(rec *sam.Record, tag string, pad int) (string, bool) {
+	a, ok := rec.GetAux(tag)
+	if !ok {
+		return "", false
+	}
+	if v, ok := a.Int(); ok {
+		if v < 0 {
+			pad++
+		}
+		return fmt.Sprintf("%0*d", pad, v), true
+	}
+	return a.String()
+}
+
+func splitHeader(src *sam.Header) *sam.Header {
+	h := *src
+	h.Lines = slices.Clone(h.Lines)
+	h.ReadGroups = slices.Clone(h.ReadGroups)
+	h.Programs = slices.Clone(h.Programs)
+	return &h
+}
+
+// SplitFile routes alignments to header-defined groups or observed tag values.
+func SplitFile(inPath string, opts SplitOptions) (err error) {
+	if opts.Pad < 0 || opts.Pad > 20 {
+		return fmt.Errorf("invalid -p argument: %d", opts.Pad)
+	}
+	tag := opts.Tag
+	if tag == "" {
+		tag = "RG"
+	}
+	if len(tag) != 2 {
+		return fmt.Errorf("expected two-character tag, got %q", tag)
+	}
+	if opts.Pattern == "" {
+		opts.Pattern = "%*_%#.%."
+		if opts.Tag != "" {
+			opts.Pattern = "%*_%!.%."
+		}
+	}
+	if opts.MaxSplit == 0 {
+		opts.MaxSplit = 100
+	}
+	dest := opts.Output
+	if opts.NoPG {
+		dest.Command = ""
+	}
+	br, err := opts.Input.open(inPath, dest.Reference, opts.Threads)
 	if err != nil {
 		return err
 	}
 	defer br.Close()
-	hdr := br.Header()
-
-	if opts.Pattern == "" {
-		opts.Pattern = "%*_%!.bam"
-	}
-	base, ext := splitInputName(inPath)
-
-	outs := make(map[string]*splitOut, len(hdr.ReadGroups))
-	cleanup := func() {
-		for _, of := range outs {
-			_ = of.w.Close()
-			_ = of.f.Close()
+	src := br.Header()
+	sorted := false
+	for _, field := range src.HDFields {
+		if field.Tag == "SS" && strings.HasPrefix(field.Value, "unsorted:"+tag+":") {
+			sorted = true
 		}
 	}
-	for _, rg := range hdr.ReadGroups {
-		path := expandSplitPattern(opts.Pattern, base, ext, rg.ID)
-		f, ferr := os.Create(path)
-		if ferr != nil {
-			cleanup()
-			return ferr
-		}
-		bw := sam.NewBAMWriter(f)
-		if werr := bw.WriteHeader(hdr); werr != nil {
-			_ = f.Close()
-			cleanup()
-			return werr
-		}
-		outs[rg.ID] = &splitOut{path: path, f: f, w: bw}
+	base, _ := splitInputName(inPath)
+	ext, _, _ := strings.Cut(dest.Format, ",")
+	if ext == "" {
+		ext = "bam"
 	}
-
-	var unident *splitOut
-	if opts.Unidentified != "" {
-		f, ferr := os.Create(opts.Unidentified)
-		if ferr != nil {
-			cleanup()
-			return ferr
+	ext = strings.TrimSuffix(strings.ToLower(ext), ".gz")
+	var all []*splitOut
+	defer func() {
+		for _, out := range all {
+			err = errors.Join(err, out.finish(opts.WriteIndex && err == nil))
 		}
-		bw := sam.NewBAMWriter(f)
-		if werr := bw.WriteHeader(hdr); werr != nil {
-			_ = f.Close()
-			cleanup()
-			return werr
-		}
-		unident = &splitOut{path: opts.Unidentified, f: f, w: bw}
-	}
-
-	for {
-		rec, err := br.Read()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			cleanup()
-			if unident != nil {
-				_ = unident.w.Close()
-				_ = unident.f.Close()
+	}()
+	paths := map[string]bool{}
+	for _, p := range []string{inPath, opts.Header} {
+		if p != "" && p != "-" {
+			abs, e := filepath.Abs(p)
+			if e != nil {
+				return e
 			}
+			paths[abs] = true
+		}
+	}
+	var indexErr error
+	open := func(path string, h *sam.Header) (*splitOut, error) {
+		abs, e := filepath.Abs(path)
+		if e != nil {
+			return nil, e
+		}
+		if paths[abs] {
+			return nil, fmt.Errorf("duplicate or input filename %q", path)
+		}
+		paths[abs] = true
+		out := &splitOut{path: path}
+		o := dest
+		o.Path = path
+		// Avoid allocating a worker pool for every distinct tag.
+		o.Threads = 1
+		if e = o.openDestination(&out.d); e != nil {
+			return nil, e
+		}
+		out.w, e = out.d.writer(h)
+		if e != nil {
+			return nil, errors.Join(e, out.d.close())
+		}
+		all = append(all, out)
+		if opts.WriteIndex && out.d.format == "sam" && !out.d.compressedSAM && path != "-" {
+			indexErr = fmt.Errorf("cannot index uncompressed SAM output %q", path)
+		}
+		return out, nil
+	}
+	var other *splitOut
+	rename := map[string]string{}
+	if opts.Unidentified != "" {
+		h := splitHeader(src)
+		if opts.Header != "" {
+			r, e := (AlignmentInput{}).open(opts.Header, dest.Reference, 0)
+			if e != nil {
+				return e
+			}
+			h = splitHeader(r.Header())
+			r.Close()
+			if len(src.Refs) != len(h.Refs) {
+				return errors.New("unaccounted header contains wrong number of references")
+			}
+			for i, ref := range src.Refs {
+				if ref.Length != h.Refs[i].Length {
+					return fmt.Errorf("reference length mismatch at %d", i+1)
+				}
+				if ref.Name != h.Refs[i].Name {
+					rename[ref.Name] = h.Refs[i].Name
+				}
+			}
+		} else {
+			dest.addProgram(h)
+		}
+		other, err = open(opts.Unidentified, h)
+		if err != nil {
 			return err
 		}
-		var rgID string
-		if a, ok := rec.GetAux("RG"); ok {
-			if s, sok := a.String(); sok {
-				rgID = s
+	}
+	outs := map[string]*splitOut{}
+	// Sorted streams recycle the open writer slot, not the filename index.
+	nextIndex := 0
+	create := func(id string, dynamic bool) error {
+		path, e := splitName(opts.Pattern, base, ext, id, nextIndex, opts.Pad)
+		if e != nil {
+			return e
+		}
+		h := splitHeader(src)
+		if tag == "RG" {
+			keepOnlyRG(h, id)
+		}
+		dest.addProgram(h)
+		if tag == "RG" && dynamic {
+			keepOnlyRG(h, "")
+			h.ReadGroups = []sam.ReadGroup{{ID: id}}
+			h.Lines = append(h.Lines, sam.HeaderLine{Tag: "RG", Fields: []sam.HeaderField{{Tag: "ID", Value: id}}})
+		}
+		out, e := open(path, h)
+		if e != nil {
+			return e
+		}
+		outs[id] = out
+		nextIndex++
+		return nil
+	}
+	if tag == "RG" && !sorted {
+		if opts.Verbose {
+			fmt.Fprintf(os.Stderr, "@RG's found %d\n", len(src.ReadGroups))
+		}
+		for _, rg := range src.ReadGroups {
+			if err = create(rg.ID, false); err != nil {
+				return err
 			}
 		}
-		if of, ok := outs[rgID]; ok {
-			if werr := of.w.Write(rec); werr != nil {
-				cleanup()
-				if unident != nil {
-					_ = unident.w.Close()
-					_ = unident.f.Close()
+	}
+	if indexErr != nil {
+		return indexErr
+	}
+	var prev *splitOut
+	for {
+		rec, e := br.Read()
+		if e == io.EOF {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		id, ok := splitKey(rec, tag, opts.Pad)
+		var out *splitOut
+		if ok {
+			out = outs[id]
+			canCreate := opts.Tag != "" || sorted && out == nil && findRG(src, id) >= 0
+			if out == nil && canCreate && (sorted || opts.MaxSplit < 0 || len(outs) < opts.MaxSplit) {
+				if sorted && prev != nil {
+					if e = prev.finish(opts.WriteIndex); e != nil {
+						return e
+					}
+					clear(outs)
+					all = all[:len(all)-1]
 				}
-				return werr
-			}
-			continue
-		}
-		if unident != nil {
-			if werr := unident.w.Write(rec); werr != nil {
-				cleanup()
-				_ = unident.w.Close()
-				_ = unident.f.Close()
-				return werr
+				if e = create(id, true); e != nil {
+					return e
+				}
+				if indexErr != nil {
+					return indexErr
+				}
+				out = outs[id]
+				prev = out
 			}
 		}
-	}
-	for _, of := range outs {
-		if cerr := of.w.Close(); cerr != nil {
-			return cerr
-		}
-		if cerr := of.f.Close(); cerr != nil {
-			return cerr
-		}
-	}
-	if unident != nil {
-		if cerr := unident.w.Close(); cerr != nil {
-			return cerr
-		}
-		if cerr := unident.f.Close(); cerr != nil {
-			return cerr
-		}
-	}
-	return nil
-}
-
-// expandSplitPattern resolves the %!/%*/%. tokens in pat against the
-// supplied basename, extension, and RG ID.
-func expandSplitPattern(pat, base, ext, rgID string) string {
-	var sb strings.Builder
-	for i := 0; i < len(pat); i++ {
-		if pat[i] == '%' && i+1 < len(pat) {
-			switch pat[i+1] {
-			case '!':
-				sb.WriteString(rgID)
-				i++
-				continue
-			case '*':
-				sb.WriteString(base)
-				i++
-				continue
-			case '.':
-				sb.WriteString(ext)
-				i++
-				continue
+		if out == nil {
+			if other == nil {
+				if !ok {
+					return fmt.Errorf("read %q has no %s tag", rec.QName, tag)
+				}
+				return fmt.Errorf("read %q with unaccounted for tag %q", rec.QName, id)
+			}
+			out = other
+			if v, found := rename[rec.RName]; found {
+				rec.RName = v
+			}
+			if v, found := rename[rec.RNext]; found {
+				rec.RNext = v
 			}
 		}
-		sb.WriteByte(pat[i])
+		if e = out.w.Write(rec); e != nil {
+			return e
+		}
 	}
-	return sb.String()
 }
 
 // splitInputName returns (basename without extension, extension with
