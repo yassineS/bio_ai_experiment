@@ -35,10 +35,15 @@ func openSeekable(path string) (hfile.SeekHandle, error) {
 // ViewOptions configures the behaviour of View. Zero values disable the
 // corresponding filter.
 type ViewOptions struct {
+	ViewSelection
+	state *viewState
 	// MinQuery filters on query-consuming CIGAR operations plus hard clips.
 	MinQuery int
 	// RemoveTags lists aux fields to remove after filtering.
-	RemoveTags []string
+	RemoveTags                     []string
+	KeepTags                       []string
+	AddFlags, ClearFlags, AnyFlags uint16
+	ExcludeNoRG, InvertRG          bool
 	// OutputBAM forces BAM output. When false, output is text SAM unless the
 	// caller pre-wraps the output writer in a BAM writer.
 	OutputBAM bool
@@ -97,9 +102,9 @@ type ViewOptions struct {
 	// regions are walked as one deduplicated, coordinate-ordered set — each
 	// record at most once. See buildRegionScanPasses.
 	MultiRegion bool
-	// NoPG suppresses the @PG line emission (placeholder; the view pipeline
-	// does not currently inject an @PG line, so this is a no-op kept for
-	// flag compatibility).
+	// Command and Version identify the CLI invocation for the output header.
+	Command, Version string
+	// NoPG suppresses the new program record without deleting prior ones.
 	NoPG bool
 	// TagFilters is the conjunction of aux-tag predicates derived from
 	// `-d TAG[:VAL]` and `-D TAG:FILE`. A record is kept only when every
@@ -173,7 +178,7 @@ var ErrRegionsUnsupported = errors.New("samtools view: region-query support requ
 // When opts.Count is true, the matching count is the only thing emitted to
 // out. When opts.Regions is non-empty View does a linear scan and filters
 // records to those overlapping any region — for indexed seek use ViewFile.
-func View(in io.Reader, out io.Writer, opts ViewOptions) (int, error) {
+func View(in io.Reader, out io.Writer, opts ViewOptions) (nResult int, errResult error) {
 	r, err := alnio.NewReaderThreaded(in, opts.Reference, opts.Threads)
 	if err != nil {
 		return 0, err
@@ -182,6 +187,10 @@ func View(in io.Reader, out io.Writer, opts ViewOptions) (int, error) {
 		defer rc.Close()
 	}
 	hdr := r.Header()
+	if err := opts.setup(hdr, r); err != nil {
+		return 0, err
+	}
+	defer opts.finish(&errResult)
 
 	// Resolve any region specifiers up front so unknown chroms don't abort
 	// the linear scan — they just yield zero matches.
@@ -245,20 +254,21 @@ func View(in io.Reader, out io.Writer, opts ViewOptions) (int, error) {
 		if err != nil {
 			return matched, err
 		}
-		if !keepRecord(rec, &opts, sub) {
-			continue
-		}
 		if regionFilter != nil && !regionFilter(rec) {
 			continue
 		}
-		if bedFilter != nil && !bedFilter(rec) {
+		pass, selectErr := opts.selectRecord(rec, sub, bedFilter, w)
+		if selectErr != nil {
+			return matched, selectErr
+		}
+		if !pass {
 			continue
 		}
 		matched++
 		if opts.Count {
 			continue
 		}
-		opts.stripTags(rec)
+		opts.transform(rec)
 		if err := w.Write(rec); err != nil {
 			return matched, err
 		}
@@ -284,6 +294,9 @@ func View(in io.Reader, out io.Writer, opts ViewOptions) (int, error) {
 //
 // If inPath is empty or "-" ViewFile delegates to View on os.Stdin.
 func ViewFile(inPath string, out io.Writer, opts ViewOptions, warnW io.Writer) (int, error) {
+	if opts.FetchPairs {
+		return viewFetchPairs(inPath, out, opts, warnW)
+	}
 	if inPath == "" || inPath == "-" {
 		return View(os.Stdin, out, opts)
 	}
@@ -411,7 +424,7 @@ func pathIsCRAM(path string) (bool, error) {
 // as the streaming path does, so reference-backed CRAM reconstructs its
 // bases. Emission reuses the shared keepRecord / subsample / region / BED
 // pipeline so a CRAM region query filters identically to BAM.
-func viewCRAMIndexed(inPath string, out io.Writer, opts ViewOptions, warnW io.Writer) (int, error) {
+func viewCRAMIndexed(inPath string, out io.Writer, opts ViewOptions, warnW io.Writer) (nResult int, errResult error) {
 	craiPath := inPath + ".crai"
 	if opts.IndexPath != "" {
 		craiPath = opts.IndexPath
@@ -453,6 +466,10 @@ func viewCRAMIndexed(inPath string, out io.Writer, opts ViewOptions, warnW io.Wr
 	rr.UseRefPathFromEnv()
 
 	hdr := rr.Header()
+	if err := opts.setup(hdr, rr); err != nil {
+		return 0, err
+	}
+	defer opts.finish(&errResult)
 	resolved, _, perr := region.ResolveRegions(opts.Regions, func(name string) int { return hdr.RefIndex(name) })
 	if perr != nil {
 		return 0, perr
@@ -493,17 +510,18 @@ func viewCRAMIndexed(inPath string, out io.Writer, opts ViewOptions, warnW io.Wr
 			return matched, qerr
 		}
 		for _, rec := range recs {
-			if !keepRecord(rec, &opts, sub) {
-				continue
+			pass, selectErr := opts.selectRecord(rec, sub, bedFilter, w)
+			if selectErr != nil {
+				return matched, selectErr
 			}
-			if bedFilter != nil && !bedFilter(rec) {
+			if !pass {
 				continue
 			}
 			matched++
 			if opts.Count {
 				continue
 			}
-			opts.stripTags(rec)
+			opts.transform(rec)
 			if err := w.Write(rec); err != nil {
 				return matched, err
 			}
@@ -547,7 +565,7 @@ func viewIndexedCSI(f io.ReadSeeker, idx *bam.CSIIndex, out io.Writer, opts View
 // viewIndexedChunks is the index-kind-agnostic seek-and-scan core shared by
 // the .bai and .csi indexed-query paths. unionFn resolves the requested
 // regions to a sorted, merged BAIChunk slice for the relevant index.
-func viewIndexedChunks(f io.ReadSeeker, out io.Writer, opts ViewOptions, unionFn func(*sam.Header, []region.ResolvedRegion) []bam.BAIChunk) (int, error) {
+func viewIndexedChunks(f io.ReadSeeker, out io.Writer, opts ViewOptions, unionFn func(*sam.Header, []region.ResolvedRegion) []bam.BAIChunk) (nResult int, errResult error) {
 	// Need the header — open a BAM reader first.
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return 0, err
@@ -557,6 +575,10 @@ func viewIndexedChunks(f io.ReadSeeker, out io.Writer, opts ViewOptions, unionFn
 		return 0, err
 	}
 	hdr := hdrReader.Header()
+	if err := opts.setup(hdr, hdrReader); err != nil {
+		return 0, err
+	}
+	defer opts.finish(&errResult)
 
 	resolved, _, perr := region.ResolveRegions(opts.Regions, func(name string) int { return hdr.RefIndex(name) })
 	if perr != nil {
@@ -710,20 +732,21 @@ func scanChunksDecode(f io.ReadSeeker, chunks []bam.BAIChunk, hdr *sam.Header, o
 			if err != nil {
 				return matched, err
 			}
-			if !keepRecord(rec, opts, sub) {
-				continue
-			}
 			if regionFilter != nil && !regionFilter(rec) {
 				continue
 			}
-			if bedFilter != nil && !bedFilter(rec) {
+			pass, selectErr := opts.selectRecord(rec, sub, bedFilter, w)
+			if selectErr != nil {
+				return matched, selectErr
+			}
+			if !pass {
 				continue
 			}
 			matched++
 			if opts.Count {
 				continue
 			}
-			opts.stripTags(rec)
+			opts.transform(rec)
 			if err := w.Write(rec); err != nil {
 				return matched, err
 			}
@@ -925,6 +948,7 @@ func openViewWriter(out io.Writer, hdr *sam.Header, opts ViewOptions) (sam.Write
 		}
 	case opts.OutputBAM:
 		bw, err := sam.NewBAMWriterOptions(out, sam.BAMWriterOptions{
+			Level:        opts.Level,
 			Uncompressed: opts.Uncompressed,
 			Threads:      opts.Threads,
 		})
@@ -992,6 +1016,9 @@ func keepRecord(rec *sam.Record, opts *ViewOptions, sub *subsampler) bool {
 	if opts.IncludeFlags != 0 && rec.Flag&opts.IncludeFlags != opts.IncludeFlags {
 		return false
 	}
+	if opts.AnyFlags != 0 && rec.Flag&opts.AnyFlags == 0 {
+		return false
+	}
 	if opts.ExcludeFlags != 0 && rec.Flag&opts.ExcludeFlags != 0 {
 		return false
 	}
@@ -1012,21 +1039,18 @@ func keepRecord(rec *sam.Record, opts *ViewOptions, sub *subsampler) bool {
 	if opts.MinMAPQ > 0 && rec.MapQ < opts.MinMAPQ {
 		return false
 	}
-	if opts.ReadGroup != "" || len(opts.ReadGroupSet) > 0 {
+	if opts.ExcludeNoRG || opts.ReadGroup != "" || opts.ReadGroupSet != nil {
 		rg, ok := rec.GetAux("RG")
 		if !ok {
-			return false
-		}
-		s, _ := rg.String()
-		match := false
-		if opts.ReadGroup != "" && s == opts.ReadGroup {
-			match = true
-		}
-		if _, ok := opts.ReadGroupSet[s]; ok {
-			match = true
-		}
-		if !match {
-			return false
+			if opts.ExcludeNoRG {
+				return false
+			}
+		} else if opts.ReadGroup != "" || opts.ReadGroupSet != nil {
+			s, _ := rg.String()
+			_, match := opts.ReadGroupSet[s]
+			if (match || opts.ReadGroup != "" && s == opts.ReadGroup) == opts.InvertRG {
+				return false
+			}
 		}
 	}
 	if len(opts.QNameSet) > 0 {
@@ -1390,12 +1414,14 @@ func ParseSubsample(s string) (frac float64, seed int64, err error) {
 	return f, seed, nil
 }
 
-// stripTags runs after selection so a tag can both filter a read and be removed.
-func (opts *ViewOptions) stripTags(rec *sam.Record) {
-	if len(opts.RemoveTags) > 0 {
+// transform runs after selection so a tag can both filter a read and be removed.
+func (opts *ViewOptions) transform(rec *sam.Record) {
+	rec.Flag = (rec.Flag | opts.AddFlags) &^ opts.ClearFlags
+	if len(opts.RemoveTags) > 0 || len(opts.KeepTags) > 0 {
 		kept := rec.Aux[:0]
 		for _, a := range rec.Aux {
-			if !slices.Contains(opts.RemoveTags, a.Tag) {
+			// htslib gives a keep list precedence over all remove lists.
+			if slices.Contains(opts.KeepTags, a.Tag) || (len(opts.KeepTags) == 0 && !slices.Contains(opts.RemoveTags, a.Tag)) {
 				kept = append(kept, a)
 			}
 		}

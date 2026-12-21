@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"runtime/debug"
 	"strconv"
@@ -191,17 +192,37 @@ Options:
   -h, --with-header           Include the header in SAM output.
   -H, --header-only           Print the header only.
   -c, --count                 Print only the count of matching records.
-  -f, --include-flags <int>   Require ALL bits set.
+  -f, --require-flags MASK    Require ALL bits set.
+      --include-flags MASK    Require ANY bit set (--rf).
+  -1, --fast                  Write BAM at compression level 1.
+      --no-header             Omit the SAM header.
+      --remove-ur             Remove UR fields from reference lines.
+      --write-index           Index BAM or CRAM output.
+      --save-counts FILE      Save processed, accepted and rejected counts.
+  -U, --output-unselected FILE  Write rejected records separately.
+  -p, --unmap                 Mark rejected records unmapped.
+  -P, --fetch-pairs           Include mates outside the requested intervals.
+  -X, --customized-index      Read index path after the input path.
+  -t, --fai-reference FILE    Supply reference lengths for headerless SAM.
+  -n, --exclude-no-read_group Exclude reads without an RG tag.
+  -l, --library NAME          Select records by read-group library.
+  -e, --expr EXPR             Filter by a record expression.
+  -B, --remove-B              Collapse backward CIGAR operations.
+  -z, --sanitize FLAGS        Sanitize records before filtering.
+      --keep-tag TAGS         Keep only the listed auxiliary tags.
+      --add-flags MASK        Set bits after selection.
+      --remove-flags MASK     Clear bits after selection.
+      --subsample-seed INT|auto  Set the subsampling seed.
+      --input-fmt-option OPT  Configure CRAM decoding or input filtering.
   -F, --exclude-flags <int>   Drop records with ANY bit set.
   -G, --exclude-flags-all <int>  Drop only when ALL bits set.
   -q, --min-MQ <int>          Minimum MAPQ.
   -m, --min-qlen <int>        Minimum query length including hard clipping.
   -x, --remove-tag TAG        Remove aux tags after filtering.
   -r, --read-group <string>   Keep records with this RG.
-  -R, --read-groups-file <f>  File of RG IDs (one per line).
-  -L, --regions-file <f>      BED of regions to keep (linear scan).
-  -M, --use-multi-region-iterator
-                              Accepted; we always do the full intersection.
+  -R, --read-group-file <f>   Read group IDs, one per line. Prefix ^ to exclude.
+  -L, --targets-file <f>      BED of regions to keep.
+  -M, --use-index             Merge overlapping indexed queries.
   -d, --tag STR[:VAL]         Keep records with aux tag STR (and optional VAL).
                               May be repeated; multiple values OR within
                               the same tag.
@@ -283,8 +304,7 @@ func runView(args []string) int {
 		excFlags    int
 		excFlagsG   int
 		minMAPQ     int
-		rg          string
-		rgFile      string
+		rg, rgFiles multiString
 		regFile     string
 		multiRegion bool
 		customIdx   bool
@@ -300,6 +320,43 @@ func runView(args []string) int {
 		showVer     bool
 	)
 	cliflag.BoolVar(fs, &outBAM, "b", "bam", false, "Output BAM")
+	var selection samtools.ViewSelection
+	cliflag.BoolVar(fs, &selection.RemoveBack, "B", "remove-B", false, "Collapse backward CIGAR operations")
+	var fast, writeIndex, fetchPairs bool
+	cliflag.BoolVar(fs, &fast, "1", "fast", false, "Fast BAM compression")
+	cliflag.BoolVar(fs, &fetchPairs, "P", "fetch-pairs", false, "Include mates outside the query")
+	fs.BoolVar(&writeIndex, "write-index", false, "Index output")
+	cliflag.StringVar(fs, &selection.Library, "l", "library", "", "Library name")
+	cliflag.StringVar(fs, &selection.Expression, "e", "expr", "", "Record expression")
+	cliflag.StringVar(fs, &selection.Sanitize, "z", "sanitize", "", "Sanitize records")
+	cliflag.StringVar(fs, &selection.FAI, "t", "fai-reference", "", "Reference index")
+	cliflag.StringVar(fs, &selection.RejectPath, "U", "unoutput", "", "Unselected records")
+	fs.StringVar(&selection.RejectPath, "output-unselected", "", "Unselected records")
+	fs.StringVar(&selection.CountsPath, "save-counts", "", "Selection statistics")
+	fs.BoolVar(&selection.RemoveUR, "remove-ur", false, "Strip reference UR fields")
+	cliflag.BoolVar(fs, &selection.Unmap, "p", "unmap", false, "Mark rejected alignments unmapped")
+	fs.Func("input-fmt-option", "Input format option", func(arg string) error {
+		key, value, err := parseCountFormat(arg)
+		if err != nil {
+			return err
+		}
+		switch key {
+		case "decode_md":
+			selection.SkipMDNM = value == "0"
+		case "ignore_md5":
+			selection.IgnoreMD5 = value == "1"
+		case "reference":
+			refFile = value
+		case "required_fields":
+			n, _ := strconv.Atoi(value)
+			selection.RequiredFields = &n
+		case "filter":
+			selection.Expression = value
+		case "nthreads":
+			threads, _ = strconv.Atoi(value)
+		}
+		return nil
+	})
 	cliflag.BoolVar(fs, &outCRAM, "C", "cram", false, "Output CRAM")
 	var outUncomp bool
 	cliflag.BoolVar(fs, &outUncomp, "u", "uncompressed", false, "Uncompressed BAM output (implies -b)")
@@ -314,27 +371,76 @@ func runView(args []string) int {
 	cliflag.BoolVar(fs, &withHdr, "h", "with-header", false, "Include header")
 	cliflag.BoolVar(fs, &hdrOnly, "H", "header-only", false, "Header only")
 	cliflag.BoolVar(fs, &countOnly, "c", "count", false, "Count records")
-	cliflag.IntVar(fs, &incFlags, "f", "include-flags", 0, "Required flags")
-	cliflag.IntVar(fs, &excFlags, "F", "exclude-flags", 0, "Forbidden flags")
-	cliflag.IntVar(fs, &excFlagsG, "G", "exclude-flags-all", 0, "Forbidden flags (all)")
+	var anyFlags, addFlags, clearFlags int
+	mask := func(dst *int, names ...string) {
+		for _, name := range names {
+			fs.Func(name, "SAM flag mask", func(arg string) error {
+				v, ok := samtools.ParseFlagWord(arg)
+				if !ok {
+					return fmt.Errorf("invalid flag mask %q", arg)
+				}
+				*dst |= v
+				return nil
+			})
+		}
+	}
+	mask(&incFlags, "f", "require-flags")
+	mask(&excFlags, "F", "excl-flags", "exclude-flags")
+	mask(&excFlagsG, "G", "exclude-flags-all")
+	mask(&anyFlags, "rf", "incl-flags", "include-flags")
+	mask(&addFlags, "add-flags")
+	mask(&clearFlags, "remove-flags")
+	fs.BoolFunc("no-header", "Suppress header", func(string) error {
+		withHdr, hdrOnly = false, false
+		return nil
+	})
+	var excludeNoRG bool
+	cliflag.BoolVar(fs, &excludeNoRG, "n", "exclude-no-read_group", false, "Exclude records without RG")
+	var seedOverride *int64
+	fs.Func("subsample-seed", "Subsampling seed or auto", func(arg string) error {
+		var seed int64
+		if arg == "auto" {
+			seed = int64(rand.Int32())
+		} else {
+			v, err := strconv.ParseInt(arg, 10, 32)
+			if err != nil {
+				return err
+			}
+			seed = v
+		}
+		seedOverride = &seed
+		return nil
+	})
 	var minQuery int
-	var removeTags []string
+	var removeTags, keepTags []string
 	cliflag.IntVar(fs, &minQuery, "m", "min-qlen", 0, "Minimum query bases")
-	for _, flagName := range []string{"x", "remove-tag"} {
-		fs.Func(flagName, "Tags to remove", func(arg string) error {
+	for _, flagName := range []string{"x", "remove-tag", "keep-tag"} {
+		fs.Func(flagName, "Auxiliary tag list", func(arg string) error {
+			keep := flagName == "keep-tag"
+			if !keep {
+				arg, keep = strings.CutPrefix(arg, "^")
+			}
 			for _, tag := range strings.Split(arg, ",") {
 				if len(tag) != 2 {
 					return fmt.Errorf("invalid tag %q", tag)
 				}
-				removeTags = append(removeTags, tag)
+				if keep {
+					keepTags = append(keepTags, tag)
+				} else {
+					removeTags = append(removeTags, tag)
+				}
 			}
 			return nil
 		})
 	}
 	fs.IntVar(&minMAPQ, "min-MQ", 0, "Minimum MAPQ")
 	cliflag.IntVar(fs, &minMAPQ, "q", "min-mapq", 0, "Minimum MAPQ")
-	cliflag.StringVar(fs, &rg, "r", "read-group", "", "Read-group filter")
-	cliflag.StringVar(fs, &rgFile, "R", "read-groups-file", "", "File of read-group IDs")
+	cliflag.Var(fs, &rg, "r", "read-group", "Read-group filter")
+	cliflag.Var(fs, &rgFiles, "R", "read-group-file", "File of read-group IDs")
+	fs.Var(&rgFiles, "read-groups-file", "File of read-group IDs")
+	fs.StringVar(&regFile, "target-file", "", "BED targets")
+	fs.StringVar(&regFile, "targets-file", "", "BED targets")
+	fs.Int("verbosity", 3, "Diagnostic verbosity")
 	cliflag.StringVar(fs, &regFile, "L", "regions-file", "", "BED of regions")
 	cliflag.BoolVar(fs, &multiRegion, "M", "use-multi-region-iterator", false, "Deduplicate overlapping regions (each record at most once, coordinate order)")
 	cliflag.BoolVar(fs, &customIdx, "X", "customized-index", false, "Expect an explicit index-file argument after <in.bam>")
@@ -350,6 +456,7 @@ func runView(args []string) int {
 	cliflag.IntVar(fs, &threads, "@", "threads", 0, "BGZF compression worker count for BAM output")
 	cliflag.BoolVar(fs, &noPG, "", "no-PG", false, "Suppress @PG line")
 	fs.BoolVar(&showHelp, "help", false, "")
+	fs.BoolVar(&showHelp, "?", false, "")
 	fs.BoolVar(&showVer, "version", false, "")
 
 	// Route through cliflag.Parse so POSIX getopt-style short-flag bundling
@@ -426,6 +533,23 @@ func runView(args []string) int {
 	// Resolve the output format from -b/-C and -O/--output-fmt. -O takes
 	// precedence over the boolean shorthands; an unknown -O value is an
 	// error. CRAM (-C / -O cram) wins over BAM when both are requested.
+	if countOnly {
+		selection.RejectPath = ""
+		selection.Unmap = false
+	}
+	if fetchPairs && countOnly {
+		fmt.Fprintln(os.Stderr, "samtools view: The options -P and -c cannot be combined")
+		return 1
+	}
+	selection.FetchPairs = fetchPairs
+	if fast {
+		outBAM = true
+		selection.Level = 1
+	}
+	if format, options, ok := strings.Cut(outFmt, ","); ok {
+		outFmt = format
+		outFmtOpts = append(outFmtOpts, strings.Split(options, ",")...)
+	}
 	switch strings.ToLower(outFmt) {
 	case "":
 		// No explicit -O; the booleans below decide.
@@ -449,9 +573,21 @@ func runView(args []string) int {
 		outBAM = true
 	}
 
-	// --output-fmt-option carries KEY=VALUE CRAM tuning knobs. Only qbin
-	// (lossy quality-score binning) is recognised today; an unknown key is
-	// rejected so a typo is not silently ignored.
+	rest := outFmtOpts[:0]
+	for _, arg := range outFmtOpts {
+		if value, ok := strings.CutPrefix(arg, "level="); ok {
+			level, err := strconv.Atoi(value)
+			if err != nil || level < -1 || level > 9 {
+				fmt.Fprintln(os.Stderr, "samtools view: invalid compression level")
+				return 1
+			}
+			selection.Level = level
+			outUncomp = level == 0
+		} else {
+			rest = append(rest, arg)
+		}
+	}
+	outFmtOpts = rest
 	cramQBin, perr := parseOutputFmtOptions(outFmtOpts)
 	if perr != nil {
 		fmt.Fprintln(os.Stderr, perr)
@@ -459,6 +595,9 @@ func runView(args []string) int {
 	}
 
 	opts := samtools.ViewOptions{
+		Command:         strings.Join(append([]string{os.Args[0], "view"}, args...), " "),
+		Version:         version,
+		ViewSelection:   selection,
 		OutputBAM:       outBAM,
 		OutputCRAM:      outCRAM,
 		Uncompressed:    outUncomp,
@@ -470,7 +609,11 @@ func runView(args []string) int {
 		ExcludeFlagsAll: uint16(excFlagsG),
 		UseExcludeAll:   excFlagsG != 0,
 		MinMAPQ:         uint8(minMAPQ), MinQuery: minQuery, RemoveTags: removeTags,
-		ReadGroup:          rg,
+		ExcludeNoRG:        excludeNoRG,
+		AnyFlags:           uint16(anyFlags),
+		AddFlags:           uint16(addFlags),
+		ClearFlags:         uint16(clearFlags),
+		KeepTags:           keepTags,
 		Regions:            append([]string{}, regions...),
 		RegionsEnabled:     len(regions) > 0 || regFile != "",
 		BedPath:            regFile,
@@ -495,13 +638,27 @@ func runView(args []string) int {
 		}
 	}
 
-	if rgFile != "" {
+	if len(rg)+len(rgFiles) > 0 {
+		opts.ReadGroupSet = make(map[string]struct{})
+		for _, id := range rg {
+			opts.ReadGroupSet[id] = struct{}{}
+		}
+	}
+	for i, spec := range rgFiles {
+		rgFile, invert := strings.CutPrefix(spec, "^")
+		if (i > 0 || len(rg) > 0) && invert != opts.InvertRG {
+			fmt.Fprintln(os.Stderr, "samtools view: cannot mix included and excluded read groups")
+			return 1
+		}
 		set, err := samtools.LoadReadGroupsFile(rgFile)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "samtools view: %v\n", err)
 			return 1
 		}
-		opts.ReadGroupSet = set
+		opts.InvertRG = invert
+		for id := range set {
+			opts.ReadGroupSet[id] = struct{}{}
+		}
 	}
 
 	// -d / -D tag-value filters compose with AND across distinct tags but
@@ -559,34 +716,32 @@ func runView(args []string) int {
 		}
 		opts.Subsample = frac
 		opts.SubsampleSeed = seed
+		if seedOverride != nil {
+			opts.SubsampleSeed = *seedOverride
+		}
 	}
 
+	indexPathOut := ""
+	if writeIndex {
+		outFile, indexPathOut, _ = strings.Cut(outFile, "##idx##")
+		if outFile == "" || outFile == "-" || indexPathOut == outFile || (!opts.OutputBAM && !opts.OutputCRAM) {
+			fmt.Fprintln(os.Stderr, "samtools view: indexing requires a BAM or CRAM file")
+			return 1
+		}
+	}
 	out, err := openOut(outFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "samtools view: %v\n", err)
 		return 1
 	}
-	defer out.Close()
-
-	// When the input is a real file path, prefer ViewFile so we can use a
-	// sibling .bai for indexed region queries. The streaming View path is
-	// used for stdin / `-`.
-	if len(opts.Regions) > 0 && input != "-" {
-		if _, err := samtools.ViewFile(input, out, opts, os.Stderr); err != nil {
-			fmt.Fprintf(os.Stderr, "samtools view: %v\n", err)
-			return 1
-		}
-		return 0
+	_, err = samtools.ViewFile(input, out, opts, os.Stderr)
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
 	}
-
-	in, err := iohelper.OpenReader(input)
+	if err == nil && writeIndex {
+		err = samtools.IndexFile(outFile, indexPathOut, samtools.IndexOptions{SelectCSI: !strings.HasSuffix(indexPathOut, ".bai")})
+	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools view: %v\n", err)
-		return 1
-	}
-	defer in.Close()
-
-	if _, err := samtools.View(in, out, opts); err != nil {
 		fmt.Fprintf(os.Stderr, "samtools view: %v\n", err)
 		return 1
 	}

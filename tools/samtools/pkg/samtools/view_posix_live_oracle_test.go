@@ -159,8 +159,10 @@ func TestViewPosixBundlingEquivalentToCanonical(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := runSamtools(t, ours, tc.bundled...)
-			want := runSamtools(t, ours, tc.canonical...)
+			// The default @PG CL field intentionally preserves each spelling.
+			// Suppress that record so the entire BAM remains byte-comparable.
+			got := runSamtools(t, ours, append([]string{"view", "--no-PG"}, tc.bundled[1:]...)...)
+			want := runSamtools(t, ours, append([]string{"view", "--no-PG"}, tc.canonical[1:]...)...)
 			if !bytes.Equal(got, want) {
 				t.Errorf("bundled %v != canonical %v\nbundled records=%+v\ncanonical records=%+v",
 					tc.bundled, tc.canonical,

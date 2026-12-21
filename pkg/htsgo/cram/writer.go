@@ -1060,6 +1060,9 @@ func (rw *RecordWriter) containerWindow() (window []byte, winStart int32, hasRef
 	if ferr != nil {
 		return nil, 0, false, ferr
 	}
+	if int64(len(bases)) != hi-lo {
+		return nil, 0, false, fmt.Errorf("cram: reference %s returned %d bases, expected %d", name, len(bases), hi-lo)
+	}
 	return bases, int32(lo), true, nil
 }
 

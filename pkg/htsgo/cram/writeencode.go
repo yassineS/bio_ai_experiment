@@ -104,10 +104,13 @@ func encodeContainer(version Version, binning QualityBinning, records []*sam.Rec
 	var digest [16]byte
 	if enc.usedReference && refID >= 0 && span > 0 {
 		off := int64(startPos) - 1 - int64(refWindowStart)
-		end := off + int64(span)
-		if off < 0 || end > int64(len(refWindow)) {
+		if off < 0 || off >= int64(len(refWindow)) {
 			return nil, fmt.Errorf("cram: reference window does not cover slice at %d spanning %d bases", startPos, span)
 		}
+		// Reads may extend past the contig. Like htslib, limit both
+		// the indexed span and digest to the available reference.
+		end := min(off+int64(span), int64(len(refWindow)))
+		span = int32(end - off)
 		digest = referenceMD5(refWindow[off:end])
 	}
 	sliceHeader := encodeSliceHeader(version, sliceHeaderFields{

@@ -221,14 +221,28 @@ resetting flags or removing tags. Use `-O sam.gz` for BGZF-compressed SAM.
 | `-h`  | `--with-header`           | Include the header alongside records.         |
 | `-H`  | `--header-only`           | Print only the header.                        |
 | `-c`  | `--count`                 | Print just the count of matching records.     |
-| `-f`  | `--include-flags N`       | Keep records where ALL bits in N are set.     |
+| `-f`  | `--require-flags N`       | Require all bits in a numeric or named mask. |
+|       | `--rf`, `--include-flags N` | Require any bit in the mask. |
+| `-1` | `--fast` | Write level-1 BAM. Use `-O bam,level=N` for other levels. |
+| `-P` | `--fetch-pairs` | Fetch mates outside the query in a second pass. Not compatible with `-c`. |
+| `-p` | `--unmap` | Clear CIGAR, MAPQ and template length on rejected records and mark them unmapped. |
+| `-U` | `--output-unselected FILE` | Write rejected records to a separate output. Ignored in count mode. |
+|       | `--save-counts FILE` | Report processed, accepted and rejected counts as JSON. |
+|       | `--write-index` | Create an index after closing the BAM or CRAM output. |
+| `-e` | `--expr EXPR` | Filter by record expression. |
+| `-l` | `--library NAME` | Match the library recorded on the read group. |
+| `-B` | `--remove-B` | Collapse backward CIGAR operations. |
+| `-z` | `--sanitize FLAGS` | Sanitise alignments before selection. |
+|       | `--add-flags`, `--remove-flags` | Change flags after selection. |
+|       | `--keep-tag TAGS` | Retain a comma-separated list of auxiliary fields. |
 | `-F`  | `--exclude-flags N`       | Drop records where ANY bit in N is set.       |
 | `-G`  | `--exclude-flags-all N`   | Drop only when ALL bits in N are set.         |
 | `-q`  | `--min-mapq N`            | Minimum MAPQ.                                 |
-| `-r`  | `--read-group ID`         | Keep records matching this RG.                |
-| `-R`  | `--read-groups-file F`    | File of RG IDs (one per line).                |
+| `-r`  | `--read-group ID`         | Keep the specified group and untagged records. |
+| `-n`  | `--exclude-no-read_group` | Exclude untagged records. |
+| `-R`  | `--read-group-file F`     | File of RG IDs. Prefix the path with `^` to exclude. |
 | `-L`  | `--regions-file F`        | Keep records overlapping any BED interval.    |
-| `-M`  | `--use-multi-region-iterator` | Accepted (we always run the full intersection). |
+| `-M`  | `--use-index` | Merge overlapping indexed queries. |
 | `-s`  | `--subsample F`           | Keep fraction `F`, or `<seed>.<frac>`. Selects the same reads as upstream (per-read-name hash; mates stay paired). |
 | `-o`  | `--output PATH`           | Output file (default stdout).                 |
 | `-T`  | `--reference FASTA`       | Reference FASTA (used for CRAM resolution).   |

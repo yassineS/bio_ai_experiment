@@ -39,8 +39,11 @@ func samtoolsCells() []CellSpec {
 	return []CellSpec{
 		// view: the main decode/filter/convert surface.
 		stdout(t, "samtools_view_sam", "view", NeedBAM, "view", phBAM),
-		stdout(t, "samtools_view_sam_header", "view -h", NeedBAM, "view", "-h", phBAM),
+		stdout(t, "samtools_view_sam_header", "view -h", NeedBAM, "view", "--no-PG", "-h", phBAM),
 		stdout(t, "samtools_view_count", "view -c", NeedBAM, "view", "-c", phBAM),
+		stdout(t, "samtools_view_any", "view any mask and expression", NeedBAM, "view", "-c", "--rf", "READ1,READ2", "-e", "mapq>=30 && flag.paired", phBAM),
+		stdout(t, "samtools_view_selected", "view selected tags and flags", NeedBAM, "view", "--subsample-seed", "17", "--subsample", "0.02", "--keep-tag", "NM,MD", "--add-flags", "QCFAIL", "--remove-flags", "DUP", phBAM),
+		stdout(t, "samtools_view_sanitize", "view CRAM sanitize", NeedCRAM|NeedRef, "view", "-T", phRef, "--input-fmt-option", "decode_md=0", "-z", "all", "-B", "-c", "-q", "30", phCRAM),
 		stdout(t, "samtools_view_f", "view -f", NeedBAM, "view", "-f", "0x2", phBAM),
 		stdout(t, "samtools_view_F", "view -F", NeedBAM, "view", "-F", "0x100", phBAM),
 		stdout(t, "samtools_view_combined", "view -@ -f -F -q -L", NeedBAM|NeedBED, "view", "-@", "4", "-f", "2", "-F", "256", "-q", "20", "-L", phBED, phBAM),

@@ -55,6 +55,11 @@ func parseFlagWord(arg string) (int, bool) {
 	return value, true
 }
 
+// ParseFlagWord accepts either an integer mask or comma-separated SAM names.
+func ParseFlagWord(arg string) (int, bool) {
+	return parseFlagWord(arg)
+}
+
 // Flags converts SAM flag words to hexadecimal, decimal and canonical names.
 func Flags(w io.Writer, args []string) error {
 	if len(args) == 0 {

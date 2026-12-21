@@ -265,6 +265,28 @@ func TestViewMinMAPQ(t *testing.T) {
 	}
 }
 
+func TestViewGroupSelectionAndFlagChanges(t *testing.T) {
+	const header = "@SQ\tSN:chr1\tLN:10\n@RG\tID:a\n"
+	const first = "first\t0\tchr1\t1\t30\t1M\t*\t0\t0\tT\tI\n"
+	const second = "second\t16\tchr1\t2\t60\t1M\t*\t0\t0\tA\tI\tRG:Z:a\tNM:i:0\n"
+	for _, tc := range []struct {
+		opts ViewOptions
+		want string
+	}{
+		{ViewOptions{ReadGroup: "missing"}, first},
+		{ViewOptions{ReadGroup: "a", ExcludeNoRG: true}, second},
+		{ViewOptions{ReadGroupSet: map[string]struct{}{"a": {}}, InvertRG: true}, first},
+		{ViewOptions{AnyFlags: 17, AddFlags: 512, ClearFlags: 16, KeepTags: []string{"NM"}},
+			"second\t512\tchr1\t2\t60\t1M\t*\t0\t0\tA\tI\tNM:i:0\n"},
+	} {
+		var out bytes.Buffer
+		_, err := View(strings.NewReader(header+first+second), &out, tc.opts)
+		if err != nil || out.String() != tc.want {
+			t.Errorf("got %q, %v, want %q", out.String(), err, tc.want)
+		}
+	}
+}
+
 func TestViewReadGroup(t *testing.T) {
 	var out bytes.Buffer
 	n, err := View(strings.NewReader(sampleSAM), &out, ViewOptions{ReadGroup: "rg1", Count: true})

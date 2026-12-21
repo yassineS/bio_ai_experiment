@@ -29,13 +29,16 @@ import (
 // has the decoded Record those predicates require. The output bytes are
 // identical either way; only the per-record work differs.
 func samFastPathEligible(opts *ViewOptions) bool {
-	if opts.MinQuery > 0 || len(opts.RemoveTags) > 0 {
+	if opts.state != nil {
+		return false
+	}
+	if opts.MinQuery > 0 || len(opts.RemoveTags)+len(opts.KeepTags) > 0 || opts.AddFlags|opts.ClearFlags|opts.AnyFlags != 0 {
 		return false
 	}
 	if opts.OutputBAM || opts.OutputCRAM {
 		return false
 	}
-	if opts.ReadGroup != "" || len(opts.ReadGroupSet) > 0 {
+	if opts.ExcludeNoRG || opts.ReadGroup != "" || opts.ReadGroupSet != nil {
 		return false
 	}
 	if len(opts.TagFilters) > 0 || len(opts.QNameSet) > 0 {
@@ -63,7 +66,10 @@ func samFastPathEligible(opts *ViewOptions) bool {
 // unchanged. The mode is a no-op for non-CRAM input (the BAM/SAM readers never
 // set RawAux), so this only ever engages on the CRAM→BAM path.
 func rawAuxBAMSinkEligible(opts *ViewOptions) bool {
-	if opts.MinQuery > 0 || len(opts.RemoveTags) > 0 {
+	if opts.state != nil {
+		return false
+	}
+	if opts.MinQuery > 0 || len(opts.RemoveTags)+len(opts.KeepTags) > 0 {
 		return false
 	}
 	if opts.OutputCRAM {
@@ -75,7 +81,7 @@ func rawAuxBAMSinkEligible(opts *ViewOptions) bool {
 	if opts.Count {
 		return false // counting writes no records; no passthrough benefit.
 	}
-	if opts.ReadGroup != "" || len(opts.ReadGroupSet) > 0 {
+	if opts.ExcludeNoRG || opts.ReadGroup != "" || opts.ReadGroupSet != nil {
 		return false // -r/-R reads RG via GetAux.
 	}
 	if len(opts.TagFilters) > 0 {
