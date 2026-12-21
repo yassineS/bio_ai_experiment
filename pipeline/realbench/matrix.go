@@ -132,7 +132,11 @@ func samtoolsCells() []CellSpec {
 		// markdup requires input that was name-sorted, fixmate -m'd, then coord
 		// re-sorted; feed the derived markdup-ready BAM to both sides.
 		{Tool: t, Name: "samtools_markdup", Subcommand: "markdup", Need: NeedFixmateBAM, Post: PostViewSAM,
-			OurArgs: []string{"markdup", phFixmateBAM, phOut}, WriteOut: ".bam"},
+			OurArgs: []string{"markdup", "--no-PG", phFixmateBAM, phOut}, WriteOut: ".bam"},
+		{Tool: t, Name: "samtools_markdup_remove", Subcommand: "markdup remove", Need: NeedFixmateBAM, Post: PostViewSAM,
+			OurArgs: []string{"markdup", "--no-PG", "-rcS", "-m", "s", phFixmateBAM, phOut}, WriteOut: ".bam"},
+		{Tool: t, Name: "samtools_markdup_optical", Subcommand: "markdup optical", Need: NeedFixmateBAM, Post: PostViewSAM,
+			OurArgs: []string{"markdup", "--no-PG", "-t", "-d100", "--duplicate-count", "--include-fails", "-@2", phFixmateBAM, phOut}, WriteOut: ".bam"},
 		{Tool: t, Name: "samtools_calmd", Subcommand: "calmd", Need: NeedBAM | NeedRef, Post: PostStdout,
 			OurArgs: []string{"calmd", "--no-PG", phBAM, phRef}},
 		stdout(t, "samtools_calmd_mask", "calmd masking", NeedBAM|NeedRef, "calmd", "--no-PG", "-edq", "-n2", phBAM, phRef),

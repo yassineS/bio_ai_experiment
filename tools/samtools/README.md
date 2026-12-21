@@ -561,36 +561,32 @@ Each counter is split QC-passed + QC-failed via the 0x200 flag bit.
 
 ### `samtools markdup`
 
-Mark or remove PCR duplicates using a two-pass `pair_key`/`single_key`
-streaming algorithm that mirrors upstream's `bam_markdup.c`. The
-algorithm walks the input twice: pass 1 builds the duplicate buckets,
-pass 2 re-emits records with the 0x400 flag set on the non-chosen
-members of each bucket. The "best" record is the one whose
-`calc_score(read) + ms_tag(read)` is highest (`calc_score` = sum of base
-qualities ≥ 15).
+Mark duplicate alignments with flag 0x400 or remove them with `-r`. Use
+coordinate-sorted input prepared with `samtools fixmate -m`. Named input
+is read twice. Stdin is spooled to a temporary file (`-T PREFIX`).
 
-| Short | Long             | Description                                |
-|-------|------------------|--------------------------------------------|
-| `-r`  | `--remove-dups`  | Drop duplicates from output (vs flag).     |
-| `-d`  | `--max-dist N`   | Optical-dup distance (accepted, not impl). |
-| `-s`  | `--mode {t/s/tp}`| Key mode: template (default) / sequence.   |
-| `-T`  | `--tmpdir PATH`  | Accepted; v1 streams in memory.            |
-| `-l`  | `--max-len N`    | Max read length considered (default 300).  |
-|       | `--include-flags N` | Require ALL bits set.                   |
-|       | `--exclude-flags N` | Drop records with ANY bit set.          |
-| `-c`  | `--clear-tags`   | Strip pre-existing `do`/`dt`/`mc` tags.    |
-| `-t`  | `--add-tag`      | Write `do:Z:<winner-qname>` on duplicates. |
-| `-d`  | `--max-dist N`   | Optical-duplicate max pixel distance.       |
-| `-s`  | `--stats`        | Emit the Picard-style duplicate-stats report. |
-| `-S`  |                  | Mark supplementary/secondary of a duplicate too. |
-| `-@`  | `--threads N`    | Parallel BGZF compression of the BAM output. |
-| `-o`  | `--output PATH`  | Output BAM (default stdout).               |
-|       | `--no-PG`        | Suppress `@PG` line emission.              |
+- `-m t` (template) or `-m s` (sequence) selects how endpoints are compared.
+  `-l` sets the maximum read length (default 300). `-c` clears existing
+  duplicate flags and associated `do` and `dt` tags. `--include-fails`
+  includes QC-failed reads. `-S` extends marking to linked non-primary reads.
+- `-t` writes the original name to `do`. `--duplicate-count` adds `dc` to
+  originals. `-d INT` enables optical detection (`dt:Z:SQ` or `dt:Z:LB`).
+  Use `--read-coords REGEX` with `--coords-order` to parse nonstandard
+  names. `--no-multi-dup` disables duplicate chain checks.
+- `--use-read-groups` separates groups. Match barcodes with `--barcode-tag`,
+  `--barcode-name` or `--barcode-rgx`. For name barcodes, `--move-umi-to-tag`
+  moves the matched substring into `RX` and removes an adjacent separator
+  (`--umi-separator`, default colon).
+- `-s` prints statistics, `-f FILE` writes them to a file and `--json`
+  selects JSON. With `-rS`, upstream counts records written before the
+  second pass removes newly marked non-primary records.
+- Use `-O` for SAM, BAM or CRAM, `-u` for uncompressed BAM, `--reference`
+  for CRAM, `-@` for I/O threads and `--write-index` for indexed output.
+  `--no-PG` suppresses program metadata.
 
-Byte-parity validated against upstream's `test/markdup/5_markdup.sam` and
-`6_remove_dups.sam`; flag-parity on `18_primary_duplicate_count.sam`.
-Optical-duplicate detection (`-d`), the stats report (`-s`/`-S`), and
-supplementary marking (`-S`) are implemented; see `PARITY_VALIDATION.md`.
+```bash
+samtools markdup -cSt -d 100 --duplicate-count -f stats.json --json in.bam out.bam
+```
 
 ### `samtools stats`
 

@@ -3283,7 +3283,7 @@ Plus:
   not inflate, dominates.
 
   **Remaining single-threaded under `-@`** (the flag is accepted but
-  currently a no-op for these): `markdup` pass-1 scan, CRAM *input* slice
+  currently a no-op for these): CRAM *input* slice
   decode (CRAM uses its own container framing, not BGZF blocks — a parallel
   CRAM slice reader is future work) and CRAM encode, and the other
   non-BAM-writing subcommands not listed above (`mpileup`, `fastq`,
@@ -3783,9 +3783,8 @@ in `subfeatures_live_oracle_test.go`):
   tile coordinates (a port of `bam_markdup.c` `get_coordinates_colons` +
   `is_optical_duplicate`). Within `-d N` on both x and y axes the duplicate
   is counted as optical and tagged `dt:Z:SQ`; otherwise `dt:Z:LB`. The
-  `--read-coords` regex variant and the `check_chain` whole-cluster
-  re-expansion (which can promote a duplicate-of-a-duplicate to optical) are
-  not reproduced — read names must use the colon Illumina layout.
+  `--read-coords` and `--coords-order` options also support custom layouts.
+  Cluster checks are enabled unless `--no-multi-dup` is given.
 - **`-s/--stats` and `-f FILE` (DONE).** The full duplicate-statistics block
   (READ / WRITTEN / EXCLUDED / EXAMINED / PAIRED / SINGLE / DUPLICATE
   PAIR|SINGLE|PAIR OPTICAL|SINGLE OPTICAL|NON PRIMARY|NON PRIMARY OPTICAL /
@@ -3810,15 +3809,10 @@ in `subfeatures_live_oracle_test.go`):
   (The library-size "unable to calculate" stderr warnings upstream prints in
   degenerate cases are not reproduced.)
 
-**`markdup` still-deferred features** (flag slots accepted on the CLI for
-compat):
-
-- Per-read-group statistics split (`--read-groups`) and barcode
-  regex / barcode-tag keying. The single-group counters are byte-exact;
-  multi-group output and barcode keying are not split. Fixture
-  `reference_code/samtools/test/markdup/17_read_group.sam` remains a
-  documented partial-parity skip.
-- The `--json` stats variant (the text `-s` form is the validated target).
+**`markdup` groups, barcodes and counters.** The CLI supports
+`--use-read-groups`, barcode tags and name patterns, UMI extraction,
+`--duplicate-count` and per-group text or JSON statistics. Regression
+coverage includes supplementary duplicate chains and read-group partitioning.
 
 **`coverage` histogram mode (DONE).** The `-m` (UTF block histogram),
 `-A` (ASCII `.`/`:` ramp), `-D` (plot summed depth per bin) and `-w N`
@@ -3842,13 +3836,9 @@ segment, which the Go port already implements (see the `targetcut` BAQ
 section). There is nothing additional to port beyond what landed in the
 phase/targetcut PR.
 
-**`markdup -l/--max-len` is a no-op-by-design.** Upstream uses `-l` solely
-as the streaming buffer flush window in `bam_markdup.c:1949`; it does NOT
-affect key construction or scoring. Our two-pass implementation buffers
-per-bucket state in memory, so output is identical for any `-l` value.
-The flag is accepted on the CLI and the option is preserved on
-`MarkdupOptions.MaxLen` for forward compatibility if we ever move to a
-single-pass streaming model.
+**`markdup -l/--max-len`** sets the active duplicate window. The second
+pass replays decisions by input ordinal. Only linked non-primary reads
+inherit a duplicate decision by name with `-S`.
 
 **`stats` implemented sections.** The per-cycle quality matrices
 **FFQ/LFQ**, the GC-content sections **GCF/GCL**, the ACGT-content
