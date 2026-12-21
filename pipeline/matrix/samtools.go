@@ -18,6 +18,32 @@ func init() {
 		Register(e)
 	}
 
+	Register(mkSam("tview", "tview_html", InputBAM, ByteExact, "-d", "H", "-s", "sample1", "-p", "chr1:1,000", "-w", "117", "--reference", "{fasta}", "--verbosity", "0", "{bam}"))
+	Register(mkSam("tview", "tview_filtered", InputCRAM, ByteExact, "-d", "T", "-i", "-w", "97", "-p", "chr2:1000-1200", "-s", "rg1", "--input-fmt-option", "filter=mapq>=20 && !flag.dup", "--input-fmt-option", "nthreads=2", "{cram}", "{fasta}"))
+	Register(mkSam("tview", "tview_cram_mask", InputCRAM, ByteExact, "-d", "h", "--input-fmt-option", "required_fields=8191", "--input-fmt-option", "decode_md=0", "--input-fmt-option", "reference={fasta}", "-p", "chr1:1500", "{cram}"))
+	Register(mkSam("tview", "tview_no_reference", InputBAM, ByteExact, "-d", "t", "--write-index", "-w", "73", "-p", "chr2", "{bam}"))
+	// 1.25 passes the index as both arguments with -X. Use its explicit
+	// ##idx## syntax to query the identical file pair on the oracle side.
+	for _, tc := range []struct {
+		name, aln, idx string
+		kind           InputKind
+	}{{"bai", "{bam}", "{bai}", InputBAM}, {"csi", "{bam}", "{csi}", InputBAM}, {"crai", "{cram}", "{cram_crai}", InputCRAM}} {
+		e := mkSam("tview", "tview_"+tc.name, tc.kind, ByteExact, "-d", "T", "-p", "chr1:1400", "-X", tc.aln, tc.idx, "{fasta}")
+		e.UpstreamArgs = []string{"-d", "T", "-p", "chr1:1400", tc.aln + "##idx##" + tc.idx, "{fasta}"}
+		Register(e)
+	}
+	// Global option names in the inventory are not all enabled by tview.
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"threads", []string{"--threads", "2"}}, {"input_fmt", []string{"--input-fmt", "bam"}}, {"bad_width", []string{"-d", "T", "-w", "0"}}, {"curses_width", []string{"-d", "C", "-w", "20"}}, {"missing_index", []string{"-d", "T", "-X"}}, {"bad_sample", []string{"-d", "H", "-s", "absent"}}, {"bad_region", []string{"-d", "T", "-p", "chr1:20-1"}}, {"bad_filter", []string{"-d", "T", "-p", "chr1:1000", "--input-fmt-option", "filter=foo"}},
+	} {
+		e := mkSam("tview", "tview_"+tc.name, InputBAM, ByteExact, append(tc.args, "{bam}")...)
+		e.ExpectedExit = 1
+		Register(e)
+	}
+
 	Register(mkSam("reheader", "reheader_help", InputNone, ByteExact, "--help"))
 	Register(mkSam("reheader", "reheader_short_help", InputNone, ByteExact, "-h"))
 	usage := mkSam("reheader", "reheader_usage", InputNone, ByteExact, "-?")

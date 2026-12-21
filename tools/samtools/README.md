@@ -545,12 +545,21 @@ samtools tview aln.bam ref.fa                             # interactive (TTY)
 |-------|-------------------|-----------------------------------------------------------------|
 | `-d`  | `--display T\|H\|C` | Text / HTML / interactive (curses) output. Default: interactive on a TTY. |
 | `-p`  | `--position REG`  | Start at this region (`chr` or `chr:pos`).                       |
-| `-w`  | `--width INT`     | Display width in columns (default: terminal width, or 80 for T/H).|
+| `-w`  | `--width INT`     | Display width in columns (default: terminal width, or `COLUMNS` with fallback 80 for T/H).|
 | `-s`  | `--sample STR`    | Show only reads from this `@RG` sample (`SM:`) or read-group ID. |
 | `-T`  | `--reference FA`  | Reference FASTA (also accepted positionally as `ref.fasta`).     |
 | `-i`  | `--hide-inserts`  | Hide insertion columns (default expands them).                  |
+| `-X` | | Supply the index after the alignment and before the optional FASTA. |
+| | `--input-fmt-option` | Apply input filters or CRAM decoder settings. |
+| | `--verbosity` | Control HTS diagnostics. |
+| | `--write-index` | Accepted by upstream. The display produces no indexable alignment. |
 
-Rendering matches upstream exactly: a base equal to the reference shows `.`
+An index is required for BAM, CRAM and BGZF-compressed SAM. Each redraw
+queries only the displayed window. The positional FASTA takes precedence
+over `--reference`. The input option `reference=FILE` supplies a CRAM
+decode reference without adding a reference track.
+
+Rendering conventions follow upstream. A base equal to the reference shows `.`
 (forward) / `,` (reverse); a mismatch shows the read base (UPPER forward / lower
 reverse); deletions show `*`; reference skips `>` (forward) / `<` (reverse).
 The consensus line uses the same bam2bcf `bcf_call_glfgen` + MAQ error-model
@@ -559,9 +568,8 @@ level-pool algorithm (a freed row is reusable after the upstream two-column gap,
 lowest free row first). BAM and CRAM inputs are accepted; CRAM uses `-T` as the
 decode reference.
 
-**Interactive mode (`-d C`)** is implemented in **pure Go (Linux, no
-ncurses)**. It puts the terminal into raw (cbreak/no-echo) mode via the
-`TCGETS`/`TCSETS` termios ioctls, queries the window size with `TIOCGWINSZ`
+**Interactive mode (`-d C`)** is implemented in **pure Go on Linux and macOS**. It puts the terminal into raw (cbreak/no-echo) mode via the
+platform termios ioctls, queries the window size with `TIOCGWINSZ`
 (falling back to 80×40), and reuses the exact same frame renderer as `-d T`,
 redrawing with ANSI escapes after each keystroke. The original termios is
 restored on exit (and on panic, via `defer`). Key bindings (ported from
@@ -570,25 +578,28 @@ restored on exit (and on panic, via `defer`). Key bindings (ported from
 | Key | Action |
 |-----|--------|
 | `←`/`h`, `→`/`l` | scroll one column |
-| `↑`/`k`, `↓`/`j` | scroll read rows |
+| `↑`/`j`, `↓`/`k` | scroll up or down one row |
+| `J` / `K` | scroll up or down 20 rows |
 | `H` / `L` | page 20 columns left / right |
 | space / backspace | page one screen right / left |
 | `Ctrl-H` / `Ctrl-L` | jump 1000 columns left / right |
 | `0` / Home | jump to the start of the contig |
 | `g` (or `/`) | prompt for a `chr:pos` region and jump |
-| `m` / `b` / `n` / `N` | colour mode: map-q / base-q / nucleotide / none |
+| `m` / `b` / `n` | colour by mapping quality, base quality or nucleotide |
+| `c` / `z` | colour by colour-space calls or their quality |
+| `C` / `N` | display colour-space calls or nucleotides |
+| `v` | toggle inverse video |
+| `s` | toggle reference skips as deletions |
 | `.` | toggle base-vs-dot |
 | `i` | toggle insertion columns |
-| `r` | toggle by-read-name colour |
+| `r` | toggle read names in place of bases |
 | `?` | help screen (any key returns) |
 | `q` / `Esc` / `Ctrl-C` | quit |
 
-The OS-specific termios/ioctl code is isolated in `tview_tty_linux.go`; the
+The OS-specific termios/ioctl code is isolated in `tview_tty_unix.go`; the
 key→action map and action→state machine are pure functions (`tview_interactive.go`)
 unit-tested without a TTY. **Piped `-d C` exits with a clear message** (use
-`-d T` / `-d H` in pipelines) rather than garbling the stream. On **non-Linux
-platforms** `-d C` reports that interactive mode requires Linux (the rest of the
-tool still builds and runs).
+`-d T` / `-d H` in pipelines) rather than garbling the stream. Other platforms support text and HTML output.
 
 ### `samtools phase`
 

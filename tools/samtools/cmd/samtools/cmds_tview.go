@@ -8,47 +8,36 @@ package main
 // a clear message — pointing at -d T / -d H — when stdin/stdout is a pipe.
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/cliflag"
 	"github.com/yassineS/bio_ai_experiment/tools/samtools/pkg/samtools"
 )
 
-const tviewUsage = `samtools tview - interactive / text / HTML alignment viewer.
-
-Usage:
-  samtools tview [options] <in.bam|in.cram> [ref.fasta]
-
+const tviewUsage = `Usage: samtools tview [options] <aln.bam> [ref.fasta]
 Options:
-  -d, --display T|H|C   Output as (T)ext, (H)tml, or interactive (C)urses.
-                        Default is interactive on a terminal. -d C requires a
-                        TTY; use -d T or -d H in a pipeline.
-  -p, --position REG    Start at this region (chr or chr:pos).
-  -w, --width INT       Display width in columns (default: terminal width, or
-                        80 for -d T/-d H).
-  -s, --sample STR      Show only reads from this sample or read group.
-  -T, --reference FA    Reference FASTA (also given positionally as ref.fasta).
-  -i, --hide-inserts    Accepted for compatibility (insertion columns are not
-                        expanded in this port).
-  -h, --help            Show this help.
-  -v, --version         Show version.
+   -d display      output as (H)tml or (C)urses or (T)ext` + " " + `
+   -X              include customized index file
+   -p chr:pos      go directly to this position
+   -s STR          display only reads from this sample or group
+   -w INT          display width (with -d T only)
+   -i              hide inserts
+      --input-fmt-option OPT[=VAL]
+               Specify a single input file format option in the form
+               of OPTION or OPTION=VALUE
+      --reference FILE
+               Reference sequence FASTA FILE [null]
+      --verbosity INT
+               Set level of verbosity
 
-Notes:
-  - -d T emits the plain character grid (ruler, reference, consensus, then one
-    row per read, non-overlapping reads sharing a row). Matches are '.'/','
-    (forward/reverse), mismatches the read base (UPPER/lower by strand),
-    deletions '*', reference skips '>'/'<'.
-  - -d H emits the same grid as a coloured HTML document.
-  - -d C (or the bare default on a TTY) is the interactive viewer: a pure-Go
-    raw-mode terminal loop (no ncurses). It reuses the same frame renderer.
-    Keys: arrows / h j k l scroll; H/L page 20 cols; space / backspace page a
-    screen; Ctrl-H/Ctrl-L jump 1000; 0 or Home jump to start; g go to chr:pos;
-    m/b/n/N colour mode; . dot toggle; i insertions; r by-read-name; ? help;
-    q or Esc quit. Piped -d C exits with a message (use -d T / -d H). On
-    non-Linux platforms -d C reports that it requires Linux.
+See https://www.htslib.org/doc/samtools.html#GLOBAL_COMMAND_OPTIONS
+for more details.
 `
 
 func runTview(args []string) int {
@@ -67,27 +56,50 @@ func runTview(args []string) int {
 	)
 	cliflag.StringVar(fs, &display, "d", "display", "", "Display mode: T (text) or H (html)")
 	cliflag.StringVar(fs, &position, "p", "position", "", "Start region (chr or chr:pos)")
-	cliflag.IntVar(fs, &width, "w", "width", 0, "Display width in columns")
+	flags := reportFlags{verbosity: 3}
+	var opts samtools.TviewOptions
+	var input samtools.AlignmentOutput
+	alignmentInputFlags(fs, &flags, &opts.AlignmentInput, &input)
+	fs.Func("verbosity", "Diagnostic level", flags.integer(&flags.verbosity, "verbosity"))
+	// Accepted by htslib even though tview writes no alignment file.
+	fs.Bool("write-index", false, "")
+	var widthError error
+	for _, name := range []string{"w", "width"} {
+		fs.Func(name, "Display width in columns", func(value string) error {
+			n, err := strconv.ParseInt(strings.TrimLeft(value, " \t"), 10, 32)
+			if err != nil || n < 1 {
+				widthError = fmt.Errorf("Could not parse: -w %s", value)
+				return widthError
+			}
+			width = int(n)
+			return nil
+		})
+	}
+	for _, name := range []string{"threads", "input-fmt"} {
+		fs.Func(name, "", func(string) error { return errors.New("unsupported tview option") })
+	}
 	cliflag.StringVar(fs, &sample, "s", "sample", "", "Show only reads from this sample/read group")
 	cliflag.StringVar(fs, &refFasta, "T", "reference", "", "Reference FASTA")
-	cliflag.BoolVar(fs, &hideInserts, "i", "hide-inserts", false, "Hide insertion columns (accepted)")
+	cliflag.BoolVar(fs, &hideInserts, "i", "hide-inserts", false, "Hide insertion columns")
 	fs.BoolVar(&showHelp, "h", false, "")
 	fs.BoolVar(&showHelp, "help", false, "")
 	fs.BoolVar(&showVer, "v", false, "")
 	fs.BoolVar(&showVer, "version", false, "")
-	// Upstream tview (bam_tview.c getopt "s:p:d:Xw:i") also accepts -X (an
-	// explicit index-file argument). This port reads the alignment file
-	// directly without a sibling index, so -X is an accepted no-op kept for
-	// compatibility so legacy/bundled command lines parse.
-	var customIdx bool
-	fs.BoolVar(&customIdx, "X", false, "")
-
-	if err := cliflag.Parse(fs, args); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	customIdx := fs.Bool("X", false, "Read an explicit index path after the alignment")
+	if err := flags.parseOptions(fs, args); err != nil {
+		if widthError != nil {
+			fmt.Fprintln(os.Stderr, widthError)
+			return 1
+		}
+		if flags.diagnostic == "" {
+			flags.diagnostic = reportDiagnostic(err)
+		}
+		if flags.diagnostic != "" {
+			fmt.Fprintln(os.Stderr, flags.diagnostic)
+		}
 		fmt.Fprint(os.Stderr, tviewUsage)
-		return 2
+		return 1
 	}
-	_ = customIdx
 	if showHelp {
 		fmt.Print(tviewUsage)
 		return 0
@@ -97,9 +109,9 @@ func runTview(args []string) int {
 		return 0
 	}
 	if fs.NArg() == 0 {
-		fmt.Fprintln(os.Stderr, "samtools tview: missing input file")
+
 		fmt.Fprint(os.Stderr, tviewUsage)
-		return 2
+		return 1
 	}
 
 	// Resolve the display mode. Upstream maps the first char of -d:
@@ -118,33 +130,53 @@ func runTview(args []string) int {
 		interactive = true
 	}
 
-	// The reference may be supplied positionally as the second argument or
-	// via -T/--reference; an explicit -T wins.
-	input := fs.Arg(0)
-	if refFasta == "" && fs.NArg() >= 2 {
-		refFasta = fs.Arg(1)
+	if interactive && width != 0 {
+		fmt.Fprintln(os.Stderr, "The -w option is currently supported only with -d T and -d H")
+		return 1
 	}
-
-	opts := samtools.TviewOptions{
-		Input:       input,
-		Reference:   refFasta,
-		Position:    position,
-		Width:       width,
-		Sample:      sample,
-		Mode:        mode,
-		HideInserts: hideInserts,
+	if width == 0 && !interactive {
+		if n, err := strconv.ParseInt(os.Getenv("COLUMNS"), 10, 32); err == nil && n >= 10 {
+			width = int(n)
+		}
 	}
-
-	if interactive {
-		if err := samtools.RunTviewInteractiveStdio(opts); err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
+	refArg := 1
+	if *customIdx {
+		if fs.NArg() < 2 {
+			fmt.Fprintln(os.Stderr, "Incorrect number of arguments provided! Aborting...")
 			return 1
 		}
-		return 0
+		opts.Index = fs.Arg(1)
+		refArg++
 	}
-
-	if err := samtools.Tview(opts, os.Stdout); err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
+	if fs.NArg() > refArg {
+		refFasta = fs.Arg(refArg)
+	}
+	opts.Reference = refFasta
+	opts.DecodeReference = input.Reference
+	opts.Input = fs.Arg(0)
+	opts.Position = position
+	opts.Width = width
+	opts.Sample = sample
+	opts.Mode = mode
+	opts.HideInserts = hideInserts
+	if flags.verbosity != 0 {
+		opts.Diagnostics = os.Stderr
+	}
+	var err error
+	if interactive {
+		err = samtools.RunTviewInteractiveStdio(opts)
+	} else {
+		err = samtools.Tview(opts, os.Stdout)
+	}
+	if err != nil {
+		if errors.Is(err, samtools.ErrAlignmentFilter) {
+			if flags.verbosity != 0 {
+				fmt.Fprintln(os.Stderr, "[E::sam_passes_filter] Couldn't process filter expression")
+			}
+			fmt.Fprintln(os.Stderr, "samtools tview: could not read from input file")
+		} else {
+			fmt.Fprintln(os.Stderr, err)
+		}
 		return 1
 	}
 	return 0

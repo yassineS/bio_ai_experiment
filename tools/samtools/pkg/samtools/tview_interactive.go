@@ -3,7 +3,7 @@ package samtools
 // tview_interactive.go implements the `-d C` interactive alignment viewer as a
 // pure-Go control loop on top of the existing tview frame renderer (tview.go).
 // Upstream's `-d C` is an ncurses UI; this port avoids that dependency by
-// driving a small raw-mode terminal directly (see tview_tty_linux.go) and
+// driving a small raw-mode terminal directly (see tview_tty_unix.go) and
 // reusing the SAME tvScreen grid the text/HTML backends already build.
 //
 // The design splits cleanly into two halves:
@@ -15,16 +15,16 @@ package samtools
 //     state machine to a terminal abstraction (the tvTerminal interface) and
 //     the frame renderer.
 //
-//   - tview_tty_linux.go (and the tview_tty_other.go stub): the tiny,
-//     untestable OS layer — raw-mode termios set/restore and the TIOCGWINSZ
+//   - tview_tty_unix.go (and the tview_tty_other.go stub): the tiny,
+//     OS layer — raw-mode termios set/restore and the TIOCGWINSZ
 //     window-size ioctl. It is intentionally minimal.
 //
 // # Key bindings (ported from bam_tview_curses.c::curses_loop)
 //
 //   Left  / h           scroll one column left
 //   Right / l           scroll one column right
-//   Up    / k           scroll one read row up    (row_shift)
-//   Down  / j           scroll one read row down  (row_shift)
+//   Up    / j           scroll one read row up    (row_shift)
+//   Down  / k           scroll one read row down  (row_shift)
 //   H                   page 20 columns left
 //   L                   page 20 columns right
 //   space               page one screen-width right
@@ -33,29 +33,32 @@ package samtools
 //   Ctrl-L (^L)         jump 1000 columns right
 //   0 / Home            jump to the start of the contig (position 0)
 //   g / /               prompt for a chr:pos region and jump there
-//   m / b / n / N       colour mode: mapping-q / base-q / nucleotide / none
+//   m / b / n / c / z       colour mode: mapping-q / base-q / nucleotide / colour space / colour quality
 //   . (dot)             toggle base-vs-dot rendering for matches
-//   r                   toggle by-read-name colouring
+//   r                   toggle read names in place of bases
 //   i                   toggle insertion sub-columns
 //   ?                   show the help screen (any key returns)
 //   q / Esc / Ctrl-C    quit
 //
 // Note: upstream binds j/k (and Up/Down) to read-row scrolling and h/l (and
 // Left/Right) to column scrolling; this port keeps that mapping. `0`/Home (jump
-// to contig start) is an ergonomic addition. The colour-mode toggles (m/b/n/N)
-// and `r` track state shown in the status line but do not change the rendered
-// glyphs: the text grid this port draws is colourless, so the toggles are inert
-// beyond the status report (the same way `-d T` never emits ANSI colour).
+// to contig start) is an ergonomic addition.
 
 import (
 	"fmt"
 	"io"
 	"strconv"
+
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
 )
 
-// tvColorMode selects which per-read attribute would drive colouring,
-// mirroring upstream's TV_COLOR_* enum. The text grid is colourless, so the
-// value is tracked and surfaced in the status line but otherwise inert.
+// The zero style is the dotted, mapping-quality grid used by text and HTML.
+type tviewStyle struct {
+	showBases, showName, colorSpace, noSkip bool
+	color                                   tvColorMode
+}
+
+// tvColorMode selects the attribute used to colour each read.
 type tvColorMode int
 
 const (
@@ -65,8 +68,8 @@ const (
 	tvColorBaseQ
 	// tvColorNucl colours by nucleotide.
 	tvColorNucl
-	// tvColorNone disables colouring.
-	tvColorNone
+	tvColorSpace
+	tvColorQuality
 )
 
 // String returns the short human-readable name of the colour mode for the
@@ -77,8 +80,10 @@ func (m tvColorMode) String() string {
 		return "base-q"
 	case tvColorNucl:
 		return "nucleotide"
-	case tvColorNone:
-		return "none"
+	case tvColorSpace:
+		return "color-space"
+	case tvColorQuality:
+		return "color-quality"
 	default:
 		return "mapping-q"
 	}
@@ -109,11 +114,18 @@ const (
 	tvActHelp       // show help screen
 	tvActToggleDot  // toggle base-vs-dot
 	tvActToggleIns  // toggle insertion columns
-	tvActToggleName // toggle by-read-name colouring
+	tvActToggleName // toggle read names in place of bases
 	tvActColorMapQ
 	tvActColorBaseQ
 	tvActColorNucl
-	tvActColorNone
+	tvActColorSpace
+	tvActColorQuality
+	tvActBases
+	tvActSpace
+	tvActInvert
+	tvActSkip
+	tvActRowsUp
+	tvActRowsDown
 )
 
 // ANSI / control byte constants used by the key decoder.
@@ -165,9 +177,23 @@ func decodeKey(seq []byte) tvAction {
 	case 'l':
 		return tvActRight
 	case 'j':
-		return tvActRowDown
-	case 'k':
 		return tvActRowUp
+	case 'k':
+		return tvActRowDown
+	case 'J':
+		return tvActRowsUp
+	case 'K':
+		return tvActRowsDown
+	case 'c':
+		return tvActColorSpace
+	case 'z':
+		return tvActColorQuality
+	case 'C':
+		return tvActSpace
+	case 'v':
+		return tvActInvert
+	case 's':
+		return tvActSkip
 	case 'H':
 		return tvActSmallLeft
 	case 'L':
@@ -195,7 +221,7 @@ func decodeKey(seq []byte) tvAction {
 	case 'n':
 		return tvActColorNucl
 	case 'N':
-		return tvActColorNone
+		return tvActBases
 	default:
 		return tvActNone
 	}
@@ -224,16 +250,17 @@ func isHome(seq []byte) bool {
 // (contig, left position, width, height), the read-row scroll offset, the
 // render toggles, and the control flags the loop reads back after applyAction.
 type tvViewState struct {
-	Chrom    string // displayed contig
-	LeftPos0 int    // 0-based left edge of the window
-	Width    int    // display width in columns (mcol)
-	Height   int    // terminal height in rows (mrow)
-	RowShift int    // first read row to show (scroll offset, >= 0)
+	Chrom                       string // displayed contig
+	LeftPos0                    int    // 0-based left edge of the window
+	Width                       int    // display width in columns (mcol)
+	Height                      int    // terminal height in rows (mrow)
+	ColorSpace, Inverse, NoSkip bool
+	RowShift                    int // first read row to show (scroll offset, >= 0)
 
 	HideInserts bool        // -i toggle (true = insertion columns hidden)
-	IsDot       bool        // '.' toggle (cosmetic; tracked in status line)
-	ShowName    bool        // 'r' toggle (cosmetic; tracked in status line)
-	ColorMode   tvColorMode // m/b/n/N colour mode (cosmetic; tracked in status)
+	IsDot       bool        // '.' toggle
+	ShowName    bool        // 'r' toggle
+	ColorMode   tvColorMode // m/b/n/c/z colour mode
 
 	// Control flags consumed by the loop after applyAction. applyAction clears
 	// them at the start of each dispatch so a returned state reflects only the
@@ -294,8 +321,22 @@ func applyAction(st tvViewState, act tvAction) tvViewState {
 		st.ColorMode = tvColorBaseQ
 	case tvActColorNucl:
 		st.ColorMode = tvColorNucl
-	case tvActColorNone:
-		st.ColorMode = tvColorNone
+	case tvActColorSpace:
+		st.ColorMode = tvColorSpace
+	case tvActColorQuality:
+		st.ColorMode = tvColorQuality
+	case tvActSpace:
+		st.ColorSpace = true
+	case tvActBases:
+		st.ColorSpace = false
+	case tvActInvert:
+		st.Inverse = !st.Inverse
+	case tvActSkip:
+		st.NoSkip = !st.NoSkip
+	case tvActRowsUp:
+		st.RowShift -= 20
+	case tvActRowsDown:
+		st.RowShift += 20
 	case tvActNone:
 		// no-op
 	}
@@ -333,8 +374,12 @@ func tvStatusLine(st tvViewState) string {
 const tvHelpText = "samtools tview - interactive viewer key bindings\r\n\r\n" +
 	"  Left  / h      scroll one column left\r\n" +
 	"  Right / l      scroll one column right\r\n" +
-	"  Up    / k      scroll read rows up\r\n" +
-	"  Down  / j      scroll read rows down\r\n" +
+	"  Up    / j      scroll read rows up\r\n" +
+	"  Down  / k      scroll read rows down\r\n" +
+	"  J / K          scroll 20 rows up / down\r\n" +
+	"  N / C          nucleotide / colour-space display\r\n" +
+	"  v              toggle inverse colours\r\n" +
+	"  s              show reference skips as deletions\r\n" +
 	"  H              page 20 columns left\r\n" +
 	"  L              page 20 columns right\r\n" +
 	"  space          page one screen left-to-right\r\n" +
@@ -343,16 +388,16 @@ const tvHelpText = "samtools tview - interactive viewer key bindings\r\n\r\n" +
 	"  Ctrl-L         jump 1000 columns right\r\n" +
 	"  0 / Home       jump to start of contig\r\n" +
 	"  g  /           go to a chr:pos region\r\n" +
-	"  m b n N        colour by map-q / base-q / nucleotide / none\r\n" +
+	"  m b n c z        colour by map-q / base-q / nucleotide / colour space / colour quality\r\n" +
 	"  .              toggle base-vs-dot\r\n" +
 	"  i              toggle insertion columns\r\n" +
-	"  r              toggle by-read-name colour\r\n" +
+	"  r              toggle read names in place of bases\r\n" +
 	"  ?              this help\r\n" +
 	"  q / Esc        quit\r\n\r\n" +
 	"Press any key to return.\r\n"
 
 // tvTerminal abstracts the small set of terminal operations the interactive
-// loop needs. The real implementation (linuxTerminal) wraps stdin/stdout in
+// loop needs. The real implementation (rawTerminal) wraps stdin/stdout in
 // raw mode; tests supply a scripted fake so the loop logic is exercised without
 // a TTY. Implementations set up raw mode in their constructor and restore the
 // terminal in Close.
@@ -376,12 +421,39 @@ type tvTerminal interface {
 // ansiClearHome clears the screen (ESC [ 2 J) and homes the cursor (ESC [ H).
 const ansiClearHome = "\x1b[2J\x1b[H"
 
+// appendTviewANSI maps curses colour pairs to ANSI foreground colours.
+// Reset before each run so underline and foreground never leak to later cells.
+func appendTviewANSI(buf []byte, attr uint32, inverse bool) []byte {
+	colors := [...]string{"", "34", "32", "33", "37", "32", "36", "35", "31", "34"}
+	if inverse {
+		colors = [...]string{"", "37;44", "30;42", "30;43", "30;47", "30;42", "30;46", "37;45", "37;41", "37;44"}
+	}
+	buf = append(buf, "\x1b[0"...)
+	if attr&(1<<tvUnderlineFlag) != 0 {
+		buf = append(buf, ";4"...)
+	}
+	for pair := 1; pair < len(colors); pair++ {
+		if attr&(1<<pair) != 0 {
+			buf = append(buf, ';')
+			buf = append(buf, colors[pair]...)
+			break
+		}
+	}
+	return append(buf, 'm')
+}
+
 // renderTviewFrame renders the current frame for st into a byte slice ready to
 // write to the terminal: a leading clear-and-home, the status line, then the
 // alignment grid (read rows scrolled by st.RowShift, limited to the terminal
 // height), with CR/LF line endings (required in raw mode, where the terminal
 // does not translate '\n'). It reuses the existing tview grid builder.
 func renderTviewFrame(st tvViewState, opts TviewOptions) ([]byte, error) {
+	opts.HideInserts = st.HideInserts
+	opts.style.showName = st.ShowName
+	opts.style.showBases = !st.IsDot
+	opts.style.colorSpace = st.ColorSpace
+	opts.style.noSkip = st.NoSkip
+	opts.style.color = st.ColorMode
 	screen, err := tviewRenderWindowAt(opts, st.Chrom, st.LeftPos0, st.Width)
 	if err != nil {
 		return nil, err
@@ -404,9 +476,16 @@ func renderTviewFrame(st tvViewState, opts TviewOptions) ([]byte, error) {
 		if y > tvMinAlnRow && (y-(tvMinAlnRow+1)) < st.RowShift {
 			continue
 		}
-		row := rows[y]
-		for x := 0; x < screen.mcol; x++ {
-			buf = append(buf, row[x].ch)
+		var active uint32
+		for _, cell := range rows[y] {
+			if cell.attr != active {
+				active = cell.attr
+				buf = appendTviewANSI(buf, active, st.Inverse)
+			}
+			buf = append(buf, cell.ch)
+		}
+		if active != 0 {
+			buf = appendTviewANSI(buf, 0, st.Inverse)
 		}
 		buf = append(buf, '\r', '\n')
 		shown++
@@ -440,6 +519,7 @@ func RunTviewInteractive(term tvTerminal, opts TviewOptions) error {
 		Height:      h,
 		HideInserts: opts.HideInserts,
 		ColorMode:   tvColorMapQ,
+		IsDot:       true,
 	}
 
 	redraw := func() error {
@@ -553,4 +633,61 @@ func trimSpace(s string) string {
 		j--
 	}
 	return s[i:j]
+}
+
+// tviewColorTag indexes CS and CQ in sequencing order. Only CS has a primer.
+func tviewColorTag(rec *sam.Record, tag string, q int) (string, int) {
+	a, ok := rec.GetAux(tag)
+	if !ok || q < 0 {
+		return "", -1
+	}
+	value, _ := a.String()
+	if rec.Flag&sam.FlagReverse != 0 {
+		q = len(value) - 1 - q
+		if len(rec.Cigar) > 0 && rec.Cigar[0].Op() == sam.CigarHardClip {
+			q -= int(rec.Cigar[0].Length())
+		}
+	} else if tag == "CS" {
+		q++
+	}
+	if q < 0 || q >= len(value) || (tag == "CS" && q == 0) {
+		return "", -1
+	}
+	return value, q
+}
+
+// tviewColorBase checks a SOLiD transition against the two adjacent bases.
+func tviewColorBase(rec *sam.Record, q int, dot bool) byte {
+	cs, i := tviewColorTag(rec, "CS", q)
+	if i < 0 || cs[i] < 32 || cs[i] > 126 {
+		return 0
+	}
+	if !dot || q >= len(rec.Seq) {
+		return cs[i]
+	}
+	prev := cs[0]
+	rev := rec.Flag&sam.FlagReverse != 0
+	if rev {
+		if i == 1 {
+			prev = "TGCAN"[seqNt16IntForTview[asciiToNt16(prev)]]
+		} else if q+1 < len(rec.Seq) {
+			prev = rec.Seq[q+1]
+		} else {
+			return cs[i]
+		}
+	} else if q > 0 {
+		prev = rec.Seq[q-1]
+	}
+	a, b := seqNt16IntForTview[asciiToNt16(prev)], seqNt16IntForTview[asciiToNt16(rec.Seq[q])]
+	expected := byte('4')
+	if a < 4 && b < 4 {
+		expected = '0' + byte(a^b)
+	}
+	if cs[i] != expected {
+		return cs[i]
+	}
+	if rev {
+		return ','
+	}
+	return '.'
 }

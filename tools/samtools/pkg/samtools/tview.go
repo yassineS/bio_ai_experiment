@@ -7,7 +7,7 @@ package samtools
 // text backend as a plain character grid, the HTML backend as a coloured
 // <pre>/<span> markup. The screen-building pipeline here is shared with the
 // interactive `-d C` viewer (tview_interactive.go), which reuses the exact
-// same grid; its terminal layer lives in tview_tty_linux.go (pure-Go
+// same grid; its terminal layer lives in tview_tty_unix.go (pure-Go
 // raw-mode termios, no ncurses dependency).
 //
 // # Faithfulness to upstream
@@ -43,19 +43,21 @@ package samtools
 //
 // # Insertion columns
 //
-// Upstream optionally expands insertion sub-columns (the max_ins loop in
-// tv_pl_func) unless -i is given. This port does not expand insertion
-// sub-columns; the reference/consensus/read grid is rendered at one column
-// per reference position. -i is accepted for CLI compatibility. See
-// docs/PARITY_ROADMAP.md.
+// Each covered position reserves space for the longest insertion following
+// that base, including any CIGAR padding. Shorter insertions and the reference
+// are padded with '*'. The consensus stays blank across the insertion.
+// With -i each reference base occupies one column.
 
 import (
 	"fmt"
 	"io"
 	"sort"
 	"strconv"
+	"sync"
 
-	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/alnio"
+	"strings"
+
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/cram"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/errmod"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/fasta"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/region"
@@ -66,8 +68,7 @@ import (
 // HTML tview backends when -w is not given. Upstream's `-d C` curses mode
 // derives the width from the terminal; the non-interactive backends instead
 // read the COLUMNS environment variable, falling back to 80
-// (bam_tview_html.c::html_tv_init). We use 80 as the fixed default so the
-// output is deterministic in a pipeline regardless of the environment.
+// (bam_tview_html.c::html_tv_init). The CLI resolves COLUMNS before rendering.
 const DefaultTviewWidth = 80
 
 // tvMinAlnRow is upstream's TV_MIN_ALNROW: read rows begin at the grid row
@@ -87,6 +88,9 @@ const tvTenDigits = 1000000000
 // caller: upstream tview calls bcf_call_init(0.83, 13), which does
 // errmod_init(1 - 0.83).
 const tvErrModDepCorr = 1.0 - 0.83
+
+// The immutable likelihood tables are shared across terminal redraws.
+var tviewErrorModel = sync.OnceValue(func() *errmod.Errmod { return errmod.Init(tvErrModDepCorr) })
 
 // tvMinBaseQ is the consensus caller's per-base quality floor: upstream
 // bcf_call_init(0.83, 13).
@@ -153,9 +157,15 @@ const (
 // TviewOptions configures a tview render. Input/Reference are file paths;
 // the region and width pin the displayed window.
 type TviewOptions struct {
-	// Input is the path to the alignment file (BAM/CRAM/SAM). "-" reads
-	// from standard input.
+	AlignmentInput
+	// Input names an indexed BAM, CRAM or BGZF SAM file.
 	Input string
+	// Index overrides the automatically discovered BAI, CSI or CRAI file.
+	Index string
+	// DecodeReference supplies CRAM bases independently of the displayed reference.
+	DecodeReference string
+	// Diagnostics receives index and region parsing warnings.
+	Diagnostics io.Writer
 	// Reference is the optional reference FASTA path (positional ref.fa or
 	// -T/--reference). When empty the reference line shows 'N' for every
 	// column. A CRAM input also uses it as the decode reference.
@@ -172,9 +182,10 @@ type TviewOptions struct {
 	Sample string
 	// Mode picks the text or HTML backend.
 	Mode TviewMode
-	// HideInserts suppresses insertion columns (-i). This port never expands
-	// insertion sub-columns, so the flag is accepted for compatibility.
+	// HideInserts suppresses insertion columns (-i).
 	HideInserts bool
+
+	style tviewStyle
 }
 
 // tixel is one screen cell: a character and an attribute word. The
@@ -231,44 +242,10 @@ func Tview(opts TviewOptions, out io.Writer) error {
 		mcol = DefaultTviewWidth
 	}
 
-	// Open the alignment input (CRAM honours the reference, if given).
-	rd, err := alnio.OpenReader(opts.Input, opts.Reference)
-	if err != nil {
-		return fmt.Errorf("samtools tview: %w", err)
-	}
-	defer rd.Close()
-	hdr := rd.Header()
-
-	// Optional reference FASTA for the reference line.
-	var ref *fasta.RandomAccess
-	if opts.Reference != "" {
-		ref, err = fasta.OpenRandomAccess(opts.Reference)
-		if err != nil {
-			return fmt.Errorf("samtools tview: open reference %s: %w", opts.Reference, err)
-		}
-		defer ref.Close()
-	}
-
-	// Resolve the @RG ID set for -s (sample/read-group filtering).
-	var rgSet map[string]struct{}
-	if opts.Sample != "" {
-		rgSet = tviewSampleReadGroups(hdr, opts.Sample)
-		if len(rgSet) == 0 {
-			return fmt.Errorf("samtools tview: the sample or read group %q is not present", opts.Sample)
-		}
-	}
-
-	// Decide the displayed contig and left (0-based) position.
-	chrom, leftPos0, err := tviewResolveStart(hdr, ref, opts.Position)
+	screen, chrom, leftPos0, err := tviewWindow(opts, "", 0, mcol)
 	if err != nil {
 		return err
 	}
-
-	screen, err := buildTviewScreenForWindow(rd, ref, chrom, leftPos0, mcol, rgSet, opts.HideInserts)
-	if err != nil {
-		return err
-	}
-
 	switch opts.Mode {
 	case TviewHTML:
 		return renderTviewHTML(out, screen, chrom, leftPos0)
@@ -277,23 +254,81 @@ func Tview(opts TviewOptions, out io.Writer) error {
 	}
 }
 
-// buildTviewScreenForWindow collects the records overlapping the display
-// window [leftPos0, leftPos0+mcol) on chrom, fetches the reference slab, runs
-// the consensus caller, and returns the rendered screen grid. It is the shared
-// core of both the non-interactive Tview entry point and the interactive
-// viewer, which calls it once per redraw on a freshly-opened reader (alnio has
-// no index iterator, so each frame re-scans the file).
-func buildTviewScreenForWindow(rd sam.Reader, ref *fasta.RandomAccess, chrom string, leftPos0, mcol int, rgSet map[string]struct{}, hideInserts bool) (*tvScreen, error) {
-	// Read every record on the contig that overlaps the display window
-	// [leftPos0, leftPos0+mcol). alnio is a streaming reader (no index
-	// iterator), so we scan and filter — the window is small (mcol columns),
-	// so the retained set is bounded by coverage over those columns.
-	recs, err := tviewCollectRecords(rd, chrom, leftPos0, leftPos0+mcol, rgSet)
-	if err != nil {
-		return nil, err
-	}
+func tviewResolveStartForOpts(opts TviewOptions) (string, int, error) {
+	_, chrom, left, err := tviewWindow(opts, "", 0, 0)
+	return chrom, left, err
+}
 
-	// Fetch the reference slab for the window (clamped to the contig).
+func tviewRenderWindowAt(opts TviewOptions, chrom string, left, mcol int) (*tvScreen, error) {
+	if mcol <= 0 {
+		mcol = DefaultTviewWidth
+	}
+	screen, _, _, err := tviewWindow(opts, chrom, left, mcol)
+	return screen, err
+}
+
+// Resolve the initial position and load only the indexed chunks needed for
+// one screen. Interactive navigation also uses this path on each redraw.
+func tviewWindow(opts TviewOptions, chrom string, leftPos0, mcol int) (*tvScreen, string, int, error) {
+	path, _, _ := strings.Cut(opts.Input, "##idx##")
+	source := opts.Input
+	if opts.Index != "" {
+		source = path + "##idx##" + opts.Index
+	}
+	diag := opts.Diagnostics
+	if diag == nil {
+		diag = io.Discard
+	}
+	f, err := openSeekable(path)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("samtools tview: can't open %q: %w", path, err)
+	}
+	defer f.Close()
+	rd, closeReader, err := newCountReader(f, CountOptions{}, byReference)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("samtools tview: cannot read %q: %w", path, err)
+	}
+	hdr := rd.Header()
+	// Stop BGZF prefetch before seeking on the same handle.
+	closeReader()
+	_, isCRAM := rd.(*cram.RecordReader)
+	idx, err := loadReferenceIndex(source, isCRAM, diag)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("samtools tview: cannot read index for %q", path)
+	}
+	var ref *fasta.RandomAccess
+	if opts.Reference != "" {
+		ref, err = fasta.OpenRandomAccess(opts.Reference)
+		if err != nil {
+			return nil, "", 0, fmt.Errorf("samtools tview: open reference %s: %w", opts.Reference, err)
+		}
+		defer ref.Close()
+	}
+	var groups map[string]struct{}
+	if opts.Sample != "" {
+		groups = tviewSampleReadGroups(hdr, opts.Sample)
+		if len(groups) == 0 {
+			return nil, "", 0, fmt.Errorf("samtools tview: The sample or read group %q not present.", opts.Sample)
+		}
+	}
+	if chrom == "" {
+		chrom, leftPos0, err = tviewResolveStart(hdr, ref, opts.Position, diag)
+		if err != nil {
+			return nil, "", 0, err
+		}
+	}
+	if mcol == 0 {
+		return nil, chrom, leftPos0, nil
+	}
+	tid := hdr.RefIndex(chrom)
+	if tid < 0 || leftPos0 < 0 || leftPos0 > int(^uint(0)>>1)-mcol {
+		return nil, "", 0, fmt.Errorf("Unknown reference or malformed region")
+	}
+	reg := region.ResolvedRegion{RefID: tid, Beg0: leftPos0, End0: leftPos0 + mcol, Region: region.Region{Chrom: chrom, Beg: leftPos0 + 1, End: leftPos0 + mcol}}
+	recs, err := opts.windowRecords(path, f, rd, idx, reg, groups)
+	if err != nil {
+		return nil, "", 0, err
+	}
 	var refSlab []byte
 	if ref != nil {
 		contigLen := ref.Length(chrom)
@@ -304,94 +339,105 @@ func buildTviewScreenForWindow(rd sam.Reader, ref *fasta.RandomAccess, chrom str
 		if int64(leftPos0) < end {
 			b, ferr := ref.Fetch(chrom, int64(leftPos0), end)
 			if ferr != nil {
-				return nil, fmt.Errorf("samtools tview: fetch reference %s:%d-%d: %w", chrom, leftPos0, end, ferr)
+				return nil, "", 0, fmt.Errorf("samtools tview: fetch reference %s:%d-%d: %w", chrom, leftPos0, end, ferr)
 			}
 			refSlab = b
 		}
 	}
 
-	em := errmod.Init(tvErrModDepCorr)
-	return drawTviewScreen(recs, refSlab, leftPos0, mcol, em, hideInserts), nil
+	em := tviewErrorModel()
+	return opts.style.drawTviewScreen(recs, refSlab, leftPos0, mcol, em, opts.HideInserts), chrom, leftPos0, nil
 }
 
-// tviewResolveStartForOpts opens opts.Input (and optional reference) and
-// returns the displayed contig and 0-based left position, without building a
-// screen. The interactive `-d C` loop calls it once to seed its starting view
-// (so a bare `-d C` with no -p starts where `-d T` would).
-func tviewResolveStartForOpts(opts TviewOptions) (string, int, error) {
-	rd, err := alnio.OpenReader(opts.Input, opts.Reference)
-	if err != nil {
-		return "", 0, fmt.Errorf("samtools tview: %w", err)
-	}
-	defer rd.Close()
+// windowRecords applies the same overlap, filter and sample tests to
+// all three indexed alignment formats. Only the header is used from rd.
+func (opts TviewOptions) windowRecords(path string, f io.ReadSeeker, rd sam.Reader, idx referenceIndex, reg region.ResolvedRegion, groups map[string]struct{}) ([]*sam.Record, error) {
 	hdr := rd.Header()
-
-	var ref *fasta.RandomAccess
-	if opts.Reference != "" {
-		ref, err = fasta.OpenRandomAccess(opts.Reference)
-		if err != nil {
-			return "", 0, fmt.Errorf("samtools tview: open reference %s: %w", opts.Reference, err)
+	var err error
+	var recs []*sam.Record
+	var filter func(*sam.Record) (bool, error)
+	visit := func(rec *sam.Record) error {
+		if rec.IsUnmapped() || rec.RName != reg.Region.Chrom || int(rec.Pos) > reg.End0 || int(rec.EndPosition()) <= reg.Beg0 {
+			return nil
 		}
-		defer ref.Close()
+		if opts.Filter != nil {
+			if filter == nil {
+				filter, err = compileRecordFilter(*opts.Filter, hdr)
+				if err != nil {
+					return ErrAlignmentFilter
+				}
+			}
+			pass, e := filter(rec)
+			if e != nil {
+				return ErrAlignmentFilter
+			}
+			if !pass {
+				return nil
+			}
+		}
+		if groups != nil {
+			rg, ok := rec.GetAux("RG")
+			if !ok {
+				return nil
+			}
+			id, _ := rg.String()
+			if _, ok := groups[id]; !ok {
+				return nil
+			}
+		}
+		recs = append(recs, rec)
+		return nil
 	}
-	return tviewResolveStart(hdr, ref, opts.Position)
-}
-
-// tviewRenderWindowAt opens opts.Input fresh, fetches the records overlapping
-// the window starting at the 0-based leftPos0 on chrom, and returns the
-// rendered screen grid. The interactive viewer calls it once per redraw: alnio
-// is a streaming reader with no index iterator, so each frame re-opens and
-// re-scans the file. The window width comes from mcol (the live terminal
-// width), overriding opts.Width.
-func tviewRenderWindowAt(opts TviewOptions, chrom string, leftPos0, mcol int) (*tvScreen, error) {
-	if mcol <= 0 {
-		mcol = DefaultTviewWidth
+	if idx.crai != nil {
+		rr, e := cram.NewRegionReader(f, idx.crai)
+		if e != nil {
+			return nil, e
+		}
+		defer rr.Close()
+		rr.UseRefCacheFromEnv()
+		rr.UseRefPathFromEnv()
+		reference := opts.DecodeReference
+		if reference == "" {
+			reference = opts.Reference
+		}
+		if reference == "" {
+			reference = localHeaderReference(hdr)
+		}
+		if reference != "" {
+			if e = rr.SetReferenceFASTA(reference); e != nil {
+				return nil, e
+			}
+		}
+		if e = opts.AlignmentInput.configure(rr); e != nil {
+			return nil, e
+		}
+		err = rr.ForEach(reg, visit)
+	} else if _, text := rd.(*sam.SAMReader); text {
+		ids, _, e := samIndexReferences(hdr)
+		if e != nil {
+			return nil, e
+		}
+		for _, chunk := range idx.bam.RegionChunks(reg.RefID, reg.Beg0, reg.End0) {
+			if err = scanBedSAMChunk(f, chunk, hdr, ids, visit); err != nil {
+				break
+			}
+		}
+	} else {
+		err = idx.scan(path, rd, reg, visit)
 	}
-	rd, err := alnio.OpenReader(opts.Input, opts.Reference)
 	if err != nil {
-		return nil, fmt.Errorf("samtools tview: %w", err)
+		return nil, err
 	}
-	defer rd.Close()
-	hdr := rd.Header()
-
-	var ref *fasta.RandomAccess
-	if opts.Reference != "" {
-		ref, err = fasta.OpenRandomAccess(opts.Reference)
-		if err != nil {
-			return nil, fmt.Errorf("samtools tview: open reference %s: %w", opts.Reference, err)
-		}
-		defer ref.Close()
-	}
-
-	var rgSet map[string]struct{}
-	if opts.Sample != "" {
-		rgSet = tviewSampleReadGroups(hdr, opts.Sample)
-		if len(rgSet) == 0 {
-			return nil, fmt.Errorf("samtools tview: the sample or read group %q is not present", opts.Sample)
-		}
-	}
-	return buildTviewScreenForWindow(rd, ref, chrom, leftPos0, mcol, rgSet, opts.HideInserts)
+	return recs, nil
 }
 
-// tviewResolveStart picks the displayed contig and 0-based left position.
-// With a -p region it parses chrom:pos (1-based pos → 0-based left). Without
-// one it starts at the first contig (or, with a reference, the first contig
-// present in both the BAM header and the FASTA), position 0.
-func tviewResolveStart(hdr *sam.Header, ref *fasta.RandomAccess, position string) (string, int, error) {
+func tviewResolveStart(hdr *sam.Header, ref *fasta.RandomAccess, position string, diag io.Writer) (string, int, error) {
 	if position != "" {
-		reg, perr := region.ParseRegion(position)
-		if perr != nil {
-			return "", 0, fmt.Errorf("samtools tview: unknown reference or malformed region: %w", perr)
+		reg, err := referenceRegion(hdr, position, diag)
+		if err != nil {
+			return "", 0, fmt.Errorf("Unknown reference or malformed region")
 		}
-		if hdr.RefIndex(reg.Chrom) < 0 {
-			return "", 0, fmt.Errorf("samtools tview: unknown reference %q", reg.Chrom)
-		}
-		// region.Beg is 1-based inclusive; the 0-based left position is Beg-1.
-		left := reg.Beg - 1
-		if left < 0 {
-			left = 0
-		}
-		return reg.Chrom, left, nil
+		return reg.Region.Chrom, reg.Region.Beg - 1, nil
 	}
 	if ref != nil {
 		// First contig present in both the header and the reference index.
@@ -400,7 +446,7 @@ func tviewResolveStart(hdr *sam.Header, ref *fasta.RandomAccess, position string
 				return r.Name, 0, nil
 			}
 		}
-		return "", 0, fmt.Errorf("samtools tview: none of the BAM sequence names are present in the fasta file")
+		return "", 0, fmt.Errorf("None of the BAM sequence names present in the fasta file")
 	}
 	if len(hdr.Refs) == 0 {
 		return "", 0, fmt.Errorf("samtools tview: no reference sequences in header")
@@ -428,51 +474,6 @@ func tviewSampleReadGroups(hdr *sam.Header, sample string) map[string]struct{} {
 	return set
 }
 
-// tviewCollectRecords scans rd and returns the records on chrom whose
-// aligned span overlaps the half-open 0-based window [beg0, end0), in
-// coordinate (then input) order — the order htslib's pileup walker visits
-// them. Records are filtered by the @RG set when rgSet is non-nil; unmapped
-// records and records on other contigs are skipped.
-func tviewCollectRecords(rd sam.Reader, chrom string, beg0, end0 int, rgSet map[string]struct{}) ([]*sam.Record, error) {
-	var recs []*sam.Record
-	for {
-		rec, err := rd.Read()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("samtools tview: read: %w", err)
-		}
-		if rec.IsUnmapped() || rec.RName != chrom || rec.Pos <= 0 {
-			continue
-		}
-		if rgSet != nil {
-			rg, ok := rec.GetAux("RG")
-			if !ok {
-				continue
-			}
-			rgID, _ := rg.String()
-			if _, keep := rgSet[rgID]; !keep {
-				continue
-			}
-		}
-		start0 := int(rec.Pos) - 1
-		// EndPosition is the 1-based last reference position; its 0-based
-		// exclusive end equals that value.
-		endExcl := int(rec.EndPosition())
-		if start0 >= end0 || endExcl <= beg0 {
-			continue
-		}
-		recs = append(recs, rec)
-	}
-	// Stable sort by start position so the pileup column order matches
-	// htslib's coordinate-ordered iterator.
-	sort.SliceStable(recs, func(i, j int) bool {
-		return recs[i].Pos < recs[j].Pos
-	})
-	return recs, nil
-}
-
 // tvColumnRead is one read's contribution to one pileup column.
 type tvColumnRead struct {
 	recIdx    int    // index into the record slice
@@ -497,29 +498,14 @@ type tviewColumn struct {
 // hideInserts is false (the upstream default) insertion sub-columns are
 // expanded; -i sets it true to suppress them.
 func drawTviewScreen(recs []*sam.Record, refSlab []byte, leftPos0, mcol int, em *errmod.Errmod, hideInserts bool) *tvScreen {
-	s := &tvScreen{mcol: mcol}
+	return (tviewStyle{}).drawTviewScreen(recs, refSlab, leftPos0, mcol, em, hideInserts)
+}
 
-	// Build per-column read lists. Upstream's region iterator returns every
-	// read overlapping [leftPos0, leftPos0+mcol) and pushes it through the
-	// pileup IN FULL, so the level-assignment walk runs over each read's
-	// entire span — from the earliest read start (which may sit BEFORE the
-	// display window) to the latest read end (which may sit AFTER it). The
-	// out-of-window columns are never drawn (tv_pl_func's `pos < left_pos`
-	// and `ccol > mcol` guards) but they shape is_head/is_tail and thus the
-	// levels of the reads that ARE visible. We therefore build columns over
-	// the full [minStart0, maxEnd0) span, assign levels over all of them, and
-	// draw only the columns inside [leftPos0, leftPos0+mcol).
-	buildBeg0 := leftPos0
-	buildEnd0 := leftPos0 + mcol
-	for _, rec := range recs {
-		if s0 := int(rec.Pos) - 1; s0 < buildBeg0 {
-			buildBeg0 = s0
-		}
-		if e0 := int(rec.EndPosition()); e0 > buildEnd0 {
-			buildEnd0 = e0
-		}
-	}
-	columns := buildTviewColumns(recs, buildBeg0, buildEnd0)
+func (style tviewStyle) drawTviewScreen(recs []*sam.Record, refSlab []byte, leftPos0, mcol int, em *errmod.Errmod, hideInserts bool) *tvScreen {
+	s := &tvScreen{mcol: mcol}
+	sampler := newDrand48()
+
+	columns := buildTviewColumns(recs, leftPos0, mcol, hideInserts)
 
 	// Assign row levels with the greedy free-slot pool (bam_lpileup.c).
 	assignTviewLevels(columns)
@@ -549,8 +535,8 @@ func drawTviewScreen(recs []*sam.Record, refSlab []byte, leftPos0, mcol int, em 
 
 	for _, col := range columns {
 		pos0 := col.pos0
-		if pos0 < leftPos0 || ccol > mcol {
-			continue
+		if ccol >= mcol {
+			break
 		}
 		// Fill the gap of uncovered columns up to this position (the
 		// `for cp = last_pos+1; cp < pos` loop in tv_pl_func).
@@ -568,23 +554,18 @@ func drawTviewScreen(recs []*sam.Record, refSlab []byte, leftPos0, mcol int, em 
 		// (leftmost) column position, before the j-loop advances ccol
 		// (tv_pl_func writes the consensus to row 2 at tv->ccol prior to the
 		// insertion loop).
-		consChar, consAttr := tviewConsensusCall(col.reads, recs, rb, em)
+		consChar, consAttr := tviewConsensusCall(col.reads, recs, rb, em, sampler)
 		s.attr = consAttr
 		s.mvaddch(2, ccol, consChar)
 		s.attr = 0
 
-		// Maximum insertion length across the column's reads (unless -i).
 		maxIns := 0
-		if !hideInserts {
-			for _, r := range col.reads {
-				if len(r.insAfter) > maxIns {
-					maxIns = len(r.insAfter)
-				}
-			}
+		for _, r := range col.reads {
+			maxIns = max(maxIns, len(r.insAfter))
 		}
 
 		// Core loop: j==0 is the base column; j>0 are inserted sub-columns.
-		for j := 0; j <= maxIns; j++ {
+		for j := 0; j <= maxIns && ccol < mcol; j++ {
 			for _, r := range col.reads {
 				row := tvMinAlnRow + r.level
 				if row <= tvMinAlnRow {
@@ -600,7 +581,7 @@ func drawTviewScreen(recs []*sam.Record, refSlab []byte, leftPos0, mcol int, em 
 						if r.qpos >= 0 && r.qpos < len(rec.Seq) {
 							base = rec.Seq[r.qpos]
 						}
-						if upper(base) == upper(rb) {
+						if !style.showBases && upper(base) == upper(rb) {
 							if isRev {
 								c = ','
 							} else {
@@ -609,7 +590,7 @@ func drawTviewScreen(recs []*sam.Record, refSlab []byte, leftPos0, mcol int, em 
 						} else {
 							c = base
 						}
-					case r.isRefSkip:
+					case r.isRefSkip && !style.noSkip:
 						if isRev {
 							c = '<'
 						} else {
@@ -629,19 +610,50 @@ func drawTviewScreen(recs []*sam.Record, refSlab []byte, leftPos0, mcol int, em 
 						c = r.insAfter[j-1]
 					}
 				}
-				// Attribute: underline for anomalous-pair / secondary reads,
-				// colour by MAPQ (the upstream default TV_COLOR_MAPQ). The
-				// colour uses the base column's MAPQ for every sub-column.
+				if c != '*' && c != '<' && c != '>' {
+					var colorBase byte
+					if style.colorSpace {
+						colorBase = tviewColorBase(rec, r.qpos+j, !style.showBases)
+					}
+					if colorBase != 0 {
+						c = colorBase
+					} else if style.showName {
+						c = ' '
+						if q := r.qpos + j; q >= 0 && q < len(rec.QName) && rec.QName[q] >= 32 && rec.QName[q] <= 126 {
+							c = rec.QName[q]
+						}
+					}
+				}
+				// Upstream colours insertion columns using the anchor base.
 				var attr uint32
 				if (rec.Flag&sam.FlagPaired != 0 && rec.Flag&sam.FlagProperPair == 0) ||
 					rec.Flag&sam.FlagSecondary != 0 {
 					attr |= 1 << tvUnderlineFlag
 				}
-				x := int(rec.MapQ)/10 + 1
-				if x > 4 {
-					x = 4
+				pair := min(int(rec.MapQ)/10+1, 4)
+				switch style.color {
+				case tvColorBaseQ, tvColorQuality:
+					pair = 4
+					if r.qpos >= 0 && r.qpos < len(rec.Qual) {
+						pair = min(int(rec.Qual[r.qpos])/10+1, 4)
+					}
+					if style.color == tvColorQuality {
+						if cq, i := tviewColorTag(rec, "CQ", r.qpos); i >= 0 && cq[i] != 0 {
+							pair = min(int(cq[i])/10+1, 4)
+						}
+					}
+				case tvColorNucl, tvColorSpace:
+					pair = 4
+					if r.qpos >= 0 && r.qpos < len(rec.Seq) {
+						pair = 5 + seqNt16IntForTview[asciiToNt16(rec.Seq[r.qpos])]
+					}
+					if style.color == tvColorSpace {
+						if cs, i := tviewColorTag(rec, "CS", r.qpos); i >= 0 && cs[i] >= '0' && cs[i] <= '4' {
+							pair = 5 + int(cs[i]-'0')
+						}
+					}
 				}
-				attr |= 1 << uint(x)
+				attr |= 1 << uint(pair)
 				s.attr = attr
 				if isRev {
 					s.mvaddch(row, ccol, lower(c))
@@ -678,130 +690,99 @@ func drawTviewScreen(recs []*sam.Record, refSlab []byte, leftPos0, mcol int, em 
 	return s
 }
 
-// buildTviewColumns produces the per-column read lists for the window,
-// reproducing htslib's pileup: a read occupies every reference position from
-// its start through its last reference-consuming op (D and N gaps included),
-// with is_head/is_tail at the first/last such positions and is_del/is_refskip
-// flagged on gap columns. Columns are returned in ascending position order;
-// only columns with at least one read are present.
-func buildTviewColumns(recs []*sam.Record, beg0, end0 int) []tviewColumn {
-	byPos := map[int][]tvColumnRead{}
+// buildTviewColumns expands only the visible part of each alignment, keeping
+// the cost of long skips proportional to the display width. Head and tail
+// flags still identify the original endpoints of each alignment.
+func buildTviewColumns(recs []*sam.Record, left, width int, hideInserts bool) []tviewColumn {
+	cols := make([]tviewColumn, width)
+	right := left + width
 	for idx, rec := range recs {
-		appendTviewReadColumns(rec, idx, beg0, end0, byPos)
-	}
-	if len(byPos) == 0 {
-		return nil
-	}
-	positions := make([]int, 0, len(byPos))
-	for p := range byPos {
-		positions = append(positions, p)
-	}
-	sort.Ints(positions)
-	cols := make([]tviewColumn, 0, len(positions))
-	for _, p := range positions {
-		reads := byPos[p]
-		// Within a column, preserve coordinate (then input) order so the
-		// level-assignment pass sees reads in the same order htslib does.
-		sort.SliceStable(reads, func(i, j int) bool {
-			ri, rj := recs[reads[i].recIdx], recs[reads[j].recIdx]
-			if ri.Pos != rj.Pos {
-				return ri.Pos < rj.Pos
+		start := int(rec.Pos) - 1
+		end := int(rec.EndPosition())
+		refPos, queryPos := start, 0
+		for i, op := range rec.Cigar {
+			if refPos >= right {
+				break
 			}
-			return reads[i].recIdx < reads[j].recIdx
-		})
-		cols = append(cols, tviewColumn{pos0: p, reads: reads})
+			n := int(op.Length())
+			switch op.Op() {
+			case sam.CigarInsertion, sam.CigarSoftClip:
+				queryPos += n
+				continue
+			case sam.CigarMatch, sam.CigarEqual, sam.CigarMismatch, sam.CigarDeletion, sam.CigarSkipped:
+				// Reference-consuming operation.
+			default:
+				continue
+			}
+
+			gap := op.Op() == sam.CigarDeletion || op.Op() == sam.CigarSkipped
+			nextQuery := queryPos
+			if !gap {
+				nextQuery += n
+			}
+			for pos := max(refPos, left); pos < min(refPos+n, right); pos++ {
+				r := tvColumnRead{
+					recIdx:    idx,
+					qpos:      queryPos,
+					isDel:     op.Op() == sam.CigarDeletion,
+					isRefSkip: op.Op() == sam.CigarSkipped,
+					isHead:    pos == start,
+					isTail:    pos == end-1,
+				}
+				if !gap {
+					r.qpos += pos - refPos
+				}
+				if !hideInserts && pos == refPos+n-1 {
+					r.insAfter = tviewInsertion(rec.Cigar[i+1:], rec.Seq, nextQuery, right-pos-1)
+				}
+				col := &cols[pos-left]
+				col.pos0 = pos
+				col.reads = append(col.reads, r)
+			}
+			queryPos = nextQuery
+			refPos += n
+		}
 	}
-	return cols
+	// The level pool ages once per covered reference position.
+	covered := cols[:0]
+	for _, col := range cols {
+		if len(col.reads) > 0 {
+			covered = append(covered, col)
+		}
+	}
+	return covered
 }
 
-// appendTviewReadColumns walks rec's CIGAR and appends a tvColumnRead to
-// byPos[pos0] for every reference position the read covers within
-// [beg0, end0). is_head / is_tail are set on the read's first / last covered
-// reference position.
-func appendTviewReadColumns(rec *sam.Record, recIdx, beg0, end0 int, byPos map[int][]tvColumnRead) {
-	refPos := int(rec.Pos) - 1
-	queryPos := 0
-
-	// First pass: collect every covered (pos0, qpos, isDel, isRefSkip) so we
-	// know the read's overall first/last reference position for head/tail.
-	// An insertion (I op) attaches its bases to the preceding covered base as
-	// insAfter, reproducing bam_plp_insertion (which reports the insertion
-	// that follows the current pileup base).
-	type cov struct {
-		pos0      int
-		qpos      int
-		isDel     bool
-		isRefSkip bool
-		insAfter  string
-	}
-	var covs []cov
-	for _, op := range rec.Cigar {
-		l := int(op.Length())
-		switch op.Op() {
-		case sam.CigarMatch, sam.CigarEqual, sam.CigarMismatch:
-			for k := 0; k < l; k++ {
-				covs = append(covs, cov{pos0: refPos + k, qpos: queryPos + k})
+// tviewInsertion mirrors bam_plp_insertion. A run of I and P operations
+// produces columns only when it includes an insertion. Pads consume space
+// without advancing the query. Missing sequence is displayed as N.
+func tviewInsertion(ops sam.Cigar, seq string, qpos, limit int) string {
+	var bases []byte
+	hasInsert := false
+	for _, op := range ops {
+		if op.Op() != sam.CigarInsertion && op.Op() != sam.CigarPadding {
+			break
+		}
+		if op.Op() == sam.CigarInsertion {
+			hasInsert = true
+		}
+		n := min(int(op.Length()), limit-len(bases))
+		for j := 0; j < n; j++ {
+			c := byte('*')
+			if op.Op() == sam.CigarInsertion {
+				c = 'N'
+				if qpos < len(seq) {
+					c = seq[qpos]
+				}
+				qpos++
 			}
-			refPos += l
-			queryPos += l
-		case sam.CigarDeletion:
-			for k := 0; k < l; k++ {
-				covs = append(covs, cov{pos0: refPos + k, qpos: queryPos, isDel: true})
-			}
-			refPos += l
-		case sam.CigarSkipped:
-			for k := 0; k < l; k++ {
-				covs = append(covs, cov{pos0: refPos + k, qpos: queryPos, isRefSkip: true})
-			}
-			refPos += l
-		case sam.CigarInsertion:
-			// Attach the inserted bases to the preceding covered base.
-			if len(covs) > 0 && queryPos+l <= len(rec.Seq) {
-				covs[len(covs)-1].insAfter = rec.Seq[queryPos : queryPos+l]
-			}
-			queryPos += l
-		case sam.CigarSoftClip:
-			queryPos += l
-		case sam.CigarHardClip, sam.CigarPadding:
-			// Consume neither reference nor (for our accounting) query.
+			bases = append(bases, c)
 		}
 	}
-	if len(covs) == 0 {
-		return
+	if !hasInsert {
+		return ""
 	}
-	// is_head / is_tail are computed over the WINDOW-CLIPPED covered
-	// positions, not the read's full span: upstream resets the pileup buffer
-	// at left_pos and starts the region iterator there, so a read overlapping
-	// the left edge gets is_head at the first column inside the window (and
-	// is_tail at the last column inside it). This matches sam_itr_queryi +
-	// bam_lplbuf_reset in base_draw_aln.
-	firstIn, lastIn := -1, -1
-	for i, c := range covs {
-		if c.pos0 < beg0 || c.pos0 >= end0 {
-			continue
-		}
-		if firstIn == -1 {
-			firstIn = i
-		}
-		lastIn = i
-	}
-	if firstIn == -1 {
-		return
-	}
-	for i, c := range covs {
-		if c.pos0 < beg0 || c.pos0 >= end0 {
-			continue
-		}
-		byPos[c.pos0] = append(byPos[c.pos0], tvColumnRead{
-			recIdx:    recIdx,
-			qpos:      c.qpos,
-			isDel:     c.isDel,
-			isRefSkip: c.isRefSkip,
-			isHead:    i == firstIn,
-			isTail:    i == lastIn,
-			insAfter:  c.insAfter,
-		})
-	}
+	return string(bases)
 }
 
 // freenode mirrors bam_lpileup.c's freenode_t: a node in the singly-linked
@@ -877,7 +858,12 @@ func assignTviewLevels(columns []tviewColumn) {
 		colMax := 0
 		for ri := range col.reads {
 			r := &col.reads[ri]
-			if r.isHead {
+			if ci == 0 && !r.isHead {
+				// These reads all overlap the first column, so no rows
+				// could have been freed before it. Seed them in input order.
+				maxLevel++
+				r.level = maxLevel
+			} else if r.isHead {
 				var lvl int
 				if head.next != nil && head.cnt == 0 {
 					// Reuse the head's level and free the node.
@@ -890,14 +876,18 @@ func assignTviewLevels(columns []tviewColumn) {
 					lvl = maxLevel
 				}
 				r.level = lvl
-				levelOf[r.recIdx] = lvl
 			} else {
 				r.level = levelOf[r.recIdx]
+			}
+			if (ci == 0 || r.isHead) && !r.isTail {
+				levelOf[r.recIdx] = r.level
 			}
 			if r.level > colMax {
 				colMax = r.level
 			}
-			if r.isTail {
+			// bam_lpileup only releases a continuing read's row. A
+			// one-base alignment is handled solely as a head.
+			if r.isTail && !r.isHead {
 				// Park this level on the current sentinel; allocate a new
 				// sentinel. The parked node keeps the sentinel's cnt.
 				tail.level = r.level
@@ -942,7 +932,7 @@ func assignTviewLevels(columns []tviewColumn) {
 // attribute for one column, porting bam_tview.c::tv_pl_func's consensus block
 // (the bcf_call_glfgen + errmod genotype-likelihood call). reads are the
 // column's per-read occurrences; rb is the reference base (ASCII).
-func tviewConsensusCall(reads []tvColumnRead, recs []*sam.Record, rb byte, em *errmod.Errmod) (byte, uint32) {
+func tviewConsensusCall(reads []tvColumnRead, recs []*sam.Record, rb byte, em *errmod.Errmod, sampler *drand48) (byte, uint32) {
 	refNt16 := asciiToNt16(rb)
 
 	// Build the packed base array glfgen feeds to errmod and the qsum[4]
@@ -962,7 +952,10 @@ func tviewConsensusCall(reads []tvColumnRead, recs []*sam.Record, rb byte, em *e
 			mapQ = 20 // DEF_MAPQ
 		}
 		q := 0
-		if r.qpos >= 0 && r.qpos < len(rec.Qual) {
+		if r.qpos < len(rec.Seq) && len(rec.Qual) == 0 {
+			// A SAM QUAL of * corresponds to 0xff at every BAM base.
+			q = 255
+		} else if r.qpos >= 0 && r.qpos < len(rec.Qual) {
 			q = int(rec.Qual[r.qpos])
 		}
 		if q < tvMinBaseQ {
@@ -985,7 +978,7 @@ func tviewConsensusCall(reads []tvColumnRead, recs []*sam.Record, rb byte, em *e
 		var b int
 		if r.qpos >= 0 && r.qpos < len(rec.Seq) {
 			code := asciiToNt16(rec.Seq[r.qpos])
-			if code == 0 {
+			if rec.Seq[r.qpos] == '=' {
 				code = refNt16
 			}
 			b = seqNt16IntForTview[code&0xf]
@@ -1004,6 +997,15 @@ func tviewConsensusCall(reads []tvColumnRead, recs []*sam.Record, rb byte, em *e
 
 	// errmod computes the 5x5 phred-scaled genotype-likelihood matrix p.
 	p := make([]float32, 25)
+	// htslib keeps quality sums for the full column but shuffles the
+	// likelihood observations before applying its 255-base table limit.
+	if len(bases) > errmod.MaxObs {
+		for i := len(bases); i > 1; i-- {
+			j := int(sampler.Float64() * float64(i))
+			bases[j], bases[i-1] = bases[i-1], bases[j]
+		}
+		bases = bases[:errmod.MaxObs]
+	}
 	em.Cal(bases, 5, p)
 
 	// Pick the call exactly as tv_pl_func: sort qsum descending, score the

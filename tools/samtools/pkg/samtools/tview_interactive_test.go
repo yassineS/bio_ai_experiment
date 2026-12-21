@@ -3,6 +3,7 @@ package samtools
 import (
 	"bytes"
 	"io"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -24,8 +25,8 @@ func TestDecodeKey(t *testing.T) {
 		{"goto slash", []byte{'/'}, tvActGoto},
 		{"h left", []byte{'h'}, tvActLeft},
 		{"l right", []byte{'l'}, tvActRight},
-		{"j row down", []byte{'j'}, tvActRowDown},
-		{"k row up", []byte{'k'}, tvActRowUp},
+		{"j row up", []byte{'j'}, tvActRowUp},
+		{"k row down", []byte{'k'}, tvActRowDown},
 		{"H small left", []byte{'H'}, tvActSmallLeft},
 		{"L small right", []byte{'L'}, tvActSmallRight},
 		{"space page right", []byte{' '}, tvActPageRight},
@@ -39,7 +40,7 @@ func TestDecodeKey(t *testing.T) {
 		{"m color mapq", []byte{'m'}, tvActColorMapQ},
 		{"b color baseq", []byte{'b'}, tvActColorBaseQ},
 		{"n color nucl", []byte{'n'}, tvActColorNucl},
-		{"N color none", []byte{'N'}, tvActColorNone},
+		{"N nucleotide display", []byte{'N'}, tvActBases},
 		{"unknown key", []byte{'Z'}, tvActNone},
 		{"empty", nil, tvActNone},
 		// Escape sequences (CSI form).
@@ -157,7 +158,7 @@ func TestApplyAction(t *testing.T) {
 			tvActColorMapQ:  tvColorMapQ,
 			tvActColorBaseQ: tvColorBaseQ,
 			tvActColorNucl:  tvColorNucl,
-			tvActColorNone:  tvColorNone,
+			tvActColorSpace: tvColorSpace, tvActColorQuality: tvColorQuality,
 		} {
 			if got := applyAction(base, act); got.ColorMode != want {
 				t.Errorf("color action %d: ColorMode = %v, want %v", act, got.ColorMode, want)
@@ -319,7 +320,7 @@ func TestRenderTviewFrameParity(t *testing.T) {
 	bin := upstreamSamtoolsBinary(t)
 	bamPath, refPath := buildTviewFixture(t, bin, tviewParitySAM, tviewParityRef)
 
-	st := tvViewState{Chrom: "chr1", LeftPos0: 0, Width: 40, Height: 100, ColorMode: tvColorMapQ}
+	st := tvViewState{Chrom: "chr1", LeftPos0: 0, Width: 40, Height: 100, IsDot: true, ColorMode: tvColorMapQ}
 	opts := TviewOptions{Input: bamPath, Reference: refPath}
 	frame, err := renderTviewFrame(st, opts)
 	if err != nil {
@@ -333,7 +334,7 @@ func TestRenderTviewFrameParity(t *testing.T) {
 	if nl < 0 {
 		t.Fatalf("frame had no status line")
 	}
-	grid := strings.ReplaceAll(body[nl+1:], "\r\n", "\n")
+	grid := strings.ReplaceAll(regexp.MustCompile(`\x1b\[[0-9;]*m`).ReplaceAllString(body[nl+1:], ""), "\r\n", "\n")
 
 	var want bytes.Buffer
 	if err := Tview(TviewOptions{Input: bamPath, Reference: refPath, Position: "chr1:1", Width: 40, Mode: TviewText}, &want); err != nil {
@@ -341,5 +342,54 @@ func TestRenderTviewFrameParity(t *testing.T) {
 	}
 	if grid != want.String() {
 		t.Errorf("interactive frame grid != -d T output\n--- frame ---\n%s\n--- want ---\n%s", grid, want.String())
+	}
+}
+
+// TestTviewInteractiveToggles checks the rendered rows after each keypress.
+func TestTviewInteractiveToggles(t *testing.T) {
+	const input = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:120\nreadX\t0\tchr1\t1\t60\t2M1I2M1N2M\t*\t0\t0\tACAGTCG\t!!!!!!!\tCS:Z:A0112113\tCQ:Z:IIIIIII\n"
+	bam, ref := buildTviewFixture(t, upstreamSamtoolsBinary(t), input, tviewParityRef)
+	opts := TviewOptions{Input: bam, Reference: ref}
+	st := tvViewState{Chrom: "chr1", Width: 20, Height: 10, IsDot: true}
+	ansi := regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	for _, tc := range []struct{ key, read, style string }{
+		{"", "..A..>..", "37"},
+		{".", "ACAGT>CG", "37"},
+		{"i", "ACGT>CG", "37"},
+		{"i", "ACAGT>CG", "37"},
+		{"r", "READX>  ", "37"},
+		{"r", "ACAGT>CG", "37"},
+		{"C", "01121>13", "37"},
+		{"N", "ACAGT>CG", "37"},
+		{"s", "ACAGT*CG", "37"},
+		{"b", "ACAGT*CG", "34"},
+		{"n", "ACAGT*CG", "32"},
+		{"c", "ACAGT*CG", "32"},
+		{"z", "ACAGT*CG", "37"},
+		{"m", "ACAGT*CG", "37"},
+		{"v", "ACAGT*CG", "30;47"},
+	} {
+		st = applyAction(st, decodeKey([]byte(tc.key)))
+		frame, err := renderTviewFrame(st, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := strings.Split(string(frame), "\r\n")
+		if len(rows) < 6 {
+			t.Fatalf("missing read row in %q", frame)
+		}
+		row := rows[4]
+		if !strings.HasPrefix(ansi.ReplaceAllString(row, ""), tc.read) || !strings.HasPrefix(row, "\x1b[0;"+tc.style+"m") {
+			t.Errorf("key %q, row %q, want %q with ANSI %s", tc.key, row, tc.read, tc.style)
+		}
+	}
+	for _, key := range []byte("KkJj") {
+		st = applyAction(st, decodeKey([]byte{key}))
+		if key == 'K' && st.RowShift != 20 {
+			t.Fatalf("K moved to %d", st.RowShift)
+		}
+	}
+	if st.RowShift != 0 {
+		t.Fatalf("row shift %d", st.RowShift)
 	}
 }

@@ -1848,3 +1848,13 @@ first 24 bytes of an existing CRAM file, even on stdin. The port identifies
 the truncated CRAM file definition and exits with status 1. It also rejects
 output paths that would truncate the input, including hard links. Both
 checks are in `tools/samtools/cmd/samtools/cram_size_parity_test.go`.
+
+## samtools tview opens the index as the alignment with -X
+
+In 1.25, `bam_tview.c` changes `ref_index` to the index argument and
+passes that path as the alignment to the display backend. A valid
+`tview -d T -X reads.bam reads.bam.bai` fails while opening the BAI as
+an alignment. The port opens the two files separately. The matrix compares
+BAI, CSI and CRAI against the oracle's `alignment##idx##index` syntax.
+`TestTviewCustomIndexUpstream` also moves a BAI out of the lookup path
+and verifies that the display still matches the original upstream window.

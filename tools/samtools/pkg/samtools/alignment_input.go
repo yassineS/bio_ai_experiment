@@ -33,24 +33,11 @@ func (o AlignmentInput) open(input, reference string, threads int) (reader alnio
 			return nil, err
 		}
 	}
-	if cr, ok := rd.(interface {
-		SetRequiredFields(int) error
-		SetIgnoreMD5(bool)
-		DisableMDNM()
-	}); ok {
-		if o.RequiredFields != nil {
-			if err := cr.SetRequiredFields(*o.RequiredFields); err != nil {
-				return nil, err
-			}
-		}
-		if o.DisableMDNM {
-			cr.DisableMDNM()
-		}
-		if o.IgnoreMD5 {
-			cr.SetIgnoreMD5(true)
+	if cr, ok := rd.(cramInput); ok {
+		if err := o.configure(cr); err != nil {
+			return nil, err
 		}
 	}
-
 	if o.Filter == nil {
 		return rd, nil
 	}
@@ -85,4 +72,25 @@ func (r *filteredAlignmentReader) Read() (*sam.Record, error) {
 			return rec, nil
 		}
 	}
+}
+
+type cramInput interface {
+	SetRequiredFields(int) error
+	SetIgnoreMD5(bool)
+	DisableMDNM()
+}
+
+func (o AlignmentInput) configure(cr cramInput) error {
+	if o.RequiredFields != nil {
+		if err := cr.SetRequiredFields(*o.RequiredFields); err != nil {
+			return err
+		}
+	}
+	if o.DisableMDNM {
+		cr.DisableMDNM()
+	}
+	if o.IgnoreMD5 {
+		cr.SetIgnoreMD5(true)
+	}
+	return nil
 }

@@ -1,12 +1,5 @@
 package samtools
 
-// tview_tty.go holds the OS-independent surface of the interactive `-d C`
-// viewer's terminal layer: the shared error returned when stdin/stdout are not
-// TTYs, and the exported entry point the CLI calls. The actual raw-mode termios
-// / ioctl code is platform-specific (tview_tty_linux.go for Linux; a stub in
-// tview_tty_other.go for every other GOOS), wired in through
-// openInteractiveTerminal.
-
 import (
 	"errors"
 	"os"

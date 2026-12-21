@@ -3153,15 +3153,17 @@ Implementation notes for existing commands follow.
   flags, and the strand/match/mismatch/deletion/refskip characters all
   match. The interactive **`-d C` viewer** (and the bare default on a
   TTY) is a **pure-Go raw-mode loop, no ncurses**
-  (`tview_interactive.go` + `tview_tty_linux.go`): it puts the terminal
-  in cbreak/no-echo via the `TCGETS`/`TCSETS` termios ioctls, sizes the
+  (`tview_interactive.go` + `tview_tty_unix.go`): it puts the terminal
+  in cbreak/no-echo via platform termios ioctls, sizes the
   window via `TIOCGWINSZ`, reuses the same frame renderer, and handles
   the upstream `bam_tview_curses.c` key bindings (arrow/`hjkl` scroll,
-  paging, `0`/Home, `g` goto, `.`/`i`/`r` toggles, `m`/`b`/`n`/`N`
+  paging, `0`/Home, `g` goto, `.`/`i`/`r` toggles, `m`/`b`/`n`/`c`/`z`
   colour modes, `?` help, `q`/Esc quit). The key→action and
-  action→state logic is unit-tested without a TTY; the termios core is
-  the small untestable part. Piped `-d C` exits with a message pointing
-  at `-d T` / `-d H`; non-Linux `-d C` reports it requires Linux.
+  action→state logic is unit-tested without a TTY; the Darwin terminal adapter
+  has a pseudo-terminal regression test. Both Linux and macOS support
+  interactive viewing. Indexed BAM, CRAM and BGZF SAM use window queries.
+  Explicit `-X` index selection is checked against the equivalent upstream
+  `##idx##` input. The 1.25 CLI rejects `--threads` and `--input-fmt`.
 - **`view` flag-tail**: `-X`/`--customized-index` (explicit index-file
   argument after `<in.bam>`) is implemented — the index kind (.bai or
   .csi) is auto-detected from the file's magic. `-L bed` landed as a
@@ -3769,7 +3771,7 @@ Plus:
   upstream feeds them into the pileup.
 - **`tview`** — text (`-d T`) and HTML (`-d H`) modes implemented
   (byte-for-byte parity), plus the interactive `-d C` viewer (pure-Go
-  Linux raw-mode termios, no ncurses; piped/non-Linux `-d C` exits with
+  Linux and macOS raw-mode termios, no ncurses; piped `-d C` exits with
   a clear message).
 
 **`markdup` implemented features** (closed in the per-subcommand
