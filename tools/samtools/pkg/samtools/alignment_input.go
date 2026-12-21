@@ -3,6 +3,7 @@ package samtools
 import (
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/alnio"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
@@ -42,6 +43,29 @@ func (o AlignmentInput) open(input, reference string, threads int) (reader alnio
 		return rd, nil
 	}
 	return &filteredAlignmentReader{Reader: rd, expr: *o.Filter}, nil
+}
+
+// openIndexed streams an indexed query through a bounded pipe. Closing the
+// reader also stops the producer when the consumer exits early.
+func (o AlignmentInput) openIndexed(path, reference, index string, regions []string) (sam.Reader, io.Closer, error) {
+	if path == "-" {
+		return nil, nil, errors.New("indexed query needs a seekable input")
+	}
+	v := ViewOptions{requireIndex: true, Regions: regions, RegionsEnabled: true, MultiRegion: true, NoPG: true, OutputBAM: true, Uncompressed: true, WithHeader: true, Reference: reference, IndexPath: index}
+	v.SkipMDNM = o.DisableMDNM
+	v.IgnoreMD5 = o.IgnoreMD5
+	v.RequiredFields = o.RequiredFields
+	if o.Filter != nil {
+		v.Expression = *o.Filter
+	}
+	pr, pw := io.Pipe()
+	go func() { _, err := ViewFile(path, pw, v, io.Discard); pw.CloseWithError(err) }()
+	r, err := sam.NewBAMReader(pr)
+	if err != nil {
+		pr.Close()
+		return nil, nil, err
+	}
+	return r, pr, nil
 }
 
 type filteredAlignmentReader struct {

@@ -535,28 +535,15 @@ func mergePaths(paths []string, o MergeOptions, write func(*sam.Header, func(sam
 			readers[i] = r
 			continue
 		}
-		// Stream the indexed view through a bounded pipe, so a chromosome-sized
-		// query does not materialise an entire BAM in memory for each input.
-		if p == "-" {
-			return errors.New("indexed merge needs seekable inputs")
+		index := ""
+		if len(o.Indexes) > 0 {
+			index = o.Indexes[i]
 		}
-		v := ViewOptions{requireIndex: true, Regions: regions, RegionsEnabled: true, MultiRegion: true, NoPG: true, OutputBAM: true, Uncompressed: true, WithHeader: true, Reference: o.Output.Reference}
-		v.SkipMDNM = o.Input.DisableMDNM
-		v.IgnoreMD5 = o.Input.IgnoreMD5
-		v.RequiredFields = o.Input.RequiredFields
-		if o.Input.Filter != nil {
-			v.Expression = *o.Input.Filter
-		}
-		if len(o.Indexes) != 0 {
-			v.IndexPath = o.Indexes[i]
-		}
-		pr, pw := io.Pipe()
-		defer pr.Close()
-		go func() { _, e := ViewFile(p, pw, v, io.Discard); pw.CloseWithError(e) }()
-		r, e := sam.NewBAMReader(pr)
+		r, closer, e := o.Input.openIndexed(p, o.Output.Reference, index, regions)
 		if e != nil {
 			return e
 		}
+		defer closer.Close()
 		readers[i] = r
 	}
 	return mergeAlignments(readers, paths, o, write)
