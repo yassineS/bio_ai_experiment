@@ -378,6 +378,8 @@ type WriterOptions struct {
 	// emitted file is byte-identical for any value. 0 (the default) auto-sizes
 	// to the machine's CPU count (capped); 1 forces the synchronous path.
 	EncodeThreads int
+	// NoRef explicitly disables reference lookup and preserves inline MD/NM order.
+	NoRef bool
 	// ReferencePath is the reference FASTA path the file was encoded against
 	// (the -T/--reference argument). When non-empty it is written verbatim as
 	// the UR: tag on every @SQ line that lacks one, mirroring upstream htslib
@@ -425,6 +427,7 @@ func NewRecordWriterOpts(w io.Writer, h *sam.Header, opts WriterOptions) (*Recor
 		header:          h,
 		version:         opts.Version,
 		binning:         opts.Binning,
+		disableM5:       opts.NoRef,
 		refProvider:     resolveReferenceProvider(opts),
 		referencePath:   opts.ReferencePath,
 		encodeThreads:   resolveEncodeThreads(opts.EncodeThreads),
@@ -716,7 +719,7 @@ func (rw *RecordWriter) headerForEncode() *sam.Header {
 	// resolvable and would otherwise get an M5 the other 2579 lack, diverging from
 	// upstream, which leaves them all bare. Pre-existing M5 tags in the input
 	// header are left intact either way (upstream never overwrites them).
-	rw.disableM5 = rw.anyUnresolvableSQ()
+	rw.disableM5 = rw.disableM5 || rw.anyUnresolvableSQ()
 
 	// Compute every absent @SQ M5 up front, in parallel where possible; the
 	// per-contig hash is the writer's dominant header-write cost. augmentSQLine
@@ -1004,6 +1007,9 @@ func (rw *RecordWriter) precomputeContigM5s() map[string]string {
 // the resident Reference map wrapped so the single windowing encode path serves
 // both. Nil when neither is set (reference-free).
 func resolveReferenceProvider(opts WriterOptions) ReferenceProvider {
+	if opts.NoRef {
+		return nil
+	}
 	if opts.ReferenceProvider != nil {
 		return opts.ReferenceProvider
 	}

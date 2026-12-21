@@ -56,6 +56,8 @@ type ViewOptions struct {
 	// When set it takes precedence over OutputBAM. The CRAM the writer
 	// emits is reference-free, so it decodes without an external FASTA.
 	OutputCRAM bool
+	// CRAMNoRef preserves inline MD/NM order for explicit no_ref output.
+	CRAMNoRef bool
 	// WithHeader emits the header alongside records.
 	WithHeader bool
 	// HeaderOnly emits the header and skips all records.
@@ -940,6 +942,7 @@ func openViewWriter(out io.Writer, hdr *sam.Header, opts ViewOptions) (sam.Write
 			ReferenceProvider: provider,
 			ReferencePath:     opts.Reference,
 			EncodeThreads:     opts.Threads,
+			NoRef:             opts.CRAMNoRef,
 		})
 		if refRA != nil {
 			w = &cramRefWriter{Writer: cw, refRA: refRA}

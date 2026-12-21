@@ -42,6 +42,8 @@ type CRAMWriteOptions struct {
 	// wall-time against the peak memory of in-flight containers. 0 auto-sizes
 	// to the CPU count (capped); 1 forces the synchronous path.
 	EncodeThreads int
+	// NoRef requests explicit reference-free encoding with inline MD/NM tags.
+	NoRef bool
 	// ReferencePath is the -T/--reference FASTA path. When non-empty it is
 	// written verbatim as the @SQ UR: tag on every @SQ line that lacks one,
 	// matching upstream samtools. It is independent of Reference (which carries
@@ -130,6 +132,7 @@ func (cw *cramWriter) WriteHeader(h *sam.Header) error {
 		ReferenceProvider: cw.opts.ReferenceProvider,
 		ReferencePath:     cw.opts.ReferencePath,
 		EncodeThreads:     cw.opts.EncodeThreads,
+		NoRef:             cw.opts.NoRef,
 	})
 	if err != nil {
 		cw.err = err

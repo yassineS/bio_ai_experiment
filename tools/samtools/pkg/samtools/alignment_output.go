@@ -96,6 +96,7 @@ func (o AlignmentOutput) write(h *sam.Header, emit func(sam.Writer) error) error
 // validate and open all of them before emitting a header.
 type alignmentDestination struct {
 	compressedSAM     bool
+	noRef             bool
 	dst               io.Writer
 	format, reference string
 	level, threads    int
@@ -122,6 +123,7 @@ func (o AlignmentOutput) withDestination(use func(alignmentDestination) error) (
 		return fmt.Errorf("unknown alignment format %q", format)
 	}
 	level := -1
+	noRef := false
 	if format == "bam" && o.BAMLevel != nil {
 		level = *o.BAMLevel
 	}
@@ -150,9 +152,7 @@ func (o AlignmentOutput) withDestination(use func(alignmentDestination) error) (
 		case "reference":
 			o.Reference = v
 		case "no_ref":
-			if v != "0" {
-				o.Reference = ""
-			}
+			noRef = v != "0"
 		default:
 			return fmt.Errorf("unsupported output option %q", s)
 		}
@@ -179,7 +179,10 @@ func (o AlignmentOutput) withDestination(use func(alignmentDestination) error) (
 		defer func() { err = errors.Join(err, z.Close()) }()
 		dst = z
 	}
-	return use(alignmentDestination{compressedSAM: compressSAM && format == "sam", dst: dst, format: format, level: level, threads: o.Threads, reference: o.Reference})
+	if noRef {
+		o.Reference = ""
+	}
+	return use(alignmentDestination{noRef: noRef, compressedSAM: compressSAM && format == "sam", dst: dst, format: format, level: level, threads: o.Threads, reference: o.Reference})
 }
 
 func (d alignmentDestination) write(h *sam.Header, emit func(sam.Writer) error) error {
@@ -194,7 +197,7 @@ func (d alignmentDestination) write(h *sam.Header, emit func(sam.Writer) error) 
 		w = bw
 		err = w.WriteHeader(h)
 	} else {
-		w, err = openViewWriter(d.dst, h, ViewOptions{WithHeader: true, OutputCRAM: d.format == "cram", Threads: d.threads, Reference: d.reference})
+		w, err = openViewWriter(d.dst, h, ViewOptions{WithHeader: true, OutputCRAM: d.format == "cram", CRAMNoRef: d.noRef, Threads: d.threads, Reference: d.reference})
 	}
 	if err != nil {
 		if w != nil {
