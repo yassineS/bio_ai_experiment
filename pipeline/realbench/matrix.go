@@ -116,6 +116,8 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_coverage_filtered", "coverage filtered depth", NeedBAM, "coverage", "-H", "-q30", "-Q20", "-l100", "--rf", "PAIRED", "--ff", "UNMAP,SECONDARY,QCFAIL,DUP", "-d200", "--min-depth", "2", phBAM),
 		stdout(t, "samtools_coverage_mixed", "coverage mixed depth plot", NeedBAM|NeedCRAM|NeedRef, "coverage", "--reference", phRef, "-D", "-A", "-w60", phBAM, phCRAM),
 		stdout(t, "samtools_mpileup", "mpileup -f", NeedBAM|NeedRef, "mpileup", "-f", phRef, phBAM),
+		stdout(t, "samtools_mpileup_filtered", "mpileup filtered read names", NeedBAM|NeedVCF, "mpileup", "-B", "-A", "-x", "-q20", "-Q15", "--ff", "2304", "--rf", "1", "-s", "-O", "--output-QNAME", "-r", phVCFRegion, phBAM),
+		stdout(t, "samtools_mpileup_mixed", "mpileup BAM and CRAM tags", NeedBAM|NeedCRAM|NeedRef|NeedVCF, "mpileup", "-f", phRef, "-r", phVCFRegion, "-aa", "-d100", "--output-extra", "FLAG,NM", phBAM, phCRAM),
 		stdout(t, "samtools_fastq_threaded", "fastq -@ 4 -n", NeedNameSortBAM, "fastq", "-@", "4", "-n", phNameBAM),
 		stdout(t, "samtools_fastq", "fastq", NeedBAM, "fastq", phBAM),
 		stdout(t, "samtools_fastq_filtered", "fastq clipped paired reads", NeedNameSortBAM, "fastq", "-@2", "-N", "-O", "--no-sc", "-T", "NM,MD", "--rf", "192", "-F", "2304", "-G", "12", phNameBAM),

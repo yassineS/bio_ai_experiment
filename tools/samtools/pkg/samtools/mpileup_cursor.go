@@ -370,9 +370,6 @@ func (c *mpileupCursor) emitColumn(pos0 int) error {
 	c.retireRingThrough(pos0)
 
 	d := liveDepth(evs, c.opts.MinBaseQ)
-	if c.opts.MaxDepth > 0 && d > c.opts.MaxDepth {
-		d = c.opts.MaxDepth
-	}
 	spanned := hasSpanEvent(evs)
 
 	pos1 := pos0 + 1
@@ -380,12 +377,7 @@ func (c *mpileupCursor) emitColumn(pos0 int) error {
 		return nil
 	}
 	if d == 0 && !spanned {
-		// The streaming path never serves -a/-aa (runMpileup excludes those), so
-		// the only reason to print an empty position is an explicit positions
-		// file; otherwise skip it exactly as the buffered walk does.
-		if c.posFilter == nil {
-			return nil
-		}
+		return nil
 	}
 
 	ref := byte('N')
@@ -435,6 +427,7 @@ func (c *mpileupCursor) emitColumn(pos0 int) error {
 			writeReadBPColumn(bw, evs, c.opts)
 		}
 	}
+	c.opts.writeExtra(bw, evs, c.opts.MinBaseQ)
 	bw.WriteByte('\n')
 	return nil
 }

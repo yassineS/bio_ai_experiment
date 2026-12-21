@@ -108,6 +108,7 @@ type pileupEvent struct {
 	// emits). The buffered walk and the consensus caller leave qrec nil, so they
 	// read the frozen qual and stay byte-identical. Only the cursor populates it.
 	qrec *sam.Record
+	mods map[int]string
 	// qpos is the query-sequence index whose quality this event borrows when
 	// qrec is non-nil (the base used by htslib's bam_get_qual(p->b)[p->qpos]).
 	qpos int32
@@ -285,9 +286,6 @@ func emitMpileupWindow(bw *bufio.Writer, chrom string, beg0, end0, refLen int,
 		spanned := false
 		for i := 0; i < nIn; i++ {
 			d := liveDepth(events[i][col], opts.MinBaseQ)
-			if opts.MaxDepth > 0 && d > opts.MaxDepth {
-				d = opts.MaxDepth
-			}
 			depths[i] = d
 			if d > 0 {
 				any = true
@@ -325,9 +323,6 @@ func emitMpileupWindow(bw *bufio.Writer, chrom string, beg0, end0, refLen int,
 				// are excluded from chromsToWalk, so reaching this branch
 				// already implies the contig is read-bearing; emit the row.
 				// emit zero-depth row
-			case posFilter != nil:
-				// In positions-file mode, emit zero-depth rows so the
-				// caller can see "no coverage here", matching upstream.
 			default:
 				continue
 			}
@@ -377,6 +372,7 @@ func emitMpileupWindow(bw *bufio.Writer, chrom string, beg0, end0, refLen int,
 					writeReadBPColumn(bw, events[i][col], opts)
 				}
 			}
+			opts.writeExtra(bw, events[i][col], opts.MinBaseQ)
 		}
 		bw.WriteByte('\n')
 	}
@@ -389,7 +385,7 @@ func emitMpileupWindow(bw *bufio.Writer, chrom string, beg0, end0, refLen int,
 // htslib's emit-time bam_get_qual(p->b)[p->qpos]); otherwise the frozen qual is
 // used, so the buffered and consensus callers are byte-unchanged.
 func (e *pileupEvent) effectiveQual() byte {
-	if e.qrec != nil {
+	if e.qrec != nil && e.qpos >= 0 {
 		if int(e.qpos) >= 0 && int(e.qpos) < len(e.qrec.Qual) {
 			return e.qrec.Qual[e.qpos]
 		}
@@ -458,7 +454,7 @@ func writeBasesColumn(bw *bufio.Writer, evs []pileupEvent, ref byte, opts Mpileu
 		if opts.MinBaseQ > 0 && e.effectiveQual() < opts.MinBaseQ {
 			continue
 		}
-		if e.readStart {
+		if e.readStart && !opts.NoEnds {
 			bw.WriteByte('^')
 			// `^` is followed by a single char encoding MAPQ as
 			// `mapq + 33`. Clamp to printable range to stay within
@@ -490,8 +486,11 @@ func writeBasesColumn(bw *bufio.Writer, evs []pileupEvent, ref byte, opts Mpileu
 				}
 			}
 		case pileupEventDel:
-			// D ops render as '*' regardless of strand.
-			bw.WriteByte('*')
+			if opts.ReverseDel && e.isReverse {
+				bw.WriteByte('#')
+			} else {
+				bw.WriteByte('*')
+			}
 		case pileupEventRefSkip:
 			// N ops render as '>' (forward) / '<' (reverse), matching
 			// upstream `bam_plcmd.c::pileup_seq` for refskip placeholders.
@@ -501,30 +500,44 @@ func writeBasesColumn(bw *bufio.Writer, evs []pileupEvent, ref byte, opts Mpileu
 				bw.WriteByte('>')
 			}
 		}
+		if e.mods != nil && e.kind == pileupEventBase {
+			bw.WriteString(e.mods[int(e.readBP)-1])
+		}
 		// Indel annotations attached AFTER this event.
-		if e.insAfter != "" {
+		if e.insAfter != "" && opts.NoIns < 2 {
 			bw.WriteByte('+')
 			bw.WriteString(strconv.Itoa(len(e.insAfter)))
-			if e.isReverse {
+			if opts.NoIns == 0 && e.mods != nil && !opts.NoInsMods {
+				for j := range len(e.insAfter) {
+					b := upper(e.insAfter[j])
+					if e.isReverse {
+						b = lower(b)
+					}
+					bw.WriteByte(b)
+					bw.WriteString(e.mods[int(e.readBP)+j])
+				}
+			} else if opts.NoIns == 0 && e.isReverse {
 				bw.WriteString(strings.ToLower(e.insAfter))
-			} else {
+			} else if opts.NoIns == 0 {
 				bw.WriteString(strings.ToUpper(e.insAfter))
 			}
 		}
-		if e.delAfter > 0 {
+		if e.delAfter > 0 && opts.NoDel < 2 {
 			bw.WriteByte('-')
 			bw.WriteString(strconv.Itoa(int(e.delAfter)))
-			delSeq := e.delBases
-			if delSeq == "" {
-				delSeq = strings.Repeat("N", int(e.delAfter))
-			}
-			if e.isReverse {
-				bw.WriteString(strings.ToLower(delSeq))
-			} else {
-				bw.WriteString(strings.ToUpper(delSeq))
+			if opts.NoDel == 0 {
+				delSeq := e.delBases
+				if delSeq == "" {
+					delSeq = strings.Repeat("N", int(e.delAfter))
+				}
+				if e.isReverse {
+					bw.WriteString(strings.ToLower(delSeq))
+				} else {
+					bw.WriteString(strings.ToUpper(delSeq))
+				}
 			}
 		}
-		if e.readEnd {
+		if e.readEnd && !opts.NoEnds {
 			bw.WriteByte('$')
 		}
 	}
@@ -551,7 +564,7 @@ func writeQualsColumn(bw *bufio.Writer, evs []pileupEvent, opts MpileupOptions) 
 		if opts.MinBaseQ > 0 && e.effectiveQual() < opts.MinBaseQ {
 			continue
 		}
-		bw.WriteByte(e.effectiveQual() + 33)
+		bw.WriteByte(byte(min(int(e.effectiveQual()), 93) + 33))
 	}
 }
 
@@ -889,6 +902,10 @@ func accumulateRecordEventsLazy(rec *sam.Record, readIdx, beg0, end0 int, evs []
 	// does the same when seeking with a region).
 	firstVisible := -1
 	lastVisible := -1
+	var mods map[int]string
+	if opts.Mods {
+		mods = pileupMods(rec)
+	}
 	for i := range tmp {
 		if tmp[i].col >= 0 {
 			if firstVisible == -1 {
@@ -924,6 +941,9 @@ func accumulateRecordEventsLazy(rec *sam.Record, readIdx, beg0, end0 int, evs []
 			refSkipBoundary: t.refSkipBoundary,
 			delPileupQual:   t.delPileupQual,
 		}
+		if opts.Mods {
+			ev.mods = mods
+		}
 		if lazyQual {
 			// Read this event's quality live from the record at emit time, so
 			// mate-overlap tweaks applied after the event was built (but before
@@ -931,6 +951,9 @@ func accumulateRecordEventsLazy(rec *sam.Record, readIdx, beg0, end0 int, evs []
 			// AFTER its column emits are not. See pileupEvent.qrec.
 			ev.qrec = rec
 			ev.qpos = int32(t.qpos)
+		} else if len(opts.fields) > 0 || opts.Mods {
+			ev.qrec = rec
+			ev.qpos = -1 // Preserve the buffered quality snapshot.
 		}
 		evs[t.col] = append(evs[t.col], ev)
 	}

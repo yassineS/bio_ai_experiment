@@ -1147,7 +1147,17 @@ Options:
   -Q, --min-baseq INT        Min base quality (default 13).
   -d, --max-depth INT        Max reads per position (default 8000).
   -A, --count-orphans        Include reads with unmapped mates / anomalous pairs.
-  -x, --ignore-overlaps      Discard overlapping mate-pair bases.
+  -x, --disable-overlap-removal  Keep overlapping mate-pair bases.
+  -6, --illumina1.3+         Convert legacy quality scores.
+  -C, --adjust-MQ INT        Cap mapping quality using the reference.
+  -G, --exclude-RG FILE      Skip read groups in FILE.
+  -R, --ignore-RG            Count samples by input file.
+  -X, --customized-index     Supply index paths after input paths.
+      --ff, --excl-flags INT Skip reads with any specified flag.
+      --rf, --incl-flags INT Require any specified flag.
+      --reference FASTA      Reference for decoding and pileup.
+      --input-fmt-option OPT Set an input option.
+      --verbosity INT        Set diagnostic level.
   -E, --redo-baq             Recompute BAQ on the fly, ignoring any existing BQ tag.
   -B, --no-BAQ               Disable BAQ (per-Base Alignment Quality) realignment.
   -a, --all-positions        Emit zero-depth positions inside covered regions.
@@ -1155,6 +1165,17 @@ Options:
                              Emit every reference position (-aa). Pass -a twice or this flag.
   -s, --output-mapq          Append MAPQs column.
   -O, --output-BP            Append per-read positions column.
+      --output-BP-5          Report positions in original orientation.
+      --output-QNAME         Append read names.
+      --output-extra LIST    Append SAM fields and auxiliary tags.
+      --output-sep CHAR      Tag separator (default comma).
+      --output-empty CHAR    Missing tag marker (default *).
+  -M, --output-mods          Show modified bases.
+      --no-output-ins-mods   Suppress modifications in insertions.
+      --no-output-ins        Hide inserted bases; repeat to hide length.
+      --no-output-del        Hide deleted bases; repeat to hide length.
+      --no-output-ends       Suppress read start and end markers.
+      --reverse-del          Mark reverse-strand deletions with #.
   -o, --output PATH          Output file (default stdout).
   -u, --uncompressed-bcf     Uncompressed BCF genotype-likelihood output.
   -g, --bcf                  BCF genotype-likelihood output (FORMAT/PL).
@@ -1174,8 +1195,6 @@ Notes:
     the shared bcftools mpileup engine, emitting per-site FORMAT/PL with the
     <*> unseen allele. -f/--fasta-ref is required. Full indel calling is the
     deferred remainder tracked in docs/PARITY_ROADMAP.md#samtools.
-  - -E (--redo-baq) is honoured by the -g/-u path; in the text path it is
-    deferred per docs/PARITY_ROADMAP.md#samtools.
 `
 
 func runMpileup(args []string) int {
@@ -1251,29 +1270,47 @@ func runMpileup(args []string) int {
 	cliflag.BoolVar(fs, &ubcf, "u", "uncompressed-bcf", false, "Uncompressed BCF genotype-likelihood output")
 	cliflag.BoolVar(fs, &bcf, "g", "bcf", false, "BCF genotype-likelihood output")
 	cliflag.IntVar(fs, &threads, "@", "threads", 0, "Threads")
-	// Upstream mpileup (bam_plcmd.c getopt "Af:r:l:q:Q:RC:Bd:b:o:EG:6OsxXaM")
-	// has several short flags this port does not act on. Register them as
-	// accepted stubs so legacy command lines and bundled clusters parse:
-	//   -R        ignore read groups (accepted no-op)
-	//   -6        input quals are Illumina-1.3+ encoded (accepted no-op)
-	//   -M        print base modifications column (accepted no-op)
-	//   -X        expect an explicit index-file argument (accepted no-op)
-	//   -C N      mapping-quality adjustment coefficient (accepted no-op)
-	//   -G FILE   exclude read groups listed in FILE (accepted no-op)
-	var (
-		mpIgnoreRG   bool
-		mpIllumina   bool
-		mpPrintMods  bool
-		mpCustomIdx  bool
-		mpCapQ       int
-		mpExclRGFile string
-	)
-	fs.BoolVar(&mpIgnoreRG, "R", false, "")
-	fs.BoolVar(&mpIllumina, "6", false, "")
-	fs.BoolVar(&mpPrintMods, "M", false, "")
-	fs.BoolVar(&mpCustomIdx, "X", false, "")
-	fs.IntVar(&mpCapQ, "C", 0, "")
-	fs.StringVar(&mpExclRGFile, "G", "", "")
+	var extra samtools.PileupFormat
+	var noIns, noDel countFlag
+	fs.Var(&noIns, "no-output-ins", "Suppress inserted bases, repeat to suppress length")
+	fs.Var(&noDel, "no-output-del", "Suppress deleted bases, repeat to suppress length")
+	fs.BoolVar(&extra.NoEnds, "no-output-ends", false, "Suppress alignment ends")
+	fs.BoolVar(&extra.ReverseDel, "reverse-del", false, "Use # for reverse deletions")
+	fs.BoolVar(&extra.NoInsMods, "no-output-ins-mods", false, "Suppress modifications in insertions")
+	fs.BoolVar(&extra.Mods, "M", false, "Show base modifications")
+	fs.BoolVar(&extra.Illumina, "6", false, "Illumina 1.3 qualities")
+	fs.BoolVar(&extra.CustomIndex, "X", false, "Explicit index paths")
+	fs.BoolVar(&extra.IgnoreRG, "R", false, "Ignore read groups for sample counting")
+	fs.IntVar(&extra.Cap, "C", 0, "Adjust mapping quality")
+	fs.StringVar(&extra.ExcludeFile, "G", "", "Read groups to exclude")
+	fs.StringVar(&extra.Sep, "output-sep", ",", "Tag separator")
+	fs.StringVar(&extra.Empty, "output-empty", "*", "Missing tag marker")
+	var fields []string
+	fs.Func("output-extra", "Read fields and tags", func(s string) error { fields = append(fields, strings.Split(s, ",")...); return nil })
+	names := fs.Bool("output-QNAME", false, "Read names")
+	bp5 := fs.Bool("output-BP-5", false, "Original read positions")
+	mask := func(dst **uint16) func(string) error {
+		return func(s string) error {
+			n, ok := samtools.ParseFlagWord(s)
+			if !ok {
+				return fmt.Errorf("invalid flag mask %q", s)
+			}
+			v := uint16(n)
+			*dst = &v
+			return nil
+		}
+	}
+	fs.Func("ff", "Exclude any matching flag", mask(&extra.Exclude))
+	fs.Func("rf", "Require any matching flag", mask(&extra.Require))
+	var ioOpts samtools.AlignmentOutput
+	flags := reportFlags{verbosity: 3}
+	fs.Func("verbosity", "Diagnostic level", flags.integer(&flags.verbosity, "verbosity"))
+	alignmentInputFlags(fs, &flags, &extra.Input, &ioOpts)
+	fs.StringVar(&ioOpts.Reference, "reference", "", "Decoding reference")
+	for alias, k := range map[string]string{"excl-flags": "ff", "incl-flags": "rf", "min-MQ": "q", "min-BQ": "Q", "redo-BAQ": "E", "adjust-MQ": "C", "ignore-overlaps-removal": "x", "disable-overlap-removal": "x", "output-MQ": "s", "illumina1.3+": "6", "exclude-RG": "G", "ignore-RG": "R", "customized-index": "X", "output-mods": "M"} {
+		v := fs.Lookup(k)
+		fs.Var(v.Value, alias, v.Usage)
+	}
 	fs.BoolVar(&showHelp, "h", false, "")
 	fs.BoolVar(&showHelp, "help", false, "")
 	fs.BoolVar(&showVer, "v", false, "")
@@ -1290,14 +1327,25 @@ func runMpileup(args []string) int {
 		}
 		fmt.Fprintln(os.Stderr, err)
 		fmt.Fprint(os.Stderr, mpileupUsage)
-		return 2
+		return 1
 	}
-	_ = mpIgnoreRG
-	_ = mpIllumina
-	_ = mpPrintMods
-	_ = mpCustomIdx
-	_ = mpCapQ
-	_ = mpExclRGFile
+	extra.NoIns, extra.NoDel = int(noIns), int(noDel)
+	extra.Reference = ioOpts.Reference
+	if threads == 0 {
+		threads = ioOpts.Threads
+	}
+	if *names {
+		fields = append(fields, "QNAME")
+	}
+	if *bp5 {
+		fields = append(fields, "BP-5")
+	}
+	extra.SelectFields(fields)
+	if (noBAQ && redoBAQ) || extra.Sep == "" || extra.Empty == "" {
+		fmt.Fprintln(os.Stderr, "samtools mpileup: incompatible options")
+		return 1
+	}
+	extra.Log = os.Stderr
 	// Resolve the repeatable -a count into the two booleans the engine uses:
 	// one -a → all positions in covered range; two or more (or
 	// --all-positions-all-chroms) → every reference position.
@@ -1365,6 +1413,7 @@ func runMpileup(args []string) int {
 		return 0
 	}
 	opts := samtools.MpileupOptions{
+		PileupFormat:          extra,
 		Inputs:                fs.Args(),
 		FastaRef:              fastaRef,
 		Regions:               []string(regions),

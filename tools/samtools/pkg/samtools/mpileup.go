@@ -31,6 +31,7 @@ const DefaultMpileupMinBaseQ = 13
 // DefaultMpileupMinBaseQ and MaxDepth to DefaultMpileupMaxDepth — the CLI
 // does so automatically.
 type MpileupOptions struct {
+	PileupFormat
 	// Inputs is the list of BAM/SAM paths to pile up. Multi-BAM input emits
 	// parallel `depth/bases/quals` columns per BAM.
 	Inputs []string
@@ -109,6 +110,10 @@ func MpileupFile(opts MpileupOptions, out io.Writer) error {
 	}
 
 	// Open the reference if given.
+	opts.Input.DisableMDNM = true
+	if opts.FastaRef == "" {
+		opts.FastaRef = opts.Reference
+	}
 	var refFA *fasta.RandomAccess
 	if opts.FastaRef != "" {
 		ra, err := fasta.OpenRandomAccess(opts.FastaRef)
@@ -129,43 +134,65 @@ func MpileupFile(opts MpileupOptions, out io.Writer) error {
 		posFilter = pf
 	}
 
-	// Indexed region fast path: a single coordinate-sorted BAM restricted to
-	// -r regions and carrying a .csi/.bai index is read by seeking to the
-	// region's index chunks, so only the region's reads are decoded — matching
-	// upstream's indexed seek instead of linearly scanning a whole-genome BAM
-	// (which churned through every record). openBAMRegionReader returns nil for
-	// anything it cannot seek (no index, CRAM/SAM, unsorted), so the linear path
-	// below is the unchanged fallback. Output is identical: the streaming pileup
-	// still tiles the same region windows.
-	if len(opts.Inputs) == 1 && len(opts.Regions) > 0 && !opts.AllPositions && !opts.AllPositionsAllChroms {
-		rr, rerr := openBAMRegionReader(opts.Inputs[0], opts.Regions)
-		if rerr != nil {
-			return fmt.Errorf("samtools mpileup: %w", rerr)
+	if opts.ExcludeFile != "" {
+		data, err := os.ReadFile(opts.ExcludeFile)
+		if err != nil {
+			return err
 		}
-		if rr != nil {
-			defer rr.Close()
-			return runMpileup([]sam.Reader{rr}, out, opts, refFA, posFilter)
+		opts.excludedRG = map[string]bool{}
+		for _, rg := range strings.Fields(string(data)) {
+			opts.excludedRG[rg] = true
 		}
 	}
-
-	// Linear path: open every input through alnio (BAM/CRAM/SAM) and scan it.
+	var indexes []string
+	if opts.CustomIndex {
+		n := len(opts.Inputs)
+		if n%2 != 0 {
+			return fmt.Errorf("-X requires one index per input")
+		}
+		opts.Inputs, indexes = opts.Inputs[:n/2], opts.Inputs[n/2:]
+	}
+	ref := opts.Reference
+	if ref == "" {
+		ref = opts.FastaRef
+	}
 	readers := make([]sam.Reader, len(opts.Inputs))
-	closers := make([]io.Closer, len(opts.Inputs))
-	for i, path := range opts.Inputs {
-		f, err := openSeekable(path)
-		if err != nil {
-			closeAll(closers)
-			return fmt.Errorf("samtools mpileup: %w", err)
-		}
-		closers[i] = f
-		rd, err := alnio.NewReader(f)
-		if err != nil {
-			closeAll(closers)
-			return fmt.Errorf("samtools mpileup: %s: %w", path, err)
-		}
-		readers[i] = rd
-	}
+	closers := make([]io.Closer, len(readers))
 	defer closeAll(closers)
+	samples := map[string]bool{}
+	for i, path := range opts.Inputs {
+		var err error
+		if len(opts.Regions) > 0 {
+			index := ""
+			if indexes != nil {
+				index = indexes[i]
+			}
+			readers[i], closers[i], err = opts.Input.openIndexed(path, ref, index, opts.Regions)
+		} else {
+			rd, e := opts.Input.open(path, ref, ReadDecodeThreads(opts.Threads))
+			readers[i], closers[i], err = rd, rd, e
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		found := false
+		if !opts.IgnoreRG {
+			for _, rg := range readers[i].Header().ReadGroups {
+				for _, f := range rg.Extra {
+					if f.Tag == "SM" {
+						samples[f.Value] = true
+						found = true
+					}
+				}
+			}
+		}
+		if !found {
+			samples[path] = true
+		}
+	}
+	if opts.Log != nil {
+		fmt.Fprintf(opts.Log, "[mpileup] %d samples in %d input files\n", len(samples), len(readers))
+	}
 
 	return runMpileup(readers, out, opts, refFA, posFilter)
 }
@@ -193,16 +220,17 @@ func Mpileup(inputs []io.Reader, out io.Writer, opts MpileupOptions, refFA *fast
 // at a time emitting pileup rows.
 func runMpileup(readers []sam.Reader, out io.Writer, opts MpileupOptions, refFA *fasta.RandomAccess, posFilter *positionFilter) error {
 	hdr := readers[0].Header()
-	for i := 1; i < len(readers); i++ {
-		// We do NOT require identical @SQ ordering across inputs — upstream
-		// samtools mpileup just uses the first input's header to drive the
-		// loop over references. Records on a chrom missing from input 0's
-		// header are silently skipped, matching upstream.
+	if opts.Exclude == nil {
+		mask := uint16(sam.FlagSecondary | sam.FlagQCFail | sam.FlagDuplicate)
+		opts.Exclude = &mask
 	}
-
-	if opts.MaxDepth <= 0 {
-		opts.MaxDepth = DefaultMpileupMaxDepth
+	for i, rd := range readers {
+		readers[i] = &pileupAdmission{Reader: rd, opts: opts, ref: refFA, hdr: hdr}
 	}
+	if opts.Cap > 10 && refFA != nil {
+		opts.NoBAQ = true
+	}
+	opts.admitted = true
 
 	// Resolve region restrictions up front so both the streaming and buffered
 	// walks share them.
@@ -738,12 +766,20 @@ func bucketByChrom(rd sam.Reader, opts MpileupOptions, hdr0 *sam.Header) (map[st
 
 // keepMpileupRecord applies the record-level filters (flag bits, MAPQ).
 func keepMpileupRecord(rec *sam.Record, opts MpileupOptions, hdr0 *sam.Header) bool {
+	if opts.admitted {
+		return true
+	}
 	if rec.Pos <= 0 || rec.RName == "" {
 		return false
 	}
-	// Match upstream defaults: drop unmapped, secondary, supplementary,
-	// QCfail, duplicate.
-	if rec.Flag&(sam.FlagUnmapped|sam.FlagSecondary|sam.FlagQCFail|sam.FlagDuplicate|sam.FlagSupplementary) != 0 {
+	exclude := uint16(sam.FlagSecondary | sam.FlagQCFail | sam.FlagDuplicate | sam.FlagSupplementary)
+	if opts.Exclude != nil {
+		exclude = *opts.Exclude
+	}
+	if rec.Flag&(exclude|sam.FlagUnmapped) != 0 || opts.Require != nil && *opts.Require != 0 && rec.Flag&*opts.Require == 0 {
+		return false
+	}
+	if opts.excludedRG != nil && opts.excludedRG[fastaTag(rec, "RG")] {
 		return false
 	}
 	// `-A` accepts reads whose mate is unmapped; without it, anomalous
