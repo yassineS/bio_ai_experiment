@@ -199,6 +199,9 @@ type RecordWriter struct {
 	// is computed once in headerForEncode and read by augmentSQLine. Pre-existing
 	// M5 tags in the input header are unaffected.
 	disableM5 bool
+	// Only explicit no_ref keeps MD/NM inline. Missing unrelated contigs
+	// suppress header checksums but must not change mapped tag order.
+	preserveMDNM bool
 
 	// refIndex maps a reference name to its zero-based @SQ position, so a
 	// record's RName / RNext can be turned into the integer ids the CRAM
@@ -428,6 +431,7 @@ func NewRecordWriterOpts(w io.Writer, h *sam.Header, opts WriterOptions) (*Recor
 		version:         opts.Version,
 		binning:         opts.Binning,
 		disableM5:       opts.NoRef,
+		preserveMDNM:    opts.NoRef,
 		refProvider:     resolveReferenceProvider(opts),
 		referencePath:   opts.ReferencePath,
 		encodeThreads:   resolveEncodeThreads(opts.EncodeThreads),
@@ -1108,7 +1112,7 @@ func (rw *RecordWriter) flushContainer() error {
 		return err
 	}
 	if rw.encodeThreads <= 1 {
-		container, err := encodeContainer(rw.version, rw.binning, rw.buf, rw.refIndex, window, winStart, hasRef, rw.disableM5, rw.recordCounter)
+		container, err := encodeContainer(rw.version, rw.binning, rw.buf, rw.refIndex, window, winStart, hasRef, rw.preserveMDNM, rw.recordCounter)
 		if err != nil {
 			rw.err = err
 			return err
@@ -1155,7 +1159,7 @@ func (rw *RecordWriter) startPipeline() {
 		go func() {
 			defer rw.pipeWG.Done()
 			for job := range rw.jobs {
-				data, err := encodeContainer(rw.version, rw.binning, job.records, rw.refIndex, job.refWindow, job.refWindowStart, job.hasRef, rw.disableM5, job.counter)
+				data, err := encodeContainer(rw.version, rw.binning, job.records, rw.refIndex, job.refWindow, job.refWindowStart, job.hasRef, rw.preserveMDNM, job.counter)
 				job.out <- encodeResult{data: data, err: err}
 			}
 		}()
