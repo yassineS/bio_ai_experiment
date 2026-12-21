@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -1069,25 +1068,34 @@ Options:
       --ref-stats          Emit the RFS reference-statistics section.
       --ref-stats-chunk N  Reference-fetch chunk width in megabytes for RFS
                            (default 1); affects only how the FASTA is read.
-  -c, --coverage MIN[,MAX[,STEP]]
+  -c, --coverage MIN,MAX,STEP
                            Coverage histogram bins (default 1,1000,1).
       --GC-depth N         GC-depth bin width in reference bases
                            (default 20000).
-  -l, --required-flag N    Require ALL bits set.
+  -f, --required-flag MASK Require ALL bits set (numeric or named).
+  -l, --read-length N      Include only reads of this length.
+  -I, --id ID              Select a read group or sample.
+  -S, --split TAG          Write additional reports per string tag.
+  -P, --split-prefix PATH  Prefix for split .bamstat files.
+  -X, --customized-index   Read index path after alignment path.
+  -s, --sam                Accepted for compatibility (auto-detected).
+  -m, --most-inserts FRAC  Main insert-size fraction (default 0.99).
+      --reference FASTA    Reference for input decoding.
+      --input-fmt-option OPT  Alignment input setting.
+      --verbosity INT      Diagnostic level.
   -F, --filtering-flag N   Drop records with ANY bit set.
-  -d, --max-depth N        Cap depth used in coverage.
       --min-mapq N         Skip records with MAPQ < N.
   -q, --trim-quality N     BWA-style 3'-end quality-trim threshold; feeds the
                            "bases trimmed" SN counter (default 0 = disabled).
-      --remove-dups        Skip duplicate-flagged records.
-      --remove-overlaps    Accept (no-op in v1).
+  -d, --remove-dups        Skip duplicate-flagged records.
+  -p, --remove-overlaps    Count overlapping mate bases once.
   -i, --insert-size N      Max insert size for the IS section (default 8000).
   -x, --sparse             Suppress IS rows that have no insertions.
   -t, --target-regions F   Restrict stats to a target-regions file. Each line
                            is "seq-name beg end", 1-based inclusive (NOT BED).
   -g, --cov-threshold N    Coverage threshold for the target-genome coverage
                            SN line (default 0; requires -t or a region).
-  -@, --threads N          Accepted; v1 is single-threaded.
+  -@, --threads N          Additional input threads.
   -o, --output FILE        Output path (default stdout).
   -h, --help               Show this help.
   -v, --version            Show version.
@@ -1097,206 +1105,122 @@ statistics to reads overlapping those regions, like -t. They require an
 indexed input (.bai/.csi). -t and positional regions are mutually exclusive.
 `
 
-// openStatsInput opens the stats input file. With threads >= 2 it opens the raw
-// (still-compressed) bytes so samtools.Stats can decode BGZF in parallel;
-// otherwise it uses the standard decompressing opener. The decoded records are
-// identical for both paths.
-func openStatsInput(path string, threads int) (io.ReadCloser, error) {
-	if threads >= 2 {
-		return iohelper.OpenRaw(path)
-	}
-	return iohelper.OpenReader(path)
-}
-
-// statsInputHasIndex reports whether a coordinate index (.bai or .csi) sits
-// alongside the stats input file. It mirrors htslib's sam_index_load search
-// order: "<file>.bai"/"<file>.csi" and the extension-replaced "<base>.bai"/
-// "<base>.csi". Stats only needs to know an index exists to satisfy upstream's
-// "Random alignment retrieval only works for indexed files" precondition for
-// command-line region arguments; the actual restriction is a streaming
-// isInRegions overlap filter, so we never read the index bytes.
-func statsInputHasIndex(path string) bool {
-	candidates := []string{path + ".bai", path + ".csi"}
-	if ext := filepath.Ext(path); ext != "" {
-		base := path[:len(path)-len(ext)]
-		candidates = append(candidates, base+".bai", base+".csi")
-	}
-	for _, c := range candidates {
-		if fi, err := os.Stat(c); err == nil && !fi.IsDir() {
-			return true
-		}
-	}
-	return false
-}
-
 func runStats(args []string) int {
 	fs := flag.NewFlagSet("samtools stats", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var (
-		refSeq      string
-		coverage    string
-		gcdBinSize  int
-		reqFlag     int
-		filtFlag    int
-		maxDepth    int
-		minMapQ     int
-		trimQuality int
-		covThresh   int
-		removeDups  bool
-		removeOvl   bool
-		insertSize  int
-		sparse      bool
-		targetBED   string
-		refStats    bool
-		refStatsChk int
-		threads     int
-		outPath     string
-		showHelp    bool
-		showVer     bool
-	)
-	cliflag.StringVar(fs, &refSeq, "r", "ref-seq", "", "")
-	cliflag.StringVar(fs, &coverage, "c", "coverage", "", "")
-	fs.IntVar(&gcdBinSize, "GC-depth", 0, "")
-	cliflag.IntVar(fs, &reqFlag, "l", "required-flag", 0, "")
-	cliflag.IntVar(fs, &filtFlag, "F", "filtering-flag", 0, "")
-	cliflag.IntVar(fs, &maxDepth, "d", "max-depth", 0, "")
+	var opts samtools.StatsOptions
+	var in samtools.AlignmentInput
+	var ioOpts samtools.AlignmentOutput
+	flags := reportFlags{verbosity: 3}
+	fs.Func("verbosity", "", flags.integer(&flags.verbosity, "verbosity"))
+	alignmentInputFlags(fs, &flags, &in, &ioOpts)
+	fs.StringVar(&ioOpts.Reference, "reference", "", "")
+	cliflag.IntVar(fs, &ioOpts.Threads, "@", "threads", 0, "")
+	var help, ver, custom, legacy bool
+	var path string
+	var length, minMapQ int
+	var fraction float64
+	cliflag.BoolVar(fs, &help, "h", "help", false, "")
+	cliflag.BoolVar(fs, &ver, "v", "version", false, "")
+	cliflag.BoolVar(fs, &legacy, "s", "sam", false, "")
+	cliflag.BoolVar(fs, &custom, "X", "customized-index", false, "")
+	cliflag.StringVar(fs, &path, "o", "output", "", "")
+	cliflag.StringVar(fs, &opts.RefSeq, "r", "ref-seq", "", "")
+	cliflag.StringVar(fs, &opts.Coverage, "c", "coverage", "", "")
+	fs.Func("GC-depth", "", func(v string) error {
+		n, err := strconv.ParseFloat(v, 64)
+		if err != nil || int(n) <= 0 {
+			return fmt.Errorf("invalid GC depth %q", v)
+		}
+		opts.GcdBinSize = int(n)
+		return nil
+	})
+	for _, key := range []string{"f", "required-flag", "F", "filtering-flag"} {
+		fs.Func(key, "", func(arg string) error {
+			n, ok := samtools.ParseFlagWord(arg)
+			if !ok {
+				return fmt.Errorf("unknown flag %q", arg)
+			}
+			if key == "f" || key == "required-flag" {
+				opts.RequiredFlag = uint16(n)
+			} else {
+				opts.FilteringFlag |= uint16(n)
+			}
+			return nil
+		})
+	}
+	cliflag.IntVar(fs, &length, "l", "read-length", -1, "")
+	cliflag.IntVar(fs, &opts.MaxDepth, "", "max-depth", 0, "")
 	cliflag.IntVar(fs, &minMapQ, "", "min-mapq", 0, "")
-	cliflag.IntVar(fs, &trimQuality, "q", "trim-quality", 0, "")
-	cliflag.IntVar(fs, &covThresh, "g", "cov-threshold", 0, "")
-	fs.BoolVar(&removeDups, "remove-dups", false, "")
-	fs.BoolVar(&removeOvl, "remove-overlaps", false, "")
-	cliflag.IntVar(fs, &insertSize, "i", "insert-size", 8000, "")
-	cliflag.BoolVar(fs, &sparse, "x", "sparse", false, "")
-	cliflag.StringVar(fs, &targetBED, "t", "target-regions", "", "")
-	fs.BoolVar(&refStats, "ref-stats", false, "")
-	fs.IntVar(&refStatsChk, "ref-stats-chunk", 0, "")
-	cliflag.IntVar(fs, &threads, "@", "threads", 0, "")
-	cliflag.StringVar(fs, &outPath, "o", "output", "", "")
-	fs.BoolVar(&showHelp, "h", false, "")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "v", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-	// Upstream stats (stats.c getopt
-	// "?hdsXxpr:c:l:i:t:m:q:f:F:g:I:S:P:@:") exposes a number of additional
-	// short flags. Register them as accepted stubs so legacy command lines and
-	// bundled clusters parse:
-	//   -p        remove overlaps (upstream short for our --remove-overlaps)
-	//   -s        deprecated/no-op upstream
-	//   -X        expect an explicit index-file argument (accepted no-op)
-	//   -m FLOAT  insert-size main-bulk fraction (accepted no-op)
-	//   -I STR    restrict to a single read-group ID (accepted no-op)
-	//   -S STR    split output by an aux tag (accepted no-op)
-	//   -P STR    prefix for -S split output (accepted no-op)
-	// (-d, -l and -f are intentionally this port's max-depth / required-flag /
-	// included flags rather than upstream's remove-dups / read-len / required
-	// spellings; see the per-flag usage above.)
-	var (
-		stRemoveOvlP bool
-		stDeprecS    bool
-		stCustomIdx  bool
-		stIsizeBulk  float64
-		stGroupID    string
-		stSplitTag   string
-		stSplitPfx   string
-	)
-	fs.BoolVar(&stRemoveOvlP, "p", false, "")
-	fs.BoolVar(&stDeprecS, "s", false, "")
-	fs.BoolVar(&stCustomIdx, "X", false, "")
-	fs.Float64Var(&stIsizeBulk, "m", 0, "")
-	fs.StringVar(&stGroupID, "I", "", "")
-	fs.StringVar(&stSplitTag, "S", "", "")
-	fs.StringVar(&stSplitPfx, "P", "", "")
+	cliflag.IntVar(fs, &opts.TrimQuality, "q", "trim-quality", 0, "")
+	cliflag.IntVar(fs, &opts.CovThreshold, "g", "cov-threshold", 0, "")
+	cliflag.BoolVar(fs, &opts.RemoveDups, "d", "remove-dups", false, "")
+	cliflag.BoolVar(fs, &opts.RemoveOverlaps, "p", "remove-overlaps", false, "")
+	cliflag.IntVar(fs, &opts.MaxInsertSize, "i", "insert-size", 8000, "")
+	cliflag.Float64Var(fs, &fraction, "m", "most-inserts", 0.99, "")
+	cliflag.BoolVar(fs, &opts.Sparse, "x", "sparse", false, "")
+	cliflag.StringVar(fs, &opts.TargetBED, "t", "target-regions", "", "")
+	cliflag.StringVar(fs, &opts.GroupID, "I", "id", "", "")
+	cliflag.StringVar(fs, &opts.SplitTag, "S", "split", "", "")
+	cliflag.StringVar(fs, &opts.SplitPrefix, "P", "split-prefix", "", "")
+	fs.BoolVar(&opts.RefStats, "ref-stats", false, "")
+	fs.IntVar(&opts.RefStatsChunk, "ref-stats-chunk", 0, "")
 	if err := cliflag.Parse(fs, args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprint(os.Stderr, statsUsage)
 		return 2
 	}
-	// -p is upstream's short form of --remove-overlaps; fold it in.
-	if stRemoveOvlP {
-		removeOvl = true
-	}
-	_ = stDeprecS
-	_ = stIsizeBulk
-	_ = stGroupID
-	_ = stSplitTag
-	_ = stSplitPfx
-	if showHelp {
+	if help {
 		fmt.Print(statsUsage)
 		return 0
 	}
-	if showVer {
+	if ver {
 		fmt.Println(version)
 		return 0
 	}
-	if fs.NArg() == 0 {
-		fmt.Fprint(os.Stderr, statsUsage)
-		return 2
+	input := "-"
+	rest := fs.Args()
+	if len(rest) > 0 {
+		input, rest = rest[0], rest[1:]
 	}
-	// Positional region arguments after the input file (e.g.
-	// `samtools stats in.bam chr1:100-200 chr2`) restrict the statistics to
-	// reads overlapping those regions. With -X (customized-index-file) the
-	// first positional after the input is the index path (consumed here as a
-	// no-op locator) and the regions begin one slot later, mirroring upstream
-	// stats.c's `if (has_index_file) bam_idx_fname = argv[optind++]`.
-	statsArgs := fs.Args()[1:]
-	if stCustomIdx && len(statsArgs) > 0 {
-		statsArgs = statsArgs[1:]
+	index := ""
+	if custom {
+		if len(rest) == 0 {
+			fmt.Fprintln(os.Stderr, "No index file provided")
+			return 1
+		}
+		index, rest = rest[0], rest[1:]
 	}
-	statsRegions := statsArgs
-	if covThresh > 0 && targetBED == "" && len(statsRegions) == 0 {
+	if opts.CovThreshold > 0 && opts.TargetBED == "" && len(rest) == 0 {
 		fmt.Fprintln(os.Stderr, "samtools stats: coverage percentage calculation requires a list of target regions")
-		return 2
+		return 1
 	}
-	if len(statsRegions) > 0 {
-		// Upstream requires an index for command-line regions
-		// (sam_itr_regarray): "Random alignment retrieval only works for
-		// indexed files." Mirror that precondition.
-		if !stCustomIdx && !statsInputHasIndex(fs.Arg(0)) {
-			fmt.Fprintln(os.Stderr, "samtools stats: random alignment retrieval only works for indexed files")
+	if opts.Coverage != "" {
+		var lo, hi, step int
+		if n, _ := fmt.Sscanf(opts.Coverage, "%d,%d,%d", &lo, &hi, &step); n != 3 || step <= 0 || hi < lo {
+			fmt.Fprintln(os.Stderr, "samtools stats: invalid coverage bins")
 			return 1
 		}
 	}
-	// Resolve the effective inflate worker count once: a default (no -@) opts
-	// into parallel BGZF decode across cores. When that resolves to >= 2 the
-	// file is opened raw (undecompressed) so samtools.Stats can inflate the
-	// BGZF blocks in parallel; otherwise the standard decompressing opener is
-	// used. The decoded records — and thus the report — are identical either
-	// way; only decode throughput changes.
-	effThreads := samtools.ReadDecodeThreads(threads)
-	in, err := openStatsInput(fs.Arg(0), effThreads)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools stats: %v\n", err)
-		return 1
+	opts.Regions = rest
+	opts.MinMAPQ = uint8(minMapQ)
+	opts.Threads = samtools.ReadDecodeThreads(ioOpts.Threads)
+	opts.Argv = append([]string{"stats"}, args...)
+	opts.Version = fmt.Sprintf("%s+htslib-%s", version, version)
+	opts.MostInserts = &fraction
+	opts.UnlimitedInsert = opts.MaxInsertSize == 0
+	if length != -1 {
+		opts.ReadLength = &length
 	}
-	defer in.Close()
-	out, err := openOut(outPath)
+	if opts.SplitPrefix == "" {
+		opts.SplitPrefix = input
+	}
+	out, err := openOut(path)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools stats: %v\n", err)
+		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	defer out.Close()
-	if err := samtools.Stats(in, out, samtools.StatsOptions{
-		RefSeq:         refSeq,
-		GcdBinSize:     gcdBinSize,
-		Coverage:       coverage,
-		RequiredFlag:   uint16(reqFlag),
-		FilteringFlag:  uint16(filtFlag),
-		MaxDepth:       maxDepth,
-		MinMAPQ:        uint8(minMapQ),
-		RemoveDups:     removeDups,
-		RemoveOverlaps: removeOvl,
-		MaxInsertSize:  insertSize,
-		Sparse:         sparse,
-		TargetBED:      targetBED,
-		Regions:        statsRegions,
-		RefStats:       refStats,
-		RefStatsChunk:  refStatsChk,
-		TrimQuality:    trimQuality,
-		CovThreshold:   covThresh,
-		Threads:        effThreads,
-		Argv:           os.Args,
-		Version:        fmt.Sprintf("%s+htslib-%s", version, version),
-	}); err != nil {
+	if err := samtools.StatsFile(input, ioOpts.Reference, index, in, out, opts); err != nil {
 		fmt.Fprintf(os.Stderr, "samtools stats: %v\n", err)
 		return 1
 	}

@@ -104,6 +104,8 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_idxstats_cram", "idxstats CRAM", NeedCRAM, "idxstats", "-@", "3", "--input-fmt-option", "required_fields=6", phCRAM),
 		stdout(t, "samtools_idxstats", "idxstats", NeedBAM, "idxstats", phBAM),
 		stdout(t, "samtools_stats", "stats", NeedBAM, "stats", phBAM),
+		stdout(t, "samtools_stats_filtered", "stats filtered mates", NeedBAM, "stats", "-dp", "-f", "PAIRED", "-F", "SUPPLEMENTARY", "-q20", "-x", "-c", "1,100,5", "-i1000", "-m0.95", phBAM),
+		stdout(t, "samtools_stats_cram", "stats CRAM reference", NeedCRAM|NeedRef, "stats", "-@2", "--reference", phRef, "-r", phRef, phCRAM),
 		stdout(t, "samtools_depth_a", "depth -a", NeedBAM, "depth", "-a", phBAM),
 		stdout(t, "samtools_depth_b", "depth -b bed", NeedBAM|NeedBED, "depth", "-b", phBED, phBAM),
 		stdout(t, "samtools_depth_overlap", "depth paired overlap", NeedBAM, "depth", "-sJ", "-Q30", "-q20", "-l100", "--incl-flags", "PAIRED", "-G", "SUPPLEMENTARY", phBAM),

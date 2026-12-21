@@ -590,49 +590,41 @@ samtools markdup -cSt -d 100 --duplicate-count -f stats.json --json in.bam out.b
 
 ### `samtools stats`
 
-Emit the upstream-compatible Summary Numbers (SN) block plus useful
-read-length, MAPQ, and insert-size histograms. The SN block is
-byte-faithful with upstream for the 6 fixtures we exercise in
-`stats_test.go` (fixtures 1, 2, 5, 7, 8, 10 from
-`reference_code/samtools/test/stat/`).
+Report checksums, summary counts, read lengths, insert sizes, per-cycle
+quality and base composition, indels, coverage, GC depth and barcode
+statistics. Use SAM, BAM or CRAM input, or `-` for stdin.
 
-| Short | Long                  | Description                                 |
-|-------|-----------------------|---------------------------------------------|
-| `-r`  | `--ref-seq FASTA`     | Reference FASTA; GCD GC + MPC from the ref. |
-| `-c`  | `--coverage SPEC`     | Coverage bin spec (default `1,1000,1`).     |
-|       | `--GC-depth N`        | GC-depth bin width (default 20000).         |
-| `-l`  | `--required-flag N`   | Require ALL bits set.                       |
-| `-F`  | `--filtering-flag N`  | Drop records with ANY bit set.              |
-| `-d`  | `--max-depth N`       | Cap depth (placeholder).                    |
-| `-q`  | `--trim-quality N`    | BWA-style 3'-end quality-trim threshold.    |
-|       | `--min-mapq N`        | Skip records with MAPQ < N.                 |
-|       | `--remove-dups`       | Drop duplicate-flagged records.             |
-|       | `--remove-overlaps`   | Accepted; no-op in v1.                      |
-| `-i`  | `--insert-size N`     | Max insert size for IS section (8000).      |
-| `-x`  | `--sparse`            | Suppress IS rows that have no insertions.   |
-| `-t`  | `--target-regions F`  | Restrict stats to a target-regions file.    |
-| `-g`  | `--cov-threshold N`   | Coverage threshold for the target SN line.  |
-|       | `--ref-stats`         | Emit the RFS reference-statistics section.  |
-|       | `--ref-stats-chunk N` | RFS reference-fetch chunk width (MB).       |
-| `-@`  | `--threads N`         | Accepted; single-threaded.                  |
-| `-o`  | `--output PATH`       | Output path (default stdout).               |
+- `-f/--required-flag` requires all mask bits. `-F/--filtering-flag` excludes
+  any matching bit. Both accept numbers and comma-separated flag names.
+  `-d` excludes duplicates, `-l` selects an exact read length and `-I`
+  selects a read group ID or sample name.
+- `-p` counts overlapping mate bases once in coverage and the mapped
+  CIGAR base count. `-q` sets the trimming threshold for reported trim counts.
+- `-c MIN,MAX,STEP` sets coverage bins. `--GC-depth` sets the GC bin size.
+  `-i` caps insert sizes (0 for unlimited), `-m` selects the main fraction
+  of the distribution and `-x` omits empty insert-size rows.
+- `-r FASTA` enables reference-based GC and mismatches per cycle.
+  `--ref-stats` adds reference summaries. `--ref-stats-chunk` sets the
+  reference retrieval chunk size in megabytes.
+- Positional regions use the alignment index. With `-X`, put the index
+  path between the input and the regions. `-t FILE` limits statistics to
+  1-based inclusive target intervals. `-g` sets the target coverage threshold.
+- `-S TAG` also writes one report per string tag value. `-P PREFIX` sets
+  the output prefix (default: input name). Files are named
+  `PREFIX_VALUE.bamstat`. Values containing path separators are rejected.
+- `--reference` sets the CRAM decoding reference, `--input-fmt-option`
+  configures the reader and `-@` sets I/O threads. `-o` selects the main
+  report destination.
 
-Sections emitted: the **CHK** checksum block, **SN**, **FFQ/LFQ**,
-**MPC** (with `--ref-seq`), **GCF/GCL**, **GCC/GCT**, **FBC/FTC/LBC/LTC**,
-the per-barcode **`<tag>C`/`<tag>Q`** tables (emitted automatically when
-the BC/CR/OX/RX aux tags are present), **RL/FRL/LRL**, **MAPQ**, **IS**,
-**IC/ID**, **COV**, **GCD** and **RFS** (with `--ref-stats`). Every
-output section is implemented; `samtools stats` is at full 1:1 section
-parity. `-x/--sparse` thins all-zero IS rows only.
+**Split report difference:** on the chr20 test slice all 3,632 reads
+have `PG:Z:novoalign`. Samtools 1.25 reports 119 in its `-S PG` file.
+This port retains all 3,632. Its split report matches upstream statistics
+on reads selected explicitly with `samtools view -d PG:novoalign`.
 
-**Positional region arguments** (`samtools stats in.bam chr1:100-200 chr2 ...`)
-restrict the statistics to reads overlapping the listed regions, exactly like
-`-t/--target-regions` (same overlap filter, same "bases inside the target" /
-"percentage of target genome" SN lines). They require an indexed input
-(`.bai`/`.csi`) — without one the tool errors "Random alignment retrieval only
-works for indexed files", matching upstream. `-t` and positional regions are
-mutually exclusive; `-t` wins when both are given. The full report is
-byte-identical to upstream across every section.
+```bash
+samtools stats -dp -f PAIRED -F SUPPLEMENTARY -x in.bam
+samtools stats --reference ref.fa -r ref.fa in.cram chr20:70000-90000
+```
 
 ### `samtools tview`
 

@@ -19,10 +19,6 @@
 // the CLI, mirroring upstream stats.c's sam_itr_regarray path. The -x/--sparse
 // flag thins all-zero rows of the IS section only, matching upstream (it does
 // not suppress whole sections).
-//
-// Skipped intentionally for v1 (documented):
-//   - --remove-overlaps (single-record stats are unaffected by overlap
-//     removal for the counters we emit).
 package samtools
 
 import (
@@ -268,6 +264,17 @@ func regionsFromSpecs(specs []string, hdr *sam.Header) (*targetRegions, error) {
 
 // StatsOptions configures the Stats run.
 type StatsOptions struct {
+	// ReadLength filters query lengths after the flag masks.
+	ReadLength *int
+	// MostInserts is the fraction used to trim the insert-size distribution.
+	MostInserts *float64
+	// UnlimitedInsert disables the insert-size cap for an explicit -i 0.
+	UnlimitedInsert bool
+	// GroupID selects a read group or sample.
+	GroupID string
+	// SplitTag and SplitPrefix control per-tag reports.
+	SplitTag, SplitPrefix string
+	splitName             string
 	// RefSeq is the path to an indexed reference FASTA (-r/--ref-seq). When
 	// set, the GCD GC-depth distribution derives GC content from the
 	// reference rather than approximating it from the read sequences.
@@ -278,7 +285,7 @@ type StatsOptions struct {
 	// Coverage is the raw "MIN,MAX,STEP" string passed via -c; parsed to
 	// configure the COV coverage-distribution bins (default "1,1000,1").
 	Coverage string
-	// RequiredFlag requires ALL bits set on each record (-l/--required-flag).
+	// RequiredFlag requires ALL bits set on each record (-f/--required-flag).
 	RequiredFlag uint16
 	// FilteringFlag drops records with ANY bit set (-F/--filtering-flag).
 	FilteringFlag uint16
@@ -289,7 +296,7 @@ type StatsOptions struct {
 	MinMAPQ uint8
 	// RemoveDups skips records with the duplicate flag set.
 	RemoveDups bool
-	// RemoveOverlaps is accepted but unused (no overlap-walk in v1).
+	// RemoveOverlaps counts bases shared by paired alignments only once.
 	RemoveOverlaps bool
 	// MaxInsertSize is the upper bound for the IS section (default 8000).
 	MaxInsertSize int
@@ -339,6 +346,8 @@ type StatsOptions struct {
 
 // StatsCounters holds the accumulator state for one stats run.
 type StatsCounters struct {
+	groups map[string]bool
+	mates  map[string]*statsMate
 	// Identity / sort
 	IsSorted int // 1 if observed records are in coordinate order or @HD SO:coordinate
 	// internal sort-detect state
@@ -622,18 +631,56 @@ func (c *StatsCounters) initCovBins(opts StatsOptions) {
 // Stats reads a SAM/BAM stream, accumulates statistics, and writes the
 // upstream-style text report to out.
 func Stats(in io.Reader, out io.Writer, opts StatsOptions) error {
-	if opts.MaxInsertSize <= 0 {
-		opts.MaxInsertSize = 8000
-	}
-	br, err := alnio.NewReaderThreaded(in, "", ReadDecodeThreads(opts.Threads))
+	br, err := alnio.NewReaderThreaded(in, opts.RefSeq, ReadDecodeThreads(opts.Threads))
 	if err != nil {
 		return err
 	}
 	if rc, ok := br.(io.Closer); ok {
 		defer rc.Close()
 	}
+	return statsReader(br, out, opts)
+}
+
+// StatsFile collects statistics using the shared sequential or indexed reader.
+func StatsFile(path, reference, index string, input AlignmentInput, out io.Writer, opts StatsOptions) error {
+	if reference == "" {
+		reference = opts.RefSeq
+	}
+	if len(opts.Regions) > 0 {
+		r, closer, err := input.openIndexed(path, reference, index, opts.Regions)
+		if err != nil {
+			return err
+		}
+		defer closer.Close()
+		return statsReader(r, out, opts)
+	}
+	r, err := input.open(path, reference, opts.Threads)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	return statsReader(r, out, opts)
+}
+
+func statsReader(br sam.Reader, out io.Writer, opts StatsOptions) error {
+	if opts.MaxInsertSize <= 0 {
+		opts.MaxInsertSize = 8000
+	}
 	hdr := br.Header()
 	c := newStatsCounters()
+	if opts.GroupID != "" {
+		c.groups = map[string]bool{}
+		for _, rg := range hdr.ReadGroups {
+			if rg.ID == opts.GroupID {
+				c.groups[rg.ID] = true
+			}
+			for _, field := range rg.Extra {
+				if field.Tag == "SM" && field.Value == opts.GroupID {
+					c.groups[rg.ID] = true
+				}
+			}
+		}
+	}
 	// Compute the COV bin geometry once up front so depth can be binned
 	// incrementally during the streaming flush.
 	c.initCovBins(opts)
@@ -686,6 +733,44 @@ func Stats(in io.Reader, out io.Writer, opts StatsOptions) error {
 	// 0 the first time an out-of-order record appears. The @HD SO:coordinate
 	// line is NOT consulted; an empty BAM is reported as sorted.
 	c.IsSorted = 1
+	if opts.RemoveOverlaps {
+		c.mates = map[string]*statsMate{}
+	}
+	splits := map[string]*StatsCounters{}
+	observe := func(rec *sam.Record) error {
+		if opts.SplitTag != "" {
+			tag, ok := rec.GetAux(opts.SplitTag)
+			if !ok || tag.Type != 'Z' {
+				return fmt.Errorf("missing or non-string tag %q on %s", opts.SplitTag, rec.QName)
+			}
+			name, _ := tag.String()
+			if strings.ContainsAny(name, "/\\\x00") {
+				return fmt.Errorf("unsafe split name %q", name)
+			}
+			part := splits[name]
+			if part == nil {
+				part = newStatsCounters()
+				part.IsSorted = 1
+				part.initCovBins(opts)
+				part.gcdBinSize, part.gcdRef, part.gcdRefLens = c.gcdBinSize, c.gcdRef, c.gcdRefLens
+				if c.gcdRef != nil {
+					part.mpc = make([]cycleQuals, 0)
+				}
+				if opts.TargetBED != "" {
+					part.regions = c.regions
+					part.regCursor = map[string]int{}
+				}
+				if opts.RemoveOverlaps {
+					part.mates = map[string]*statsMate{}
+				}
+				splits[strings.Clone(name)] = part
+			}
+			if err := part.observe(rec, opts); err != nil {
+				return err
+			}
+		}
+		return c.observe(rec, opts)
+	}
 
 	// stats only folds each record into accumulators (never retaining the
 	// record, its Seq/Qual/Cigar/Aux slices, or a pointer to it past observe),
@@ -706,7 +791,7 @@ func Stats(in io.Reader, out io.Writer, opts StatsOptions) error {
 			if err != nil {
 				return err
 			}
-			if oerr := c.observe(&rec, opts); oerr != nil {
+			if oerr := observe(&rec); oerr != nil {
 				return oerr
 			}
 		}
@@ -719,9 +804,29 @@ func Stats(in io.Reader, out io.Writer, opts StatsOptions) error {
 			if err != nil {
 				return err
 			}
-			if oerr := c.observe(rec, opts); oerr != nil {
+			if oerr := observe(rec); oerr != nil {
 				return oerr
 			}
+		}
+	}
+	for name, part := range splits {
+		if part.sortBroken {
+			part.IsSorted = 0
+		}
+		part.flushCoverageWindow(math.MaxInt32)
+		file, err := os.Create(opts.SplitPrefix + "_" + name + ".bamstat")
+		if err != nil {
+			return err
+		}
+		sub := opts
+		sub.splitName = name
+		writeErr := part.Write(file, sub)
+		closeErr := file.Close()
+		if writeErr != nil {
+			return writeErr
+		}
+		if closeErr != nil {
+			return closeErr
 		}
 	}
 	if c.sortBroken {
@@ -774,15 +879,34 @@ func (c *StatsCounters) observe(rec *sam.Record, opts StatsOptions) error {
 		}
 	}
 	// User flag filters precede checksumming and primary classification.
+	if c.groups != nil {
+		a, ok := rec.GetAux("RG")
+		if !ok {
+			return nil
+		}
+		group, _ := a.String()
+		if !c.groups[group] {
+			return nil
+		}
+	}
 	if opts.RequiredFlag != 0 && rec.Flag&opts.RequiredFlag != opts.RequiredFlag {
 		c.RawTotal++
 		c.FilteredOut++
 		return nil
 	}
-	if opts.FilteringFlag != 0 && rec.Flag&opts.FilteringFlag != 0 {
+	if rec.Flag&opts.FilteringFlag != 0 || opts.RemoveDups && rec.IsDuplicate() {
 		c.RawTotal++
 		c.FilteredOut++
 		return nil
+	}
+	if opts.ReadLength != nil {
+		n := len(rec.Seq)
+		if rec.Seq == "*" {
+			n = 0
+		}
+		if n != *opts.ReadLength {
+			return nil
+		}
 	}
 	c.updateChecksum(rec)
 
@@ -791,6 +915,11 @@ func (c *StatsCounters) observe(rec *sam.Record, opts StatsOptions) error {
 	if rec.IsSecondary() {
 		c.NonPrimary++
 		return nil
+	}
+	if rec.IsMapped() && c.gcdRef != nil {
+		if _, ok := c.gcdRefLens[rec.RName]; !ok {
+			return fmt.Errorf("failed to fetch the sequence %q", rec.RName)
+		}
 	}
 	if rec.IsSupplementary() {
 		c.Supplementary++
@@ -830,10 +959,6 @@ func (c *StatsCounters) observe(rec *sam.Record, opts StatsOptions) error {
 	// Apply user-specified flag filters BEFORE counting RawTotal so the
 	// "filtered sequences" delta is meaningful (matches upstream).
 	c.RawTotal++
-	if opts.RemoveDups && rec.IsDuplicate() {
-		c.FilteredOut++
-		return nil
-	}
 	if opts.MinMAPQ > 0 && rec.MapQ < opts.MinMAPQ {
 		c.FilteredOut++
 		return nil
@@ -964,7 +1089,7 @@ func (c *StatsCounters) observe(rec *sam.Record, opts StatsOptions) error {
 		// Per-read different-chromosome tally (upstream nreads_anomalous):
 		// counted whenever the mate maps to a different reference. RNEXT
 		// "=" denotes the same reference.
-		if rec.RNext != "" && rec.RNext != "*" && rec.RNext != "=" && rec.RNext != rec.RName {
+		if rec.RNext != "=" && rec.RNext != rec.RName {
 			c.AnomalousReads++
 		}
 		c.classifyInsertSize(rec, opts)
@@ -1001,8 +1126,9 @@ func (c *StatsCounters) addBasesMappedCigar(rec *sam.Record) {
 			clipped := ncig
 			if iref < c.regFrom {
 				clipped -= c.regFrom - iref
-			} else if iref+clipped-1 > c.regTo {
-				clipped -= iref + clipped - 1 - c.regTo
+			}
+			if iref+ncig-1 > c.regTo {
+				clipped -= iref + ncig - 1 - c.regTo
 			}
 			if clipped < 0 {
 				clipped = 0
@@ -1088,7 +1214,7 @@ func (c *StatsCounters) classifyInsertSize(rec *sam.Record, opts StatsOptions) {
 	if ins < 0 {
 		ins = -ins
 	}
-	if ins > int64(opts.MaxInsertSize) {
+	if !opts.UnlimitedInsert && ins > int64(opts.MaxInsertSize) {
 		ins = int64(opts.MaxInsertSize)
 	}
 	// Upstream's `isize > 0 || tid == mtid` gate: a same-reference pair is
@@ -1533,6 +1659,7 @@ func (c *StatsCounters) chkQualsAdd(qual []byte) {
 // COV section is suppressed anyway when the input is not sorted).
 func (c *StatsCounters) accumulateCoverage(rec *sam.Record) {
 	if rec.RName != c.covContig {
+		clear(c.mates)
 		// New contig: every windowed position of the previous contig is
 		// final. Flush it all, then switch contigs.
 		c.flushCoverageWindow(math.MaxInt32)
@@ -1551,11 +1678,25 @@ func (c *StatsCounters) accumulateCoverage(rec *sam.Record) {
 		ivs = c.regions.byRef[rec.RName]
 	}
 	pos := int32(rec.Pos)
+	var prior []regionInterval
+	var save *statsMate
+	if c.mates != nil && rec.IsPaired() && !rec.IsMateUnmapped() && rec.IsRead1() != rec.IsRead2() && rec.TLen < 2*int64(len(rec.Seq)) && rec.TLen > -2*int64(len(rec.Seq)) {
+		if mate := c.mates[rec.QName]; mate != nil && mate.first != rec.IsRead1() {
+			prior = mate.chunks
+			delete(c.mates, rec.QName)
+		} else if rec.PNext >= rec.Pos {
+			save = &statsMate{first: rec.IsRead1()}
+			c.mates[strings.Clone(rec.QName)] = save
+		}
+	}
 	for _, op := range rec.Cigar {
 		ch := op.Char()
 		ln := int32(op.Length())
 		switch ch {
 		case 'M', '=', 'X':
+			if save != nil {
+				save.chunks = append(save.chunks, regionInterval{pos, pos + ln})
+			}
 			for i := int32(0); i < ln; i++ {
 				p := pos + i
 				// Defensive: never re-add depth to an already-flushed
@@ -1565,6 +1706,13 @@ func (c *StatsCounters) accumulateCoverage(rec *sam.Record) {
 					continue
 				}
 				if c.regions != nil && !positionInIntervals(p, ivs) {
+					continue
+				}
+				for len(prior) > 0 && prior[0].End <= p {
+					prior = prior[1:]
+				}
+				if len(prior) > 0 && prior[0].Beg <= p {
+					c.BasesMappedCigar--
 					continue
 				}
 				c.covAdd(p)
@@ -1577,6 +1725,12 @@ func (c *StatsCounters) accumulateCoverage(rec *sam.Record) {
 			// I, S, H, P do not consume reference.
 		}
 	}
+}
+
+// statsMate stores half-open matched spans, excluding deletions and skips.
+type statsMate struct {
+	first  bool
+	chunks []regionInterval
 }
 
 // gcdReadLen returns the number of reference bases a mapped record spans for
@@ -2217,7 +2371,7 @@ func (c *StatsCounters) writeRFS(bw *bufio.Writer) {
 	fmt.Fprintln(bw, "# Total count, Output count, Average GC, Min length, Max length, Average length, Total length in first row.")
 	fmt.Fprintln(bw, "# Sequence name, Length, GC content, Unknown count in following rows.")
 	fmt.Fprintf(bw, "RFS\t%d\t%d\t%.2f\t%d\t%d\t%.2f\t%d\n",
-		rs.totalCount, rs.count, rs.avgGC, rs.minLen, rs.maxLen, rs.avgLen, rs.combinedLen)
+		rs.totalCount, rs.count, rs.avgGC, rs.minLen, rs.maxLen, float32(rs.avgLen), rs.combinedLen)
 	for _, row := range rs.rows {
 		fmt.Fprintf(bw, "RFS\t%s\t%d\t%.2f\t%d\n", row.name, row.len, row.gc, row.n)
 	}
@@ -2339,7 +2493,11 @@ func (c *StatsCounters) writeGCD(bw *bufio.Writer) {
 // "was:" colon.
 func (c *StatsCounters) writeHeader(bw *bufio.Writer, opts StatsOptions) {
 	fmt.Fprintf(bw, "# This file was produced by samtools stats (%s) and can be plotted using plot-bamstats\n", opts.Version)
-	fmt.Fprintln(bw, "# This file contains statistics for all reads.")
+	if opts.splitName != "" {
+		fmt.Fprintf(bw, "# This file contains statistics only for reads with tag: %s=%s\n", opts.SplitTag, opts.splitName)
+	} else {
+		fmt.Fprintln(bw, "# This file contains statistics for all reads.")
+	}
 	fmt.Fprintf(bw, "# The command line was:  %s\n", strings.Join(opts.Argv, " "))
 }
 
@@ -2736,96 +2894,85 @@ func (c *StatsCounters) writeMAPQ(bw *bufio.Writer) {
 // insert-size outliers at the far tail. There is no CLI option to change it.
 const isizeMainBulk = 0.99
 
-// insertSizeStats holds the derived insert-size summary shared by writeSN and
-// writeIS: per-isize halved orientation counts, the IS row upper bound ibulk,
-// the per-pair orientation totals, and the mean/stddev of the insert size.
+// Retain only occupied sizes. With -i 0 a single distant mate should not
+// force a chromosome-sized allocation, especially for sparse output.
+type insertBin struct{ size, inward, outward, other int64 }
+
+func (b insertBin) total() int64 { return b.inward + b.outward + b.other }
+
 type insertSizeStats struct {
-	inward   []int64 // per-isize halved inward pair counts, index 0..maxIS
-	outward  []int64
-	other    []int64
-	ibulk    int   // exclusive upper bound of the IS row range
-	nInward  int64 // total halved inward pairs
-	nOutward int64
-	nOther   int64
-	avg      float64 // mean insert size
-	sd       float64 // insert-size standard deviation
+	bins                      []insertBin
+	nInward, nOutward, nOther int64
+	avg, sd                   float64
 }
 
-// insertSizeSummary derives the insert-size summary from the per-read IS
-// histogram. It is a faithful port of upstream output_stats' IS preamble
-// (stats.c:1510-1543): the per-read tallies are halved back to per-pair counts,
-// ibulk is set to the last non-zero insert size + 1 or truncated where the
-// cumulative pair count first exceeds isizeMainBulk of the total, and the mean
-// and standard deviation are computed over that bulk.
 func (c *StatsCounters) insertSizeSummary(opts StatsOptions) insertSizeStats {
-	maxIS := opts.MaxInsertSize
-	is := insertSizeStats{
-		inward:  make([]int64, maxIS+1),
-		outward: make([]int64, maxIS+1),
-		other:   make([]int64, maxIS+1),
+	limit := isizeMainBulk
+	if opts.MostInserts != nil {
+		limit = float64(float32(*opts.MostInserts))
 	}
-	// Halve the per-read tallies (integer truncation matches upstream's
-	// double-to-uint64 store at stats.c:1516) and accumulate the totals.
-	var nisize int64
-	for k := 0; k <= maxIS; k++ {
-		in := c.ISInw[int64(k)] / 2
-		out := c.ISOutw[int64(k)] / 2
-		oth := c.ISOther[int64(k)] / 2
-		is.inward[k], is.outward[k], is.other[k] = in, out, oth
-		is.nInward += in
-		is.nOutward += out
-		is.nOther += oth
-		nisize += in + out + oth
-	}
-	// Determine ibulk and the isize-weighted sum for the mean. The divisor
-	// becomes the partial bulk when the loop breaks on the bulk threshold.
-	var bulk float64
-	var avgSum float64
-	divisor := nisize
-	for k := 0; k <= maxIS; k++ {
-		num := is.inward[k] + is.outward[k] + is.other[k]
-		if num > 0 {
-			is.ibulk = k + 1
+	sizes := map[int64]bool{}
+	for _, counts := range []map[int64]int64{c.ISInw, c.ISOutw, c.ISOther} {
+		for k, v := range counts {
+			if v >= 2 {
+				sizes[k] = true
+			}
 		}
-		bulk += float64(num)
-		avgSum += float64(k) * float64(num)
-		if nisize > 0 && bulk/float64(nisize) > isizeMainBulk {
-			is.ibulk = k + 1
-			divisor = int64(bulk)
+	}
+	var is insertSizeStats
+	var total int64
+	for k := range sizes {
+		b := insertBin{k, c.ISInw[k] / 2, c.ISOutw[k] / 2, c.ISOther[k] / 2}
+		is.bins = append(is.bins, b)
+		is.nInward += b.inward
+		is.nOutward += b.outward
+		is.nOther += b.other
+		if k != 0 {
+			total += b.total()
+		}
+	}
+	sort.Slice(is.bins, func(i, j int) bool { return is.bins[i].size < is.bins[j].size })
+	// TLEN zero is reported but excluded from the distribution moments.
+	if total == 0 {
+		return is
+	}
+	var bulk int64
+	for i, b := range is.bins {
+		if b.size == 0 {
+			continue
+		}
+		bulk += b.total()
+		is.avg += float64(b.size) * float64(b.total())
+		if float64(bulk)/float64(total) > limit {
+			is.bins = is.bins[:i+1]
 			break
 		}
 	}
-	if divisor > 0 {
-		is.avg = avgSum / float64(divisor)
+	is.avg /= float64(bulk)
+	for _, b := range is.bins {
+		if b.size == 0 {
+			continue
+		}
+		d := float64(b.size) - is.avg
+		is.sd += float64(b.total()) * d * d
 	}
-	var sd float64
-	for k := 1; k < is.ibulk; k++ {
-		num := is.inward[k] + is.outward[k] + is.other[k]
-		d := float64(k) - is.avg
-		sd += float64(num) * d * d
-	}
-	if divisor > 0 {
-		sd /= float64(divisor)
-	}
-	is.sd = math.Sqrt(sd)
+	is.sd = math.Sqrt(is.sd / float64(bulk))
 	return is
 }
 
-// writeIS emits the Insert Size section. It is a faithful port of upstream
-// output_stats' IS loop (stats.c:1791-1800): rows run from insert size 0 up to
-// ibulk-1. Under the default (non-sparse) mode every row in that range is
-// printed, including all-zero rows; under -x/--sparse the all-zero rows are
-// skipped, which is the ONLY place upstream's `sparse` flag has any effect.
 func (c *StatsCounters) writeIS(bw *bufio.Writer, opts StatsOptions) {
 	fmt.Fprintln(bw, "# Insert sizes. Use `grep ^IS | cut -f 2-` to extract this part. The columns are: insert size, pairs total, inward oriented pairs, outward oriented pairs, other pairs")
-	is := c.insertSizeSummary(opts)
-	for k := 0; k < is.ibulk; k++ {
-		inw, outw, oth := is.inward[k], is.outward[k], is.other[k]
-		total := inw + outw + oth
-		if opts.Sparse && total == 0 {
-			continue
+	var next int64
+	for _, b := range c.insertSizeSummary(opts).bins {
+		if !opts.Sparse {
+			for ; next < b.size; next++ {
+				if _, err := fmt.Fprintf(bw, "IS\t%d\t0\t0\t0\t0\n", next); err != nil {
+					return
+				}
+			}
 		}
-		fmt.Fprintf(bw, "IS\t%d\t%d\t%d\t%d\t%d\n", k, total, inw, outw, oth)
+		fmt.Fprintf(bw, "IS\t%d\t%d\t%d\t%d\t%d\n", b.size, b.total(), b.inward, b.outward, b.other)
+		next = b.size + 1
 	}
 }
 
