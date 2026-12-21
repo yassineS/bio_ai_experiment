@@ -132,7 +132,9 @@ func samtoolsCells() []CellSpec {
 		{Tool: t, Name: "samtools_markdup", Subcommand: "markdup", Need: NeedFixmateBAM, Post: PostViewSAM,
 			OurArgs: []string{"markdup", phFixmateBAM, phOut}, WriteOut: ".bam"},
 		{Tool: t, Name: "samtools_calmd", Subcommand: "calmd", Need: NeedBAM | NeedRef, Post: PostStdout,
-			OurArgs: []string{"calmd", phBAM, phRef}},
+			OurArgs: []string{"calmd", "--no-PG", phBAM, phRef}},
+		stdout(t, "samtools_calmd_mask", "calmd masking", NeedBAM|NeedRef, "calmd", "--no-PG", "-edq", "-n2", phBAM, phRef),
+		stdout(t, "samtools_calmd_cram", "calmd CRAM", NeedCRAM|NeedRef, "calmd", "--no-PG", "--reference", phRef, "-@2", "-NQ", "-C50", phCRAM, phRef),
 
 		// Reconstruct the same gapped alignment from external and embedded references.
 		{Tool: t, Name: "samtools_depad_cram", Subcommand: "depad filtered CRAM output", Need: NeedPadded, Post: PostViewSAM, WriteOut: ".cram", NeedsCRAMEnv: true,

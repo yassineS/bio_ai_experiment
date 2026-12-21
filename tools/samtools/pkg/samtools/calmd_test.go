@@ -470,7 +470,7 @@ r_norg	0	chr1	1	60	10M	*	0	0	ACGTACGTAC	IIIIIIIIII	XX:i:5	NM:i:9
 }
 
 // TestCalmd_MaxNM verifies the -n flag masks the matching bases of a
-// high-NM read (SEQ -> '=', qual -> 0) while leaving a low-NM read and the
+// high-NM read (SEQ -> 'N', qual -> 0) while leaving a low-NM read and the
 // emitted NM/MD untouched.
 func TestCalmd_MaxNM(t *testing.T) {
 	// chr1 ref = ACGTACGTAC...
@@ -493,8 +493,8 @@ r_lo	0	chr1	1	60	10M	*	0	0	ACGTTCGTAC	IIIIIIIIII
 	if hi == nil {
 		t.Fatalf("r_hi missing")
 	}
-	if hi.Seq != "=T=====A==" {
-		t.Errorf("r_hi masked SEQ = %q, want %q", hi.Seq, "=T=====A==")
+	if hi.Seq != "NTNNNNNANN" {
+		t.Errorf("r_hi masked SEQ = %q, want %q", hi.Seq, "NTNNNNNANN")
 	}
 	wantQual := []byte{0, 40, 0, 0, 0, 0, 0, 40, 0, 0}
 	if !bytes.Equal(hi.Qual, wantQual) {

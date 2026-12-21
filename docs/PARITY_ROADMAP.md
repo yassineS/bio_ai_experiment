@@ -4014,12 +4014,11 @@ These are live-validated byte-for-byte against the upstream binary in
 `subfeatures_live_oracle_test.go::TestLiveCalmdKnobs` (records identical
 modulo the `@PG` line the Go port omits by design).
 
-**`calmd` deferred features** (accepted as CLI flags, behaviour partial):
+**`calmd` tag and header controls**:
 
-- **`-h` HASH_QNM** (hash-based query-name binarisation) — niche
-  upstream-only optimisation; not implemented.
-- **`-N` clear-MD/NM-bits**, **`--no-PG`** —
-  CLI-accepted-and-ignored stubs.
+- With input files, `-h` sets the unused HASH_QNM flag as in samtools 1.25.
+- `-N` disables MD/NM updates without disabling mismatch masking.
+- `--no-PG` suppresses the new program header.
 
 **`calmd` implemented post-MD/NM transforms** (`bam_md.c` upstream
 order — max-NM masking → write NM → write MD → DROP_TAG → BIN_QUAL):
@@ -4031,7 +4030,7 @@ order — max-NM masking → write NM → write MD → DROP_TAG → BIN_QUAL):
   `>= 3` maps to `qual/10*10 + 7` (integer division); lower values
   unchanged.
 - **`-n INT` max-NM** — for reads whose computed NM `>= INT`, masks
-  every matching M/=/X base (SEQ `->` `=`, quality `-> 0`); the
+  every matching M/=/X base (SEQ `->` `N`, quality `-> 0`); the
   emitted NM/MD are unaffected.
 
 **`import` deferred features**:

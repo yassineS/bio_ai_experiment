@@ -15,7 +15,7 @@
 //     to MD/NM beyond moving the reference pointer.
 //   - The final match-run counter is flushed at the end of the CIGAR.
 //
-// Unmapped records pass through unchanged. Records with seq "*" are passed
+// Unmapped records retain MD/NM. Records with seq "*" are passed
 // through unchanged (matching upstream which prints a warning and skips
 // them). Existing NM / MD aux tags are overwritten (with a stderr warning
 // if the new value differs, mirroring upstream's "different NM/MD" line).
@@ -38,6 +38,8 @@ import (
 // behaviour as a plain `samtools calmd in.bam ref.fa` invocation: update both
 // MD and NM, emit SAM text on stdout, leave matched bases intact.
 type CalmdOptions struct {
+	// PreserveMDNM suppresses changes to MD and NM (-N).
+	PreserveMDNM bool
 	// UseEqual rewrites match bases in the read sequence to '=' (the -e
 	// flag). When set, NM and MD are still computed against the original
 	// read base, only the emitted SEQ is rewritten.
@@ -74,7 +76,7 @@ type CalmdOptions struct {
 	// value >= 3 is mapped to qual/10*10 + 7.
 	BinQual bool
 	// MaxNM, when > 0, masks the matching bases of any read whose computed
-	// NM is >= MaxNM (the -n flag). Matching SEQ bases become '=' and their
+	// NM is >= MaxNM (the -n flag). Matching SEQ bases become 'N' and their
 	// qualities become 0. The emitted NM/MD are unaffected.
 	MaxNM int
 	// Threads is upstream's -@/--threads worker count. When > 1 it drives
@@ -100,7 +102,7 @@ func Calmd(in io.Reader, out io.Writer, refPath string, opts CalmdOptions, warnW
 	}
 	defer ra.Close()
 
-	r, err := alnio.NewReaderThreaded(in, "", ReadDecodeThreads(opts.Threads))
+	r, err := alnio.NewReaderThreaded(in, refPath, ReadDecodeThreads(opts.Threads))
 	if err != nil {
 		return fmt.Errorf("samtools calmd: open input: %w", err)
 	}
@@ -130,12 +132,40 @@ func Calmd(in io.Reader, out io.Writer, refPath string, opts CalmdOptions, warnW
 		return err
 	}
 
+	if err := calmdRecords(r, w, ra, opts, warnW); err != nil {
+		return err
+	}
+	return w.Close()
+}
+
+// RunCalmd recalculates tags using the shared alignment file options.
+func RunCalmd(path, refPath string, input AlignmentInput, output AlignmentOutput, opts CalmdOptions, warnW io.Writer) error {
+	ra, err := fasta.OpenRandomAccess(refPath)
+	if err != nil {
+		return err
+	}
+	defer ra.Close()
+	if output.Reference == "" {
+		output.Reference = refPath
+	}
+	r, err := input.open(path, output.Reference, output.Threads)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	h := r.Header()
+	output.addProgram(h)
+	return output.write(h, func(w sam.Writer) error { return calmdRecords(r, w, ra, opts, warnW) })
+}
+
+func calmdRecords(r sam.Reader, w sam.Writer, ra *fasta.RandomAccess, opts CalmdOptions, warnW io.Writer) error {
 	// Cache the reference sequence for the currently-active contig. Records
 	// in SAM/BAM coming out of `samtools sort` (or any other coordinate-
 	// sorted producer) are clustered by contig, so this single-slot cache
 	// hits the common case without bringing the whole reference into memory.
 	var curRef string
 	var curSeq []byte
+	var skipped int
 
 	for {
 		rec, err := r.Read()
@@ -146,6 +176,21 @@ func Calmd(in io.Reader, out io.Writer, refPath string, opts CalmdOptions, warnW
 			return err
 		}
 		if rec.IsUnmapped() || len(rec.Cigar) == 0 || rec.Seq == "" || rec.Seq == "*" {
+			if rec.RName != "" && rec.RName != "*" && (rec.Seq == "" || rec.Seq == "*") {
+				skipped++
+				if !opts.Quiet && warnW != nil {
+					fmt.Fprintf(warnW, "[bam_fillmd1] no sequence in alignment record for '%s' at %s:%d, skipped\n", rec.QName, rec.RName, rec.Pos)
+				}
+			}
+			// Placed unmapped mates still go through the final tag and quality pass.
+			if rec.RName != "" && rec.RName != "*" && rec.Seq != "" && rec.Seq != "*" {
+				if opts.DropTags {
+					dropOtherTags(rec)
+				}
+				if opts.BinQual {
+					binQual(rec)
+				}
+			}
 			if err := w.Write(rec); err != nil {
 				return err
 			}
@@ -176,7 +221,7 @@ func Calmd(in io.Reader, out io.Writer, refPath string, opts CalmdOptions, warnW
 			}
 		}
 		if opts.CapMapQ > 10 {
-			if q := baq.SamCapMapq(rec, curSeq, opts.CapMapQ); q >= 0 && int(rec.MapQ) > q {
+			if q := baq.SamCapMapq(rec, curSeq, opts.CapMapQ); int(rec.MapQ) > q {
 				rec.MapQ = uint8(q)
 			}
 		}
@@ -192,8 +237,10 @@ func Calmd(in io.Reader, out io.Writer, refPath string, opts CalmdOptions, warnW
 		if opts.MaxNM > 0 && nm >= opts.MaxNM {
 			maskMatches(rec, curSeq)
 		}
-		updateNMAux(rec, nm, opts.Quiet, warnW)
-		updateMDAux(rec, md, opts.Quiet, warnW)
+		if !opts.PreserveMDNM {
+			updateNMAux(rec, nm, opts.Quiet, warnW)
+			updateMDAux(rec, md, opts.Quiet, warnW)
+		}
 		if opts.DropTags {
 			dropOtherTags(rec)
 		}
@@ -204,7 +251,10 @@ func Calmd(in io.Reader, out io.Writer, refPath string, opts CalmdOptions, warnW
 			return err
 		}
 	}
-	return w.Close()
+	if skipped > 0 && warnW != nil {
+		fmt.Fprintf(warnW, "[calmd] Warning: %d records skipped due to no query sequence\n", skipped)
+	}
+	return nil
 }
 
 // fillMDNM computes rec's MD string and NM count against ref (0-based
@@ -284,7 +334,7 @@ func baseMatches(readByte, refByte byte) bool {
 	return readBase == refBase && readBase != 'N' && refBase != 'N'
 }
 
-// maskMatches rewrites every matching M/=/X-op SEQ base of rec to '=' and
+// maskMatches rewrites every matching M/=/X-op SEQ base of rec to 'N' and
 // sets its quality to 0, mirroring upstream's max-NM masking pass
 // (bam_md.c:135-155). The CIGAR walk and base-match test reuse the same
 // out-of-bounds break semantics and baseMatches comparison as fillMDNM.
@@ -306,7 +356,7 @@ func maskMatches(rec *sam.Record, ref []byte) {
 					break
 				}
 				if baseMatches(seq[qpos+j], ref[rpos+j]) {
-					seq[qpos+j] = '='
+					seq[qpos+j] = 'N'
 					if qpos+j < len(rec.Qual) {
 						rec.Qual[qpos+j] = 0
 					}

@@ -1314,11 +1314,11 @@ func runStats(args []string) int {
 const calmdUsage = `samtools calmd - compute MD + NM aux tags.
 
 Usage:
-  samtools calmd [options] <in.bam|in.sam> <ref.fa>
+  samtools calmd [options] <in.bam|in.sam|in.cram> <ref.fa>
 
 Walks each record's CIGAR against the reference FASTA, fills in or
 updates the MD:Z and NM:i auxiliary tags, and writes the records back
-out. Unmapped records pass through unchanged.
+out. Unmapped records retain their MD and NM tags.
 
 Options:
   -e             Replace MATCH bases in SEQ with '='.
@@ -1333,6 +1333,13 @@ Options:
   -q             Reduce base-quality resolution (qual/10*10+7 for qual>=3).
   -n INT         Mask matching bases of reads whose NM >= INT.
   -Q             Quiet: suppress per-record "different MD/NM" warnings.
+  -N             Leave existing MD/NM tags unchanged.
+  --no-PG        Do not append a program header.
+  --reference FILE       Reference for alignment I/O.
+  --input-fmt-option OPT Input format setting.
+  --output-fmt FORMAT    SAM, BAM or CRAM.
+  --output-fmt-option OPT Output format setting.
+  --verbosity INT        Diagnostic level.
   -@, --threads N  Worker threads for parallel BGZF (de)compression (I/O only).
   -o, --output PATH  Output path (default stdout).
   -h, --help     Show this help.
@@ -1351,7 +1358,6 @@ func runCalmd(args []string) int {
 		realnR   bool
 		extBAQ   bool
 		quiet    bool
-		threads  int
 		outPath  string
 		showHelp bool
 		showVer  bool
@@ -1372,11 +1378,13 @@ func runCalmd(args []string) int {
 	fs.BoolVar(&binQual, "q", false, "")
 	fs.IntVar(&maxNM, "n", 0, "")
 	fs.BoolVar(&quiet, "Q", false, "")
-	cliflag.IntVar(fs, &threads, "@", "threads", 0, "")
+	var input samtools.AlignmentInput
+	var output samtools.AlignmentOutput
+	flags := reportFlags{verbosity: 3}
+	alignmentOutputFlags(fs, &output)
+	alignmentInputFlags(fs, &flags, &input, &output)
+	fs.Func("verbosity", "Diagnostic level", flags.integer(&flags.verbosity, "verbosity"))
 	cliflag.StringVar(fs, &outPath, "o", "output", "", "")
-	// Accept-and-ignore stubs for upstream parity (see
-	// docs/PARITY_ROADMAP.md#samtools-calmd-deferred). Behaviour is
-	// deferred; flag parse must not hard-error.
 	var (
 		clearMDNM bool
 		capQ      int
@@ -1387,7 +1395,7 @@ func runCalmd(args []string) int {
 	fs.IntVar(&capQ, "C", 0, "")
 	fs.BoolVar(&noPG, "no-PG", false, "")
 	fs.BoolVar(&hashQNM, "hash-qnm", false, "")
-	fs.BoolVar(&showHelp, "h", false, "")
+	fs.BoolVar(&hashQNM, "h", false, "")
 	fs.BoolVar(&showHelp, "help", false, "")
 	fs.BoolVar(&showVer, "v", false, "")
 	fs.BoolVar(&showVer, "version", false, "")
@@ -1395,14 +1403,13 @@ func runCalmd(args []string) int {
 	// Route through cliflag.Parse so POSIX getopt-style short-flag bundling
 	// works the way upstream calmd's getopt parser (bam_md.c getopt
 	// "EqQreuNhbSC:n:Ad@:") accepts it. All upstream short flags are already
-	// registered above. (Our -h is help, whereas upstream -h is the HASH_QNM
-	// switch; the latter remains available as --hash-qnm.)
+	// registered above. Upstream parses -h but never uses HASH_QNM.
 	if err := cliflag.Parse(fs, args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		fmt.Fprint(os.Stderr, calmdUsage)
 		return 2
 	}
-	if showHelp {
+	if showHelp || (hashQNM && fs.NArg() == 0) {
 		fmt.Print(calmdUsage)
 		return 0
 	}
@@ -1418,16 +1425,23 @@ func runCalmd(args []string) int {
 	inPath := fs.Arg(0)
 	refPath := fs.Arg(1)
 	_ = sInFmt // we auto-detect
-	_ = clearMDNM
-	_ = noPG
-	_ = hashQNM
-	out, err := openOut(outPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools calmd: %v\n", err)
-		return 1
+	output.Path = outPath
+	if output.Format == "" {
+		output.Format = "sam"
+		if outBAM || uncomp {
+			output.Format = "bam"
+		}
 	}
-	defer out.Close()
+	if uncomp {
+		level := 0
+		output.BAMLevel = &level
+	}
+	if !noPG {
+		output.Command = strings.Join(append([]string{os.Args[0], "calmd"}, args...), " ")
+		output.Version = version
+	}
 	opts := samtools.CalmdOptions{
+		PreserveMDNM: clearMDNM,
 		UseEqual:     useEqual,
 		OutputBAM:    outBAM,
 		Uncompressed: uncomp,
@@ -1439,9 +1453,9 @@ func runCalmd(args []string) int {
 		DropTags:     dropTag,
 		BinQual:      binQual,
 		MaxNM:        maxNM,
-		Threads:      threads,
+		Threads:      output.Threads,
 	}
-	if err := samtools.CalmdFile(inPath, out, refPath, opts, os.Stderr); err != nil {
+	if err := samtools.RunCalmd(inPath, refPath, input, output, opts, os.Stderr); err != nil {
 		fmt.Fprintf(os.Stderr, "samtools calmd: %v\n", err)
 		return 1
 	}
