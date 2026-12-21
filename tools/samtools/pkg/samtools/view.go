@@ -514,12 +514,21 @@ func viewCRAMIndexed(inPath string, out io.Writer, opts ViewOptions, warnW io.Wr
 	if opts.MultiRegion {
 		queryRegions = mergeResolvedRegions(resolved)
 	}
-	for _, reg := range queryRegions {
+	for i, reg := range queryRegions {
 		recs, qerr := rr.Query(reg)
 		if qerr != nil {
 			return matched, qerr
 		}
 		for _, rec := range recs {
+			// A single alignment can span a gap between disjoint queries.
+			// If it starts before the preceding interval ends, it was
+			// already visited there. Do not deduplicate by name or content.
+			if opts.MultiRegion && i > 0 {
+				prev := queryRegions[i-1]
+				if prev.RefID == reg.RefID && rec.Pos <= int64(prev.End0) {
+					continue
+				}
+			}
 			pass, selectErr := opts.selectRecord(rec, sub, bedFilter, w)
 			if selectErr != nil {
 				return matched, selectErr

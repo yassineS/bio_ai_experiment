@@ -143,6 +143,28 @@ func stripMDNM(line string) string {
 	return strings.Join(kept, "\t")
 }
 
+func TestViewCRAMDisjointUpstream(t *testing.T) {
+	bin := upstreamSamtoolsBinary(t)
+	path, _, ref := cramRegionFixture(t)
+	regions := []string{"17:1-2", "17:8-9"}
+	for _, multi := range []bool{false, true} {
+		args := []string{"view", "-c", "-T", ref}
+		if multi {
+			args = append(args, "-M")
+		}
+		args = append(append(args, path), regions...)
+		want, err := exec.Command(bin, args...).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got bytes.Buffer
+		_, err = ViewFile(path, &got, ViewOptions{Regions: regions, Reference: ref, MultiRegion: multi, Count: true}, io.Discard)
+		if err != nil || got.String() != string(want) {
+			t.Fatalf("multi=%t: %q want %q (%v)", multi, got.String(), want, err)
+		}
+	}
+}
+
 // TestViewCRAMIndexedRegionUpstreamParity is the LIVE parity check for the
 // .crai-indexed CRAM region query wired into ViewFile. It builds (or reuses)
 // the vendored upstream samtools binary, encodes a multi-container CRAM, and
