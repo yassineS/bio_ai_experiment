@@ -1036,221 +1036,139 @@ type nopCloser struct {
 
 func (nopCloser) Close() error { return nil }
 
-const depthUsage = `samtools depth - print per-position depth across one or more BAMs.
-
-Usage:
-  samtools depth [options] <in1.bam> [<in2.bam> ...]
-
-Options:
-  -a, --all                 Emit positions with 0 depth too (within covered
-                            ranges). Repeatable: -aa (or -a -a) extends to every
-                            position of every reference, like -A.
-  -A, --all-trans           Emit every position of every reference.
-  -r, --region chr[:S-E]    Limit to region (chr name only or range).
-  -b, --bed FILE            Limit to BED regions.
-  -q, --min-BQ N            Skip bases with base quality below N (default 0).
-  -Q, --min-MQ N            Skip reads with mapping quality below N (default 0).
-  -l, --min-readlen N       Skip reads shorter than N query bases (default 0).
-  -f, --include-flags N     Require ALL these flag bits set (default 0).
-  -F, --exclude-flags N     Drop reads with ANY of these flag bits set (default 0x4).
-  -d, --max-depth N         Cap reported depth (0 = no cap).
-  -o, --output PATH         Output path (default stdout).
-  -@, --threads N           Accepted; single-threaded in v1.
-  -h, --help                Show this help.
-  -v, --version             Show version.
+const depthUsage = `Usage: samtools depth [options] <input> [...]
+  -a, -aa                 Include zero depths, twice for unused references
+  -r REGION               Query an indexed region
+  -b FILE                 Restrict positions to BED intervals
+  -f FILE                 Read input paths from FILE
+  -X                      Append one index path per input
+  -g FLAGS                Remove flags from the exclusion mask
+  -G, --excl-flags FLAGS  Add flags to UNMAP,SECONDARY,QCFAIL,DUP
+  --incl-flags FLAGS      Require at least one bit
+  --require-flags FLAGS   Require every bit
+  -H                      Include input filenames in the header
+  -l INT                  Minimum aligned query length
+  -q, --min-BQ INT        Minimum base quality
+  -Q, --min-MQ INT        Minimum mapping quality
+  -J                      Count deletions
+  -s                      Suppress overlapping mate bases
+  -o, --output FILE       Output file (default stdout)
+  --input-fmt-option OPT
+  --reference FILE
+  -@, --threads INT
+  --verbosity INT
+  -h, --help
+  -v, --version
 `
 
 func runDepth(args []string) int {
 	fs := flag.NewFlagSet("samtools depth", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	var (
-		allCount countFlag
-		allLong  bool
-		allTrans bool
-		regions  multiString
-		bedPath  string
-		minMAPQ  int
-		minBaseQ int
-		minReadL int
-		incFlags int
-		excFlags int
-		maxDepth int
-		outPath  string
-		threads  int
-		showHelp bool
-		showVer  bool
-	)
-	// Upstream depth treats -a as repeatable (bam2depth.c `opt.all_pos++`):
-	// one -a emits zero-depth positions inside covered regions; a second
-	// (-aa, or -a -a) extends to every reference position. Registering the
-	// short -a as a count flag lets cliflag.Parse expand the fused `-aa` to
-	// `-a -a` with the same meaning. The long --all spelling keeps the
-	// single-step behaviour; --all-trans / -A still force the all-references
-	// mode.
-	cliflag.Var(fs, &allCount, "a", "", "Emit zero-depth positions (repeat for all reference positions)")
-	cliflag.BoolVar(fs, &allLong, "", "all", false, "Emit zero-depth positions")
-	cliflag.BoolVar(fs, &allTrans, "A", "all-trans", false, "Emit every reference position")
-	cliflag.Var(fs, &regions, "r", "region", "")
-	cliflag.StringVar(fs, &bedPath, "b", "bed", "", "BED of regions")
-	// Upstream depth maps -q/--min-BQ to the BASE-quality threshold and
-	// -Q/--min-MQ to the MAPPING-quality threshold (bam2depth.c: case 'q' ->
-	// opt.min_qual, the per-base floor; case 'Q' -> opt.min_mqual, the read
-	// MAPQ floor). An earlier port had these reversed. Register the upstream
-	// long spellings (--min-BQ / --min-MQ) plus the legacy --min-baseq /
-	// --min-mapq aliases so older command lines still parse to the right knob.
-	cliflag.IntVar(fs, &minBaseQ, "q", "min-BQ", 0, "Min base quality")
-	cliflag.IntVar(fs, &minMAPQ, "Q", "min-MQ", 0, "Min MAPQ")
-	cliflag.IntVar(fs, &minBaseQ, "", "min-baseq", 0, "Min base quality (alias of --min-BQ)")
-	cliflag.IntVar(fs, &minMAPQ, "", "min-mapq", 0, "Min MAPQ (alias of --min-MQ)")
-	cliflag.IntVar(fs, &minReadL, "l", "min-readlen", 0, "Min read length")
-	cliflag.IntVar(fs, &incFlags, "f", "include-flags", 0, "Required flags")
-	cliflag.IntVar(fs, &excFlags, "F", "exclude-flags", int(samtools.DefaultDepthExcludeFlags), "Excluded flags")
-	cliflag.IntVar(fs, &maxDepth, "d", "max-depth", 0, "Max depth cap")
-	cliflag.StringVar(fs, &outPath, "o", "output", "", "Output path")
-	cliflag.IntVar(fs, &threads, "@", "threads", 0, "Threads (accepted, ignored)")
-	fs.BoolVar(&showHelp, "h", false, "")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "v", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-	// Upstream depth (bam2depth.c getopt "@:q:Q:JHd:m:l:g:G:o:ar:Xf:b:s")
-	// exposes a few short flags this port does not act on. Register them as
-	// accepted stubs (matching upstream where each is a no-op or unsupported
-	// here) so legacy command lines and bundled clusters parse:
-	//   -J  include deletions in the depth (upstream default is to skip them;
-	//       this port already counts coverage spans, so accepted no-op)
-	//   -s  remove overlapping mate bases (accepted no-op in v1)
-	//   -X  expect an explicit index-file argument (accepted no-op)
-
-	var (
-		depthInclDel   bool
-		depthRmOvl     bool
-		depthCustomIdx bool
-		depthHeader    bool
-	)
-	fs.BoolVar(&depthInclDel, "J", false, "")
-	fs.BoolVar(&depthRmOvl, "s", false, "")
-	fs.BoolVar(&depthCustomIdx, "X", false, "")
-	fs.BoolVar(&depthHeader, "H", false, "Emit column names")
-	var addExclude int
-	fs.IntVar(&addExclude, "G", 0, "Additional flags to exclude")
-
-	if err := cliflag.Parse(fs, args); err != nil {
-		if err == flag.ErrHelp {
-			fmt.Print(depthUsage)
-			return 0
-		}
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprint(os.Stderr, depthUsage)
-		return 2
+	fs.Usage = func() { fmt.Fprint(fs.Output(), depthUsage) }
+	var o samtools.DepthOptions
+	var all countFlag
+	var reg, list, outPath string
+	var config samtools.AlignmentOutput
+	cliflag.Var(fs, &all, "a", "all", "")
+	cliflag.BoolVar(fs, &o.AllTransPositions, "A", "all-trans", false, "")
+	cliflag.StringVar(fs, &reg, "r", "region", "", "")
+	cliflag.StringVar(fs, &o.BedPath, "b", "bed", "", "")
+	cliflag.StringVar(fs, &list, "f", "file-list", "", "")
+	cliflag.StringVar(fs, &outPath, "o", "output", "", "")
+	cliflag.IntVar(fs, &o.MinReadLen, "l", "min-readlen", 0, "")
+	cliflag.IntVar(fs, &o.MinBaseQ, "q", "min-BQ", 0, "")
+	cliflag.IntVar(fs, &o.MinMAPQ, "Q", "min-MQ", 0, "")
+	fs.IntVar(&o.MinBaseQ, "min-bq", 0, "")
+	fs.IntVar(&o.MinMAPQ, "min-mq", 0, "")
+	fs.BoolVar(&o.IncludeDeletions, "J", false, "")
+	fs.BoolVar(&o.RemoveOverlaps, "s", false, "")
+	fs.BoolVar(&o.Header, "H", false, "")
+	custom := fs.Bool("X", false, "")
+	o.ExcludeFlags = 0x704
+	for _, name := range []string{"g", "G", "excl-flags", "incl-flags", "require-flags", "include-flags", "F", "exclude-flags"} {
+		fs.Func(name, "", func(s string) error {
+			n, ok := samtools.ParseFlagWord(s)
+			if !ok {
+				return fmt.Errorf("unknown flag %q", s)
+			}
+			mask := uint16(n)
+			switch name {
+			case "g":
+				o.ExcludeFlags &^= mask
+			case "G", "excl-flags":
+				o.ExcludeFlags |= mask
+			case "incl-flags":
+				o.AnyFlags |= mask
+			case "require-flags", "include-flags":
+				o.IncludeFlags |= mask
+			default:
+				o.ExcludeFlags = mask
+			}
+			return nil
+		})
 	}
-	_ = depthInclDel
-	_ = depthRmOvl
-	_ = depthCustomIdx
-
-	if showHelp {
+	// Legacy depth limits have no effect in current samtools.
+	for _, name := range []string{"d", "m", "max-depth"} {
+		fs.String(name, "", "")
+	}
+	fs.StringVar(&config.Reference, "reference", "", "")
+	cliflag.IntVar(fs, &config.Threads, "@", "threads", 0, "")
+	fs.Int("verbosity", 3, "")
+	alignmentInputFlags(fs, &reportFlags{}, &o.Input, &config)
+	help := fs.Bool("help", false, "")
+	fs.BoolVar(help, "h", false, "")
+	ver := fs.Bool("version", false, "")
+	fs.BoolVar(ver, "v", false, "")
+	if err := cliflag.Parse(fs, args); err != nil {
+		return 1
+	}
+	if *help {
 		fmt.Print(depthUsage)
 		return 0
 	}
-	if showVer {
+	if *ver {
 		fmt.Println(version)
 		return 0
 	}
-	if fs.NArg() == 0 {
-		fmt.Fprintln(os.Stderr, "samtools depth: missing input file")
-		fmt.Fprint(os.Stderr, depthUsage)
-		return 2
+	o.AllPositions = all >= 1
+	o.AllTransPositions = o.AllTransPositions || all >= 2
+	if reg != "" {
+		o.Regions = []string{reg}
 	}
-
-	// Resolve the -a count, --all long flag, and -A/--all-trans into the two
-	// booleans the engine uses: any -a (or --all) → all positions inside
-	// covered regions; a second -a (i.e. -aa) or -A/--all-trans → every
-	// reference position.
-	allPos := allCount >= 1 || allLong
-	if allCount >= 2 {
-		allTrans = true
-	}
-
-	// Resolve the effective inflate worker count once: a default (no -@)
-	// opts into parallel BGZF decode across cores. The same resolved value
-	// gates the raw open below and is handed to samtools.Depth.
-	effThreads := samtools.ReadDecodeThreads(threads)
-
-	opts := samtools.DepthOptions{
-		AllPositions:      allPos,
-		AllTransPositions: allTrans,
-		Regions:           []string(regions),
-		BedPath:           bedPath,
-		MinMAPQ:           uint8(minMAPQ),
-		MinBaseQ:          uint8(minBaseQ),
-		MinReadLen:        minReadL,
-		IncludeFlags:      uint16(incFlags),
-		ExcludeFlags:      uint16(excFlags),
-		MaxDepth:          maxDepth,
-		Threads:           effThreads,
-	}
-
-	opts.ExcludeFlags |= uint16(addExclude)
+	o.Reference, o.Threads = config.Reference, config.Threads
 	paths := fs.Args()
-	readers := make([]io.Reader, 0, len(paths))
-	closers := make([]io.Closer, 0, len(paths))
-	for _, path := range paths {
-		// When parallel decode is in effect (resolved threads >= 2) open the
-		// file raw so samtools.Depth can inflate the BGZF blocks in parallel;
-		// otherwise use the decompressing opener. The per-position depth output
-		// is identical for both paths.
-		var (
-			r   io.ReadCloser
-			err error
-		)
-		if effThreads >= 2 {
-			r, err = iohelper.OpenRaw(path)
-		} else {
-			r, err = iohelper.OpenReader(path)
-		}
-		if err != nil {
-			for _, c := range closers {
-				_ = c.Close()
-			}
-			fmt.Fprintf(os.Stderr, "samtools depth: %v\n", err)
+	if list != "" {
+		if *custom {
+			fmt.Fprintln(os.Stderr, "samtools depth: -f cannot be combined with -X")
 			return 1
 		}
-		readers = append(readers, r)
-		closers = append(closers, r)
-	}
-	out, err := openOut(outPath)
-	if err != nil {
-		for _, c := range closers {
-			_ = c.Close()
-		}
-		fmt.Fprintf(os.Stderr, "samtools depth: %v\n", err)
-		return 1
-	}
-	defer out.Close()
-
-	if depthHeader {
-		if _, err := fmt.Fprintln(out, "#CHROM\tPOS\t"+strings.Join(paths, "\t")); err != nil {
-			for _, c := range closers {
-				_ = c.Close()
-			}
+		p, err := samtools.LoadFOFN(list)
+		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
+		paths = p
 	}
-	// With an -r region query against on-disk inputs, DepthFile seeks straight
-	// to the indexed BGZF chunks (a sibling .csi / .bai) so only the region's
-	// blocks are inflated, falling back to the linear scan over the readers we
-	// already opened when no index is usable. The streaming Depth handles every
-	// other case (no region, stdin, -b BED, -A). DepthFile owns its own seek
-	// handles; the readers above remain the fallback source it reuses.
-	if err := samtools.DepthFile(paths, readers, out, opts); err != nil {
-		for _, c := range closers {
-			_ = c.Close()
+	if *custom {
+		if len(paths)%2 != 0 {
+			fmt.Fprintln(os.Stderr, "samtools depth: -X expects one index per input")
+			return 1
 		}
-		fmt.Fprintf(os.Stderr, "samtools depth: %v\n", err)
+		paths, o.Indexes = paths[:len(paths)/2], paths[len(paths)/2:]
+	}
+	if len(paths) == 0 {
+		fs.Usage()
 		return 1
 	}
-	for _, c := range closers {
-		_ = c.Close()
+	out, err := openOut(outPath)
+	if err == nil {
+		err = samtools.DepthFiles(paths, out, o)
+		if closeErr := out.Close(); err == nil {
+			err = closeErr
+		}
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "samtools depth:", err)
+		return 1
 	}
 	return 0
 }

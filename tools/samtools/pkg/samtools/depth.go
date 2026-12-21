@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/alnio"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bed"
@@ -39,6 +40,11 @@ const DefaultDepthExcludeFlags uint16 = sam.FlagUnmapped | sam.FlagSecondary | s
 
 // DepthOptions configures the behaviour of Depth.
 type DepthOptions struct {
+	Input                                    AlignmentInput
+	Reference                                string
+	Indexes                                  []string
+	Header, IncludeDeletions, RemoveOverlaps bool
+	AnyFlags                                 uint16
 	// AllPositions, when true, emits positions with zero depth that fall
 	// inside the regions actually covered by at least one read (matches
 	// upstream `-a/--all`).
@@ -53,21 +59,20 @@ type DepthOptions struct {
 	BedPath string
 	// MinMAPQ skips reads with MAPQ < this value. Upstream exposes this as
 	// `-Q`/`--min-MQ` (bam2depth.c opt.min_mqual).
-	MinMAPQ uint8
+	MinMAPQ int
 	// MinBaseQ skips bases with quality < this value. Upstream exposes this
 	// as `-q`/`--min-BQ` (bam2depth.c opt.min_qual).
-	MinBaseQ uint8
+	MinBaseQ int
 	// MinReadLen skips reads shorter than this (after CIGAR query-length)
 	// (CLI `-l`).
 	MinReadLen int
-	// IncludeFlags requires ALL these flag bits to be set (CLI `-f`).
+	// IncludeFlags requires all bits in --require-flags.
 	IncludeFlags uint16
-	// ExcludeFlags drops reads with ANY of these flag bits set (CLI `-F`,
-	// default 0x4 unmapped).
+	// ExcludeFlags drops reads matching any bit after -g and -G.
 	ExcludeFlags uint16
-	// MaxDepth, when > 0, caps reported depth (CLI `-d`).
+	// MaxDepth is a library-only cap. Upstream ignores -d and -m.
 	MaxDepth int
-	// Threads is accepted for compatibility; v1 is single-threaded.
+	// Threads controls input decoding.
 	Threads int
 }
 
@@ -126,6 +131,71 @@ func Depth(inputs []io.Reader, out io.Writer, opts DepthOptions) error {
 // DepthFile (the indexed seek-and-scan readers), so the aggregation, region
 // clamping and output are byte-identical regardless of how the records were
 // sourced.
+// DepthFiles opens SAM, BAM or CRAM paths, applying indexed queries before
+// merging positions. A separate counter column is retained for each input.
+func DepthFiles(paths []string, out io.Writer, opts DepthOptions) error {
+	if len(opts.Indexes) > 0 && len(opts.Indexes) != len(paths) {
+		return fmt.Errorf("expected one index per input")
+	}
+	readers := make([]sam.Reader, len(paths))
+	mask := 0x2e // FLAG, RNAME, POS, CIGAR
+	if opts.RemoveOverlaps {
+		mask |= 0xc1
+	}
+	if opts.MinMAPQ != 0 {
+		mask |= 0x10
+	}
+	if opts.MinReadLen != 0 {
+		mask |= 0x200
+	}
+	if opts.MinBaseQ != 0 {
+		mask |= 0x400
+	}
+	opts.Input.RequiredFields = &mask
+	opts.Input.DisableMDNM = true
+	for i, path := range paths {
+		if len(opts.Regions) > 0 {
+			index := ""
+			if len(opts.Indexes) > 0 {
+				index = opts.Indexes[i]
+			}
+			r, c, err := opts.Input.openIndexed(path, opts.Reference, index, opts.Regions)
+			if err != nil {
+				return err
+			}
+			defer c.Close()
+			readers[i] = r
+		} else {
+			r, err := opts.Input.open(path, opts.Reference, ReadDecodeThreads(opts.Threads))
+			if err != nil {
+				return err
+			}
+			defer r.Close()
+			readers[i] = r
+		}
+	}
+	if opts.Header {
+		if _, err := fmt.Fprint(out, "#CHROM\tPOS"); err != nil {
+			return err
+		}
+		// samtools 1.25 uses the final N arguments for -H, which are
+		// the custom index names when -X is present.
+		labels := paths
+		if len(opts.Indexes) > 0 {
+			labels = opts.Indexes
+		}
+		for _, path := range labels {
+			if _, err := fmt.Fprintf(out, "\t%s", path); err != nil {
+				return err
+			}
+		}
+		if _, err := fmt.Fprintln(out); err != nil {
+			return err
+		}
+	}
+	return depthFromReaders(readers, out, opts)
+}
+
 func depthFromReaders(readers []sam.Reader, out io.Writer, opts DepthOptions) error {
 	if len(readers) == 0 {
 		return fmt.Errorf("samtools depth: no inputs")
@@ -194,7 +264,7 @@ func newDepthSource(rd sam.Reader, hdr *sam.Header, opts DepthOptions) *depthSou
 	s.needQ = opts.MinBaseQ > 0
 	if rd, ok := rd.(interface {
 		ReadDepthInto(*sam.Record, bool) error
-	}); ok {
+	}); ok && !opts.RemoveOverlaps && opts.MinReadLen <= 0 {
 		s.readDepth = rd.ReadDepthInto
 	}
 	if ri, ok := rd.(interface{ ReadInto(*sam.Record) error }); ok {
@@ -279,7 +349,8 @@ type depthStream struct {
 	span  [][]int32
 	// endPos[i] is one past the furthest reference position any read from
 	// input i has reached on the current reference (absolute coordinate).
-	endPos []int
+	endPos   []int
+	overlaps []map[string]int
 
 	lastOutput int // next absolute position not yet emitted on the current ref
 	curRef     int // header index of the reference being processed, or -1
@@ -304,6 +375,7 @@ func newDepthStream(bw *bufio.Writer, hdr *sam.Header, region depthRegion, opts 
 		curRef:     -1,
 		lastOutput: 0,
 		endPos:     make([]int, n),
+		overlaps:   make([]map[string]int, n),
 	}
 }
 
@@ -444,12 +516,15 @@ func (st *depthStream) closeRef(nextTid int) error {
 
 	// Under -aa (AllTrans) without a region restriction, zero-fill any
 	// references wholly skipped between curRef and nextTid.
-	if st.opts.AllTransPositions && len(st.opts.Regions) == 0 && st.opts.BedPath == "" {
+	if st.opts.AllTransPositions && len(st.opts.Regions) == 0 {
 		from := 0
 		if st.curRef >= 0 {
 			from = st.curRef + 1
 		}
 		for r := from; r < nextTid && r < len(st.hdr.Refs); r++ {
+			if !st.selected(r) {
+				continue
+			}
 			st.curRef = r
 			st.refName = st.hdr.Refs[r].Name
 			st.loadIntervals(r)
@@ -470,7 +545,7 @@ func (st *depthStream) finish() error {
 	}
 	// -a/-aa with a region but no reads at all: zero-fill the region. Matches
 	// bam2depth.c's "-a or -aa without a single read being output yet" branch.
-	if st.curRef < 0 && st.includeZeros() && (len(st.opts.Regions) > 0 || st.opts.BedPath != "" || st.opts.AllTransPositions) {
+	if st.curRef < 0 && st.includeZeros() && len(st.opts.Regions) > 0 {
 		for _, name := range st.region.names {
 			tid := st.hdr.RefIndex(name)
 			if tid < 0 {
@@ -496,10 +571,9 @@ func (st *depthStream) accumulate(rec *sam.Record, file int) error {
 		return nil
 	}
 	pos0 := int(rec.Pos) - 1
-	endPos := pos0
-	if n := rec.Cigar.ReferenceLength(); n > 0 {
-		endPos = pos0 + n // 0-based, one past end
-	}
+	// A placed unmapped read admitted by -g UNMAP spans one zero-depth
+	// position even with an empty CIGAR (bam_endpos).
+	endPos := int(rec.EndPosition())
 	// Clip the read end to the region end if one is set.
 	if hi := st.refEnd(); hi >= 0 && endPos > hi {
 		endPos = hi
@@ -519,7 +593,22 @@ func (st *depthStream) accumulate(rec *sam.Record, file int) error {
 		st.span[file][i&st.mask] = 0
 	}
 
-	st.addReadDepthRing(rec, file, pos0, endPos)
+	clipUntil := 0
+	if st.opts.RemoveOverlaps && rec.IsPaired() && !rec.IsMateUnmapped() {
+		pairs := st.overlaps[file]
+		if prev, found := pairs[rec.QName]; found {
+			clipUntil = prev
+			delete(pairs, rec.QName)
+		} else if rec.PNext == 0 || (rec.RNext == "=" || rec.RNext == rec.RName) && rec.PNext-1 <= rec.EndPosition() {
+			if pairs == nil {
+				pairs = make(map[string]int)
+				st.overlaps[file] = pairs
+			}
+			// ReadInto lends us a view of the reusable BAM decode buffer.
+			pairs[strings.Clone(rec.QName)] = int(rec.EndPosition())
+		}
+	}
+	st.addReadDepthRing(rec, file, clipUntil, endPos)
 
 	if st.endPos[file] < endPos {
 		st.endPos[file] = endPos
@@ -532,7 +621,7 @@ func (st *depthStream) accumulate(rec *sam.Record, file int) error {
 // CIGAR accounting (M/=/X add filtered depth and span; D/N add span only;
 // I/S consume query only; H/P ignored) but writes directly into the sliding
 // ring instead of a per-interval difference array.
-func (st *depthStream) addReadDepthRing(rec *sam.Record, file, beg0, regionEnd int) {
+func (st *depthStream) addReadDepthRing(rec *sam.Record, file, clipUntil, regionEnd int) {
 	depth := st.depth[file]
 	span := st.span[file]
 	mask := st.mask
@@ -550,9 +639,12 @@ func (st *depthStream) addReadDepthRing(rec *sam.Record, file, beg0, regionEnd i
 			lo, hi := clip(runBeg, runEnd, regionEnd)
 			for p := lo; p < hi; p++ {
 				span[p&mask]++
+				if p < clipUntil {
+					continue
+				}
 				if hasQual {
 					qIdx := queryPos + (p - runBeg)
-					if qIdx >= 0 && qIdx < len(rec.Qual) && rec.Qual[qIdx] < minQ {
+					if qIdx >= 0 && qIdx < len(rec.Qual) && int(rec.Qual[qIdx]) < minQ {
 						continue
 					}
 				}
@@ -563,13 +655,17 @@ func (st *depthStream) addReadDepthRing(rec *sam.Record, file, beg0, regionEnd i
 		case sam.CigarInsertion, sam.CigarSoftClip:
 			queryPos += l
 		case sam.CigarDeletion, sam.CigarSkipped:
-			// Deletions and reference skips consume reference and extend the
-			// read's covered span (they print as depth 0) but add no depth.
+			// With -J, a deletion borrows the following base quality. A
+			// trailing deletion has no following base and always passes.
+			count := op.Op() == sam.CigarDeletion && st.opts.IncludeDeletions && (!hasQual || queryPos >= len(rec.Qual) || int(rec.Qual[queryPos]) >= minQ)
 			runBeg := refPos
 			runEnd := refPos + l
 			lo, hi := clip(runBeg, runEnd, regionEnd)
 			for p := lo; p < hi; p++ {
 				span[p&mask]++
+				if count && p >= clipUntil {
+					depth[p&mask]++
+				}
 			}
 			refPos += l
 		case sam.CigarHardClip, sam.CigarPadding:
@@ -787,13 +883,39 @@ func keepDepthRecord(rec *sam.Record, opts DepthOptions) bool {
 	if opts.ExcludeFlags != 0 && rec.Flag&opts.ExcludeFlags != 0 {
 		return false
 	}
-	if opts.MinMAPQ > 0 && rec.MapQ < opts.MinMAPQ {
+	if opts.AnyFlags != 0 && rec.Flag&opts.AnyFlags == 0 {
 		return false
 	}
-	if opts.MinReadLen > 0 && rec.Cigar.QueryLength() < opts.MinReadLen {
+	if opts.MinMAPQ > 0 && int(rec.MapQ) < opts.MinMAPQ {
+		return false
+	}
+	if opts.MinReadLen > 0 && depthQueryLen(rec) < opts.MinReadLen {
 		return false
 	}
 	return true
+}
+
+// depthQueryLen excludes terminal soft clips but includes insertions.
+func depthQueryLen(r *sam.Record) int {
+	n := max(len(r.Seq), r.SeqLen)
+	if n == 0 {
+		for _, op := range r.Cigar {
+			switch op.Op() {
+			case sam.CigarMatch, sam.CigarEqual, sam.CigarMismatch, sam.CigarInsertion:
+				n += int(op.Length())
+			}
+		}
+		return n
+	}
+	i := 0
+	for i < len(r.Cigar) && r.Cigar[i].Op() == sam.CigarSoftClip {
+		n -= int(r.Cigar[i].Length())
+		i++
+	}
+	for j := len(r.Cigar) - 1; j > i && r.Cigar[j].Op() == sam.CigarSoftClip; j-- {
+		n -= int(r.Cigar[j].Length())
+	}
+	return n
 }
 
 // resolveDepthRegion produces the set of [chrom, beg0, end0) intervals we
@@ -816,10 +938,6 @@ func resolveDepthRegion(opts DepthOptions, hdr *sam.Header) (depthRegion, error)
 	}
 
 	switch {
-	case opts.AllTransPositions:
-		for _, r := range hdr.Refs {
-			out.byRef[r.Name] = nil // sentinel: "all positions"
-		}
 	case opts.BedPath != "" || len(opts.Regions) > 0:
 		if opts.BedPath != "" {
 			f, err := os.Open(opts.BedPath)
@@ -846,13 +964,27 @@ func resolveDepthRegion(opts DepthOptions, hdr *sam.Header) (depthRegion, error)
 			if rerr != nil {
 				return out, rerr
 			}
+			if len(resolved) == 0 {
+				return out, fmt.Errorf("unknown region %q", opts.Regions[0])
+			}
+			bedIntervals := out.byRef
+			out.byRef = map[string][][2]int{}
 			for _, r := range resolved {
 				end0 := r.End0
 				if end0 > 1<<29 {
 					// open-ended — clamp to the reference length.
 					end0 = int(refLength(hdr, r.Region.Chrom))
 				}
-				add(r.Region.Chrom, r.Beg0, end0)
+				if opts.BedPath == "" {
+					add(r.Region.Chrom, r.Beg0, end0)
+					continue
+				}
+				for _, iv := range bedIntervals[r.Region.Chrom] {
+					lo, hi := max(iv[0], r.Beg0), min(iv[1], end0)
+					if lo < hi {
+						add(r.Region.Chrom, lo, hi)
+					}
+				}
 			}
 		}
 	default:
