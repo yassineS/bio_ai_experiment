@@ -13,6 +13,8 @@ func TestHeadCLIOptionLimits(t *testing.T) {
 		headers, records uint64
 	}{
 		{[]string{"-h0", "-n03"}, 0, 3},
+		{[]string{"-h2junk", "-n3", "-n", "bad"}, 2, 0},
+		{[]string{"-h18446744073709551616"}, ^uint64(0), 0},
 		{[]string{"--headers", "-1", "--records=0x11"}, ^uint64(0), 17},
 		{[]string{"--header=010", "--rec", "-1"}, 8, ^uint64(0)},
 		{[]string{"-n", "-1", "-h", "0x10"}, 16, ^uint64(0)},

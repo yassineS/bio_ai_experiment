@@ -59,8 +59,11 @@ func samtoolsCells() []CellSpec {
 
 		// Alignment metadata, checksums and record transformations.
 		stdout(t, "samtools_head", "head -h -n", NeedBAM, "head", "-h", "3", "-n", "100", phBAM),
+		stdout(t, "samtools_head_filter", "head filtered records", NeedBAM, "head", "--headers=1", "--records=100", "--threads", "2", "--verbosity", "1", "--input-fmt-option", "filter=mapq>=30 && flag.read1", phBAM),
+		stdout(t, "samtools_head_fields", "head CRAM field mask", NeedCRAM|NeedRef, "head", "--reference", phRef, "-@2", "-h0", "-n100", "--input-fmt-option", "required_fields=1", "--input-fmt-option", "decode_md=0", phCRAM),
 		stdout(t, "samtools_head_cram", "head -T", NeedCRAM|NeedRef, "head", "-T", phRef, "-h", "0", "-n", "100", phCRAM),
 		stdout(t, "samtools_samples", "samples -h -i", NeedBAM, "samples", "-h", "-i", phBAM),
+		stdout(t, "samtools_samples_refs", "samples indexed BAM and CRAM", NeedBAM|NeedCRAM|NeedRef, "samples", "-hi", "-T", "ID", "-f", phRef, phBAM, phCRAM),
 		stdout(t, "samtools_checksum", "checksum -a", NeedBAM, "checksum", "-a", phBAM),
 		stdout(t, "samtools_cram_size_default", "cram-size", NeedCRAM, "cram-size", phCRAM),
 		stdout(t, "samtools_cram_size_encodings", "cram-size -e", NeedCRAM, "cram-size", "-e", phCRAM),

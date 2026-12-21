@@ -20,11 +20,14 @@ func headLimit(dst *uint64) func(string) error {
 	return func(s string) error {
 		match := headNumber.FindStringSubmatch(s)
 		if match == nil {
-			return fmt.Errorf("invalid count %q", s)
+			*dst = 0
+			return nil
 		}
 		n, err := strconv.ParseUint(match[2], 0, 64)
 		if err != nil {
-			return err
+			// strtoull saturates on overflow, even for negative input.
+			*dst = ^uint64(0)
+			return nil
 		}
 		if match[1] == "-" {
 			n = -n
@@ -91,29 +94,26 @@ func runHead(args []string) int {
 		})
 	}
 	fs.Func("input-fmt-option", "Input format option", func(s string) error {
-		key, value, ok := strings.Cut(s, "=")
-		switch key {
-		case "decode_md", "DECODE_MD":
-			if !ok {
-				value = "1"
-			}
-			v, err := strconv.ParseInt(value, 10, 32)
-			if err == nil && (v == 0 || v == 1) {
-				opts.SkipMDNM = v == 0
-				return nil
-			}
-		case "reference", "REFERENCE":
-			if ok && value != "" {
-				opts.Reference = value
-				return nil
-			}
-		case "ignore_md5", "IGNORE_MD5":
-			// The decoder always verifies reference digests.
-			if value == "0" {
-				return nil
-			}
+		key, value, err := parseCountFormat(s)
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("unsupported input option %q", s)
+		switch key {
+		case "decode_md":
+			opts.SkipMDNM = value == "0"
+		case "reference":
+			opts.Reference = value
+		case "filter":
+			opts.Filter = &value
+		case "required_fields":
+			mask, _ := strconv.Atoi(value)
+			opts.RequiredFields = &mask
+		case "ignore_md5":
+			opts.IgnoreMD5 = value == "1"
+		case "nthreads":
+			opts.Threads, _ = strconv.Atoi(value)
+		}
+		return nil
 	})
 	fs.Usage = func() { fmt.Fprintln(fs.Output(), "Usage: samtools head [options] [FILE]"); fs.PrintDefaults() }
 	if err := cliflag.Parse(fs, headArgs(fs, args)); err != nil {

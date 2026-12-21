@@ -15,6 +15,9 @@ type HeadOptions struct {
 	SkipMDNM         bool
 	Reference        string
 	Threads          int
+	Filter           *string
+	RequiredFields   *int
+	IgnoreMD5        bool
 }
 
 // Head prints a prefix of the original header and the first requested records.
@@ -24,6 +27,17 @@ func Head(path string, out io.Writer, opts HeadOptions) error {
 		return err
 	}
 	defer r.Close()
+	if cr, ok := r.(interface {
+		SetRequiredFields(int) error
+		SetIgnoreMD5(bool)
+	}); ok {
+		cr.SetIgnoreMD5(opts.IgnoreMD5)
+		if opts.RequiredFields != nil {
+			if err := cr.SetRequiredFields(*opts.RequiredFields); err != nil {
+				return err
+			}
+		}
+	}
 	if opts.SkipMDNM {
 		if cr, ok := r.(interface{ DisableMDNM() }); ok {
 			cr.DisableMDNM()
@@ -42,7 +56,8 @@ func Head(path string, out io.Writer, opts HeadOptions) error {
 	if err := w.WriteHeader(&hdr); err != nil {
 		return err
 	}
-	for n := uint64(0); n < opts.Records; n++ {
+	var keep func(*sam.Record) (bool, error)
+	for n := uint64(0); n < opts.Records; {
 		rec, err := r.Read()
 		if err == io.EOF {
 			break
@@ -53,9 +68,27 @@ func Head(path string, out io.Writer, opts HeadOptions) error {
 			}
 			return err
 		}
+		if opts.Filter != nil {
+			if keep == nil {
+				keep, err = compileRecordFilter(*opts.Filter, r.Header())
+				if err != nil {
+					w.Close()
+					return err
+				}
+			}
+			pass, err := keep(rec)
+			if err != nil {
+				w.Close()
+				return err
+			}
+			if !pass {
+				continue
+			}
+		}
 		if err := w.Write(rec); err != nil {
 			return err
 		}
+		n++
 	}
 	return w.Close()
 }

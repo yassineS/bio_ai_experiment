@@ -14,9 +14,19 @@ func TestFlags(t *testing.T) {
 	if err == nil || out.String() != want {
 		t.Fatalf("got %q, err %v", out.String(), err)
 	}
-	for _, arg := range []string{"-1", "READ", "PAIRED,", "dup,,read1", "bad"} {
+	for _, arg := range []string{"-1", "0x80000000", "4294967295", "READ", "PAIRED,", "dup,,read1", "bad"} {
 		if _, ok := parseFlagWord(arg); ok {
 			t.Errorf("accepted %q", arg)
+		}
+	}
+}
+
+func TestFlagsLongToInt(t *testing.T) {
+	for arg, want := range map[string]int{
+		"0x100000000": 0, "4294967297": 1, "-4294967295": 1, "-9223372036854775809": 0,
+	} {
+		if got, ok := parseFlagWord(arg); !ok || got != want {
+			t.Errorf("%s: got %d, %t, want %d", arg, got, ok, want)
 		}
 	}
 }

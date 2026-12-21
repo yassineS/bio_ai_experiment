@@ -29,8 +29,11 @@ var flagNumber = regexp.MustCompile(`^[+-]?(?:0[xX][[:xdigit:]]+|0[0-7]*|[1-9][0
 
 func parseFlagWord(arg string) (int, bool) {
 	if prefix := flagNumber.FindString(strings.TrimLeft(arg, " \t\n\r\v\f")); prefix != "" {
-		n, err := strconv.ParseInt(prefix, 0, 32)
-		return int(n), err == nil && n >= 0
+		// strtol saturates at the signed long limits before htslib
+		// narrows the result to a C int and checks its sign.
+		n, _ := strconv.ParseInt(prefix, 0, 64)
+		word := int32(n)
+		return int(word), word >= 0
 	}
 	if arg == "" {
 		return 0, true
