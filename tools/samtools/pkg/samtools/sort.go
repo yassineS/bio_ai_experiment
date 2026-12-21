@@ -31,10 +31,22 @@ const (
 	// numbers; string tags compare lexicographically; floats compare
 	// numerically; absent tags sort last.
 	SortByTag
+	// SortTemplate orders by both unclipped template endpoints.
+	SortTemplate
+	// SortMinHash clusters unplaced reads by sequence minimiser.
+	SortMinHash
 )
 
 // SortOptions configures the external-merge sort pipeline.
 type SortOptions struct {
+	// Secondary selects the tie-break order for tag sorting.
+	Secondary SortOrder
+	// MinRef, Kmer, Window, ForwardOnly and Squash configure minimiser sorting.
+	MinRef              string
+	Kmer, Window        int
+	ForwardOnly, Squash bool
+	output              *AlignmentOutput
+	placed              bool
 	// Order picks the sort key.
 	Order SortOrder
 	// Tag is the two-letter aux tag used when Order == SortByTag.
@@ -61,7 +73,7 @@ type SortOptions struct {
 	// BAM output in parallel; the decoded records are byte-identical to the
 	// single-threaded path. It has no effect on SAM output.
 	Threads int
-	// NoPG is accepted but is a no-op (we don't inject @PG lines anyway).
+	// NoPG suppresses CLI program metadata.
 	NoPG bool
 }
 
@@ -98,24 +110,60 @@ func Sort(in io.Reader, out io.Writer, opts SortOptions) error {
 	// docs/PARITY_ROADMAP.md.
 	budget := opts.MaxMemBytes
 
-	// Decode the input with block-parallel BGZF inflation when -@/--threads
-	// asks for it. sort retains every record (it buffers and spills them), so
-	// it reads via Read() — which returns a fresh record each call — and never
-	// uses the allocation-free ReadInto fast path; the threaded reader is a
-	// drop-in here. The decoded record stream is byte-for-byte identical for any
-	// thread count, so the sorted output is unchanged; -@ only overlaps input
-	// inflation with the sort/spill work. opts.Threads is honoured verbatim
-	// (not widened to NumCPU): with no -@ it is 0/1 and NewReaderThreaded falls
-	// back to the existing single-threaded sam.NewReader path, so the default is
-	// behaviour-, output-, and performance-identical to before.
 	r, err := alnio.NewReaderThreaded(in, "", opts.Threads)
 	if err != nil {
 		return err
 	}
-	if rc, ok := r.(io.Closer); ok {
-		defer rc.Close()
+	if closer, ok := r.(io.Closer); ok {
+		defer closer.Close()
 	}
+	return sortReader(r, out, opts, budget)
+}
+
+// SortFile sorts a named alignment input and optionally indexes the closed output.
+func SortFile(path string, input AlignmentInput, out AlignmentOutput, opts SortOptions, writeIndex bool) error {
+	if opts.Order == SortByTag {
+		// The CLI consumes two bytes, padding a short tag with NUL.
+		// An incomplete tag cannot match any record.
+		opts.Tag = (opts.Tag + "\x00\x00")[:2]
+	}
+	dst, index, explicit := strings.Cut(out.Path, "##idx##")
+	if writeIndex && explicit && (index == "" || index == path || index == dst) {
+		return errors.New("invalid index path")
+	}
+	out.Path = dst
+	if out.Format == "" && !strings.HasSuffix(dst, ".sam") && !strings.HasSuffix(dst, ".sam.gz") && !strings.HasSuffix(dst, ".cram") {
+		out.Format = "bam"
+	}
+	if opts.CompressLevel >= 0 {
+		level := min(opts.CompressLevel, 9)
+		out.BAMLevel = &level
+	}
+	opts.Threads = out.Threads
+	opts.output = &out
+	r, err := input.open(path, out.Reference, out.Threads)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	budget := opts.MaxMemBytes
+	if budget <= 0 {
+		budget = SortDefaultMem
+	}
+	if err := sortReader(r, nil, opts, budget); err != nil {
+		return err
+	}
+	if writeIndex && dst != "" && dst != "-" && (opts.Order == SortCoordinate || opts.Order == SortMinHash) {
+		return IndexFile(dst, index, IndexOptions{SelectCSI: !strings.HasSuffix(index, ".bai")})
+	}
+	return nil
+}
+
+func sortReader(r sam.Reader, out io.Writer, opts SortOptions, budget int64) error {
 	hdr := r.Header()
+	if opts.output != nil && !opts.NoPG {
+		opts.output.addProgram(hdr)
+	}
 	// Build a reference-name → refID map for coordinate sort.
 	refIndex := make(map[string]int, len(hdr.Refs))
 	for i, ref := range hdr.Refs {
@@ -146,7 +194,7 @@ func Sort(in io.Reader, out io.Writer, opts SortOptions) error {
 	// trip that dominated the profile. The first raw read also doubles as the
 	// probe: ErrNoRawRead (returned without consuming input) means SAM/CRAM
 	// input, so we fall through to the decode path below with the stream intact.
-	if rr, ok := r.(rawReader); ok {
+	if rr, ok := r.(rawReader); ok && opts.Order != SortTemplate && opts.Order != SortMinHash && !(opts.Order == SortByTag && opts.Secondary != SortCoordinate) {
 		first, ferr := rr.ReadRaw()
 		if ferr == nil || ferr == io.EOF {
 			return sortPacked(rr, first, ferr, out, hdr, opts, budget, tmpBaseDir, tmpName)
@@ -158,6 +206,20 @@ func Sort(in io.Reader, out io.Writer, opts SortOptions) error {
 	}
 
 	cmp := makeRecordLess(opts, refIndex)
+	var index map[uint64]sortAnchor
+	if opts.Order == SortMinHash {
+		opts.Kmer = min(31, max(1, opts.Kmer))
+		opts.Window = max(1, opts.Window)
+		var err error
+		index, err = opts.buildMinIndex()
+		if err != nil {
+			return err
+		}
+		cmp = minHashLess(refIndex)
+	}
+	if opts.Order == SortTemplate {
+		cmp = mergeTemplateLess(hdr, refIndex)
+	}
 
 	var shards []string
 	defer func() {
@@ -190,6 +252,24 @@ func Sort(in io.Reader, out io.Writer, opts SortOptions) error {
 		}
 		if err != nil {
 			return err
+		}
+		if opts.Order == SortTemplate {
+			for _, tag := range []string{"MC", "MI", "CB"} {
+				a, ok := rec.GetAux(tag)
+				if tag == "MC" && rec.Flag&(sam.FlagPaired|sam.FlagMateUnmapped) != sam.FlagPaired || !ok && tag != "MC" {
+					continue
+				}
+				if _, valid := a.String(); !valid {
+					return fmt.Errorf("missing or invalid %s tag on %s", tag, rec.QName)
+				}
+			}
+		}
+		if opts.Order == SortMinHash {
+			if unplaced(rec) {
+				opts.prepareMinHash(rec, index)
+			} else {
+				opts.placed = true
+			}
 		}
 		size := recordSize(rec)
 		// If we are about to overflow and we already have content, spill
@@ -917,7 +997,15 @@ func makeRecordLess(opts SortOptions, refIndex map[string]int) func(a, b *sam.Re
 		return func(a, b *sam.Record) bool { return nameLess(a, b, true) }
 	case SortByTag:
 		tag := opts.Tag
-		return func(a, b *sam.Record) bool { return tagLess(a, b, tag, refIndex) }
+		return func(a, b *sam.Record) bool {
+			if opts.Secondary == SortCoordinate {
+				return tagLess(a, b, tag, refIndex)
+			}
+			if c := auxTagCmp(a, b, tag); c != 0 {
+				return c < 0
+			}
+			return nameLess(a, b, opts.Secondary == SortByNameNatural)
+		}
 	default:
 		return func(a, b *sam.Record) bool { return coordLess(a, b, refIndex) }
 	}
@@ -1315,118 +1403,66 @@ func writePackedShard(dir, prefix string, idx int, hdr *sam.Header, recs []packe
 
 // writeOutput writes the iterator's records to out as BAM or SAM per opts,
 // stamping the header's @HD SO field on the way.
-func writeOutput(out io.Writer, hdr *sam.Header, it recordIter, opts SortOptions) error {
-	// Stamp SO in @HD according to the chosen sort order.
+func (opts SortOptions) writeSorted(out io.Writer, hdr *sam.Header, emit func(sam.Writer) error) error {
 	stampSortOrder(hdr, opts)
-
-	var w sam.Writer
+	if opts.output != nil {
+		return opts.output.write(hdr, emit)
+	}
+	format := "bam"
 	if opts.OutputSAM {
-		w = sam.NewSAMWriter(out)
-	} else {
-		// Default: BAM. The parallel BGZF back end (-@/--threads) compresses
-		// blocks concurrently; the decoded records are identical to the
-		// single-threaded path.
-		bw := sam.NewBAMWriterThreads(out, opts.Threads)
-		w = bw
+		format = "sam"
 	}
-	// closeOnErr ensures a parallel BGZF back end's worker goroutines drain on
-	// any early return; Close is idempotent so the success path's explicit
-	// Close is still the one whose error is reported.
-	closed := false
-	closeOnErr := func() {
-		if !closed {
-			_ = w.Close()
-		}
-	}
-	if err := w.WriteHeader(hdr); err != nil {
-		closeOnErr()
-		return err
-	}
-	for {
-		rec, err := it.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			closeOnErr()
-			return err
-		}
-		if err := w.Write(rec); err != nil {
-			closeOnErr()
-			return err
-		}
-	}
-	closed = true
-	return w.Close()
+	return (alignmentDestination{dst: out, format: format, level: opts.CompressLevel, threads: opts.Threads}).write(hdr, emit)
 }
 
-// writePackedOutput writes a packed iterator's records to out, stamping @HD SO
-// like writeOutput. For BAM output (the perf-critical, common case) it emits
-// each raw record body verbatim via WriteRaw — no decode/re-encode — keeping the
-// parallel BGZF back end (-@/--threads). For SAM text output (not perf-critical)
-// it decodes each raw body to a *sam.Record and writes it through the SAM
-// writer, exactly as the decode path's writeOutput does.
-func writePackedOutput(out io.Writer, hdr *sam.Header, it packedIter, opts SortOptions) error {
-	stampSortOrder(hdr, opts)
-
-	if opts.OutputSAM {
-		w := sam.NewSAMWriter(out)
-		if err := w.WriteHeader(hdr); err != nil {
-			_ = w.Close()
-			return err
+func writeOutput(out io.Writer, hdr *sam.Header, it recordIter, opts SortOptions) error {
+	return opts.writeSorted(out, hdr, func(dst sam.Writer) error {
+		for {
+			rec, err := it.Next()
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if opts.Order == SortMinHash && unplaced(rec) {
+				rec.Pos, rec.PNext, rec.TLen = 0, 0, 0
+			}
+			if err := dst.Write(rec); err != nil {
+				return err
+			}
 		}
-		// A header-only BAM reader used purely to decode buffered raw bodies.
+	})
+}
+
+// Keep BAM-to-BAM sorting on the raw path. Only decode each sorted body
+// when converting it to another output format.
+func writePackedOutput(out io.Writer, hdr *sam.Header, it packedIter, opts SortOptions) error {
+	return opts.writeSorted(out, hdr, func(dst sam.Writer) error {
+		bw, raw := dst.(*sam.BAMWriter)
 		dec := sam.NewBAMBodyReader(nil, hdr)
 		for {
 			p, err := it.Next()
 			if err == io.EOF {
-				break
+				return nil
 			}
 			if err != nil {
-				_ = w.Close()
 				return err
 			}
-			rec, derr := dec.DecodeRecordBody(p.raw)
-			if derr != nil {
-				_ = w.Close()
-				return derr
+			if raw {
+				err = bw.WriteRaw(p.raw)
+			} else {
+				rec, e := dec.DecodeRecordBody(p.raw)
+				if e != nil {
+					return e
+				}
+				err = dst.Write(rec)
 			}
-			if err := w.Write(rec); err != nil {
-				_ = w.Close()
+			if err != nil {
 				return err
 			}
 		}
-		return w.Close()
-	}
-
-	// BAM output: raw passthrough through the (optionally parallel) BGZF writer.
-	bw := sam.NewBAMWriterThreads(out, opts.Threads)
-	closed := false
-	closeOnErr := func() {
-		if !closed {
-			_ = bw.Close()
-		}
-	}
-	if err := bw.WriteHeader(hdr); err != nil {
-		closeOnErr()
-		return err
-	}
-	for {
-		p, err := it.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			closeOnErr()
-			return err
-		}
-		if err := bw.WriteRaw(p.raw); err != nil {
-			closeOnErr()
-			return err
-		}
-	}
-	closed = true
-	return bw.Close()
+	})
 }
 
 // stampSortOrder rewrites the @HD line's SO: and SS: fields (creating an
@@ -1446,6 +1482,21 @@ func stampSortOrder(hdr *sam.Header, opts SortOptions) {
 	case SortByTag:
 		so = "unsorted"
 		ss = "unsorted:" + opts.Tag + ":coordinate"
+		if opts.Secondary == SortByName {
+			ss = "unsorted:" + opts.Tag + ":queryname:lexicographical"
+		}
+		if opts.Secondary == SortByNameNatural {
+			ss = "unsorted:" + opts.Tag + ":queryname:natural"
+		}
+		ss, _, _ = strings.Cut(ss, "\x00")
+	case SortTemplate:
+		so, ss = "unsorted", "unsorted:template-coordinate"
+	case SortMinHash:
+		so = "coordinate"
+		if !opts.placed {
+			so = "unsorted"
+		}
+		ss = so + ":minhash"
 	default:
 		so = "coordinate"
 	}
@@ -1473,6 +1524,11 @@ func stampSortOrder(hdr *sam.Header, opts SortOptions) {
 			continue
 		}
 		setField(&hdr.Lines[i], "SO", so)
+		if opts.Order == SortTemplate {
+			setField(&hdr.Lines[i], "GO", "query")
+		} else {
+			removeField(&hdr.Lines[i], "GO")
+		}
 		if ss != "" {
 			setField(&hdr.Lines[i], "SS", ss)
 		} else {
@@ -1485,6 +1541,9 @@ func stampSortOrder(hdr *sam.Header, opts SortOptions) {
 	fields := []sam.HeaderField{
 		{Tag: "VN", Value: "1.6"},
 		{Tag: "SO", Value: so},
+	}
+	if opts.Order == SortTemplate {
+		fields = append(fields, sam.HeaderField{Tag: "GO", Value: "query"})
 	}
 	if ss != "" {
 		fields = append(fields, sam.HeaderField{Tag: "SS", Value: ss})

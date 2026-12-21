@@ -767,189 +767,117 @@ func runFlagstat(args []string) int {
 	return runCountCommand("flagstat", flagstatUsage, args)
 }
 
-const sortUsage = `samtools sort - sort SAM/BAM records by coordinate, name, or tag.
-
-Usage:
-  samtools sort [options] <in.bam|in.sam>
-
-Options:
-  -o, --output PATH           Output file (default stdout, BAM unless extension says SAM).
-  -O, --output-fmt FMT        Force output format ('bam' or 'sam').
-  -n, --by-name               Sort by read name (natural numeric, upstream default).
-  -N, --by-natural-name       Sort by read name (lexicographic; legacy alias kept).
-  -t, --by-tag TAG            Sort by an Aux tag value (e.g. "NM").
-  -m, --max-mem N[K|M|G]      Per-shard memory budget (default 768M).
-  -T, --tmpdir PREFIX         Temporary-file prefix.
-  -l, --compress-level N      Output BGZF deflate level 0..9.
-  -@, --threads N             BGZF compression worker count for BAM/shard output.
-      --no-PG                 Suppress @PG injection (v1 never injects).
-  -h, --help                  Show this help.
-  -v, --version               Show version.
+const sortUsage = `Usage: samtools sort [options] [in.sam|in.bam|in.cram]
+  -n, -N                  Natural or lexicographic read-name ordering
+  -t TAG                  Sort by tag, then coordinate or read name
+  --template-coordinate   Order by template endpoints (requires mate CIGAR)
+  -M                      Cluster unplaced reads by minimiser
+  -K INT, -R, -H          K-mer size (20), forward only, squash homopolymers
+  -I FILE, -w INT         Index FASTA minimisers with window size (100)
+  -m SIZE, -T PREFIX      Sort memory (768M) and temporary file prefix
+  -l INT, -u              Compression level or uncompressed output
+  -o FILE, -O FORMAT      Output file and format (default BAM)
+  --reference FILE        Reference FASTA for CRAM
+  --input-fmt-option OPT  Input format option
+  --output-fmt-option OPT Output format option
+  --write-index           Index sorted output
+  -@, --threads INT       Additional worker threads
+  --no-PG                 Suppress program header
+  --verbosity INT         Diagnostic level
+  -h, --help              Show help
+  -v, --version           Show version
 `
 
 func runSort(args []string) int {
 	fs := flag.NewFlagSet("samtools sort", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var (
-		outFile   string
-		outFmt    string
-		byName    bool
-		byNatural bool
-		byTag     string
-		maxMem    string
-		tmpdir    string
-		compLevel int
-		threads   int
-		noPG      bool
-		showHelp  bool
-		showVer   bool
-	)
-	cliflag.StringVar(fs, &outFile, "o", "output", "", "Output path")
-	cliflag.StringVar(fs, &outFmt, "O", "output-fmt", "", "Output format (bam|sam)")
-	cliflag.BoolVar(fs, &byName, "n", "by-name", false, "Sort by QName (natural numeric, upstream default)")
-	cliflag.BoolVar(fs, &byNatural, "N", "by-natural-name", false, "Sort by QName (lexicographic)")
-	cliflag.StringVar(fs, &byTag, "t", "by-tag", "", "Sort by aux tag")
-	cliflag.StringVar(fs, &maxMem, "m", "max-mem", "", "Per-shard memory budget")
-	cliflag.StringVar(fs, &tmpdir, "T", "tmpdir", "", "Temp file prefix")
-	cliflag.IntVar(fs, &compLevel, "l", "compress-level", -1, "BGZF deflate level")
-	cliflag.IntVar(fs, &threads, "@", "threads", 0, "BGZF compression worker count for BAM/shard output")
-	cliflag.BoolVar(fs, &noPG, "", "no-PG", false, "No @PG injection")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-	// Upstream sort (bam_sort.c getopt "l:m:nNo:O:T:@:t:MI:K:uRw:H") also
-	// accepts several minimiser/minhash sort-order knobs and an uncompressed
-	// switch. The MinHash ordering itself is out of this port's scope; the
-	// flags are registered as accepted stubs so legacy command lines — and
-	// bundled clusters that include them — still parse:
-	//   -M        sort by minimiser/minhash order (accepted; coordinate sort)
-	//   -I FILE   minimiser reference (accepted no-op)
-	//   -K N      minimiser k-mer size (accepted no-op)
-	//   -w N      minimiser window (accepted no-op)
-	//   -R        disable reverse-complement minimiser probing (accepted no-op)
-	//   -H        do not squash homopolymers in minimiser order (accepted no-op)
-	var (
-		sortMinHash  bool
-		sortMinRef   string
-		sortKmer     int
-		sortWindow   int
-		sortTryRev   bool
-		sortNoSquash bool
-		sortUncomp   bool
-	)
-	cliflag.BoolVar(fs, &sortMinHash, "M", "", false, "Minimiser sort order (accepted; coordinate sort)")
-	cliflag.StringVar(fs, &sortMinRef, "I", "", "", "Minimiser reference (accepted no-op)")
-	cliflag.IntVar(fs, &sortKmer, "K", "", 0, "Minimiser k-mer (accepted no-op)")
-	cliflag.IntVar(fs, &sortWindow, "w", "", 0, "Minimiser window (accepted no-op)")
-	cliflag.BoolVar(fs, &sortTryRev, "R", "", false, "Disable reverse minimiser probe (accepted no-op)")
-	cliflag.BoolVar(fs, &sortNoSquash, "H", "", false, "No homopolymer squash (accepted no-op)")
-	// -u: upstream sets compression level 0 (uncompressed BAM). Force BAM
-	// output at the lowest level so this matches the upstream effect.
-	cliflag.BoolVar(fs, &sortUncomp, "u", "", false, "Uncompressed BAM output")
-
+	var opts samtools.SortOptions
+	var input samtools.AlignmentInput
+	var out samtools.AlignmentOutput
+	var mem string
+	var help, ver, writeIndex, lex bool
+	flags := reportFlags{verbosity: 3}
+	fs.Func("verbosity", "Diagnostic level", flags.integer(&flags.verbosity, "verbosity"))
+	alignmentInputFlags(fs, &flags, &input, &out)
+	fs.StringVar(&out.Reference, "reference", "", "Reference FASTA")
+	fs.Func("output-fmt-option", "Output option", func(s string) error { out.FormatOptions = append(out.FormatOptions, s); return nil })
+	cliflag.StringVar(fs, &out.Path, "o", "output", "", "Output")
+	cliflag.StringVar(fs, &out.Format, "O", "output-fmt", "", "Format")
+	cliflag.IntVar(fs, &out.Threads, "@", "threads", 0, "Threads")
+	cliflag.StringVar(fs, &opts.Tag, "t", "by-tag", "", "Auxiliary tag")
+	cliflag.StringVar(fs, &mem, "m", "max-mem", "", "Memory")
+	cliflag.StringVar(fs, &opts.TmpPrefix, "T", "tmpdir", "", "Temporary prefix")
+	cliflag.IntVar(fs, &opts.CompressLevel, "l", "compress-level", -1, "Compression level")
+	fs.BoolFunc("u", "Uncompressed", func(string) error { opts.CompressLevel = 0; return nil })
+	fs.BoolVar(&writeIndex, "write-index", false, "Index output")
+	fs.BoolVar(&opts.NoPG, "no-PG", false, "Suppress program header")
+	cliflag.BoolVar(fs, &help, "h", "help", false, "Help")
+	cliflag.BoolVar(fs, &ver, "v", "version", false, "Version")
+	for _, key := range []string{"n", "N", "by-name", "by-natural-name", "template-coordinate", "M"} {
+		fs.BoolFunc(key, "Sort order", func(string) error {
+			switch key {
+			case "template-coordinate":
+				opts.Order = samtools.SortTemplate
+			case "M":
+				opts.Order = samtools.SortMinHash
+			default:
+				lex = lex || key == "N" || key == "by-natural-name"
+				opts.Order = samtools.SortByNameNatural
+				if lex {
+					opts.Order = samtools.SortByName
+				}
+			}
+			return nil
+		})
+	}
+	fs.Func("I", "Minimiser index", func(v string) error { opts.MinRef = v; opts.Order = samtools.SortMinHash; return nil })
+	fs.IntVar(&opts.Kmer, "K", 20, "K-mer size")
+	fs.IntVar(&opts.Window, "w", 100, "Window size")
+	fs.BoolVar(&opts.ForwardOnly, "R", false, "Forward only")
+	fs.BoolVar(&opts.Squash, "H", false, "Squash homopolymers")
 	if err := cliflag.Parse(fs, args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprint(os.Stderr, sortUsage)
 		return 2
 	}
-	if sortUncomp {
-		compLevel = 0
-		if outFmt == "" {
-			outFmt = "bam"
-		}
-	}
-	_ = sortMinHash
-	_ = sortMinRef
-	_ = sortKmer
-	_ = sortWindow
-	_ = sortTryRev
-	_ = sortNoSquash
-	if showHelp {
+	if help {
 		fmt.Print(sortUsage)
 		return 0
 	}
-	if showVer {
+	if ver {
 		fmt.Println(version)
 		return 0
 	}
-	if fs.NArg() == 0 {
-		fmt.Fprintln(os.Stderr, "samtools sort: missing input file")
+	if fs.NArg() > 1 {
 		fmt.Fprint(os.Stderr, sortUsage)
-		return 2
+		return 1
 	}
-
-	order := samtools.SortCoordinate
-	// CLI flag mapping matches upstream samtools sort:
-	//   -n  -> natural numeric name sort (the upstream default for name-sort)
-	//   -N  -> plain lexicographic name sort (sets natural_sort=0 upstream)
-	// Our library exposes both modes; the CLI just wires them up to match.
-	switch {
-	case byTag != "":
-		order = samtools.SortByTag
-	case byNatural:
-		order = samtools.SortByName
-	case byName:
-		order = samtools.SortByNameNatural
+	path := "-"
+	if fs.NArg() == 1 {
+		path = fs.Arg(0)
 	}
-	mem, err := samtools.ParseMemBudget(maxMem)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
-	}
-
-	outputSAM := false
-	outputBAM := false
-	switch strings.ToLower(outFmt) {
-	case "sam":
-		outputSAM = true
-	case "bam":
-		outputBAM = true
-	case "":
-		// Infer from output file extension. Stdout defaults to BAM (matches
-		// upstream samtools when format is unspecified).
-		if strings.HasSuffix(strings.ToLower(outFile), ".sam") {
-			outputSAM = true
-		} else {
-			outputBAM = true
+	if opts.Tag != "" {
+		if opts.Order == samtools.SortByName || opts.Order == samtools.SortByNameNatural {
+			opts.Secondary = opts.Order
 		}
-	default:
-		fmt.Fprintf(os.Stderr, "samtools sort: unknown -O format %q\n", outFmt)
-		return 2
+		opts.Order = samtools.SortByTag
 	}
-
-	opts := samtools.SortOptions{
-		Order:         order,
-		Tag:           byTag,
-		MaxMemBytes:   mem,
-		TmpPrefix:     tmpdir,
-		CompressLevel: compLevel,
-		OutputBAM:     outputBAM,
-		OutputSAM:     outputSAM,
-		Threads:       threads,
-		NoPG:          noPG,
-	}
-
-	// With -@ >= 2 the input is opened raw (still BGZF-framed) so samtools.Sort
-	// can inflate its blocks in parallel; otherwise the standard decompressing
-	// opener is used. The decoded records — and thus the sorted output — are
-	// identical either way; only input-decode throughput changes.
-	var in io.ReadCloser
-	if threads >= 2 {
-		in, err = iohelper.OpenRaw(fs.Arg(0))
-	} else {
-		in, err = iohelper.OpenReader(fs.Arg(0))
-	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools sort: %v\n", err)
+	size, err := samtools.ParseMemBudget(mem)
+	if err != nil || mem != "" && size < 1<<20 {
+		fmt.Fprintln(os.Stderr, "samtools sort: -m requires at least 1M")
 		return 1
 	}
-	defer in.Close()
-	out, err := openOut(outFile)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools sort: %v\n", err)
-		return 1
+	opts.MaxMemBytes = size
+	if writeIndex && opts.Order != samtools.SortCoordinate && opts.Order != samtools.SortMinHash {
+		if flags.verbosity >= 2 {
+			fmt.Fprintln(os.Stderr, "[W::bam_sort] Ignoring --write-index as it only works for position sorted files.")
+		}
+		writeIndex = false
 	}
-	defer out.Close()
-	if err := samtools.Sort(in, out, opts); err != nil {
+	if !opts.NoPG {
+		out.Command = strings.Join(append([]string{os.Args[0], "sort"}, args...), " ")
+		out.Version = version
+	}
+	if err := samtools.SortFile(path, input, out, opts, writeIndex); err != nil {
 		fmt.Fprintf(os.Stderr, "samtools sort: %v\n", err)
 		return 1
 	}
