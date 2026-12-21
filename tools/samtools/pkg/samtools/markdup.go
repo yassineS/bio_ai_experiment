@@ -13,45 +13,13 @@
 //  3. By default supplementary/secondary records are emitted untouched. Under
 //     `-S` they inherit the duplicate state of their primary mate via a
 //     (qname → dup) lookup built during pass 1.
-//
-// This v1 supports:
-//   - Template (-s t) and sequence-position (-s s) modes; mode `tp`
-//     (template+position) falls through to template mode with a documented
-//     skip in the test fixtures.
-//   - `-r/--remove-dups` to drop duplicates from the output.
-//   - `-c/--clear-tags` and `-t/--add-tag` (writes the `do` tag pointing to
-//     the qname of the chosen original).
-//   - `--include-flags / --exclude-flags` filter; matching records are kept
-//     out of the duplicate scoring entirely.
-//   - `-S` (mark supplementary/secondary duplicates) and the upstream default
-//     of leaving non-primary records untouched.
-//   - `-s/--stats` and `-f FILE` duplicate-statistics reporting, including the
-//     Picard-style ESTIMATED_LIBRARY_SIZE solve.
-//   - `-d` optical-duplicate detection: each flagged duplicate is compared to
-//     the chosen original by Illumina read-name tile coordinates and tagged
-//     dt:Z:SQ (optical) or dt:Z:LB (library) accordingly.
-//   - Streaming two-pass over the same input reader: the caller passes a
-//     "rewinder" — a factory that yields a fresh `io.Reader` per pass — so
-//     compressed and uncompressed inputs alike can be re-read without us
-//     having to seek.
-//
-// Skipped intentionally (documented in docs/PARITY_ROADMAP.md):
-//   - Barcode regex / read-group hashing modes. The flag is accepted but
-//     barcodes are folded into the key as `0` (i.e. ignored).
-//   - The `do` ("duplicate-of") tag tracks the *qname* of the kept record
-//     rather than the upstream binary offset because we do not have file
-//     positions in our streaming pipeline.
-//   - Optical detection uses the pairwise original-vs-duplicate comparison;
-//     upstream's `--read-coords` regex and the check_chain whole-cluster
-//     re-expansion (which can promote a duplicate-of-a-duplicate to optical)
-//     are not reproduced. Read names must use the colon-delimited Illumina
-//     layout for `-d` to take effect.
 package samtools
 
 import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/alnio"
 	"io"
 	"math"
 	"os"
@@ -78,6 +46,15 @@ const (
 
 // MarkdupOptions configures Markdup.
 type MarkdupOptions struct {
+	IncludeFails, DuplicateCount, NoMultiDup, UseReadGroups         bool
+	BarcodeTag, BarcodeRegex, ReadCoords, CoordsOrder, UMISeparator string
+	BarcodeName, MoveUMI                                            bool
+	Input                                                           AlignmentInput
+	Output                                                          AlignmentOutput
+	WriteIndex                                                      bool
+	path                                                            string
+	groups                                                          *markdupGroups
+
 	// RemoveDups drops marked records from the output instead of just
 	// flagging them.
 	RemoveDups bool
@@ -88,14 +65,9 @@ type MarkdupOptions struct {
 	MaxDist int
 	// Mode selects the keying scheme. Default zero value is template mode.
 	Mode MarkdupMode
-	// TmpDir is accepted for CLI parity; v1 streams in memory so the
-	// option is unused.
+	// TmpDir selects the temporary prefix for spooling stdin.
 	TmpDir string
-	// MaxLen mirrors upstream's `-l` (default 300). In upstream this caps
-	// the streaming buffer flush window; our two-pass implementation
-	// buffers per-bucket state in memory, so the value does not affect
-	// output. The field is accepted for CLI parity. See PARITY_ROADMAP.md
-	// "samtools markdup -l no-op-by-design".
+	// MaxLen sets the active duplicate window.
 	MaxLen int
 	// IncludeFlags requires ALL bits set (--include-flags). Default 0.
 	IncludeFlags uint16
@@ -103,8 +75,7 @@ type MarkdupOptions struct {
 	// default excludes secondary + supplementary + duplicate + qcfail to
 	// match upstream's "primary-only" pass.
 	ExcludeFlags uint16
-	// ClearTags removes existing dup-marking aux tags ('do', 'dt', 'mc')
-	// before scoring.
+	// ClearTags resets duplicate flags and removes do/dt from prior duplicates.
 	ClearTags bool
 	// AddTag writes the `do` aux tag (qname of the kept record) onto each
 	// flagged duplicate.
@@ -129,7 +100,7 @@ type MarkdupOptions struct {
 	// StatsWriter receives the text stats report when Stats is set and
 	// StatsFile is empty. A nil value silences the report.
 	StatsWriter io.Writer
-	// NoPG suppresses @PG injection. v1 never injects @PG so this is a
+	// NoPG suppresses CLI program metadata.
 	// no-op kept for flag-compat.
 	NoPG bool
 }
@@ -139,7 +110,7 @@ type MarkdupOptions struct {
 type MarkdupResult struct {
 	// Reading is the total number of records read from the input.
 	Reading int
-	// Writing is the total number of records emitted to the writer.
+	// Writing counts records before supplementary removal, as in upstream WRITTEN.
 	Writing int
 	// Excluded is the number of records skipped from scoring because they hit
 	// the exclude mask (secondary, supplementary, unmapped or qcfail).
@@ -168,8 +139,7 @@ type MarkdupResult struct {
 	// Duplicates is the total number of records flagged as duplicates (0x400
 	// added), kept for backward compatibility with existing callers/tests.
 	Duplicates int
-	// Written is the number of records emitted to the writer (alias of
-	// Writing, retained for backward compatibility).
+	// Written counts records actually emitted, including the effect of -rS.
 	Written int
 }
 
@@ -177,342 +147,290 @@ type MarkdupResult struct {
 // to support two-pass streaming without seek.
 type ReaderOpener func() (io.ReadCloser, error)
 
-// dupInfo records, for a qname flagged as a duplicate, the qname of the
-// chosen original and whether the duplicate was keyed as a pair or a single.
-type dupInfo struct {
-	dupOf  string
-	paired bool
-	// suppLink mirrors the chosen-duplicate's suppLink: only when set is the
-	// qname eligible for non-primary (-S) duplicate marking, matching
-	// upstream's add_duplicate gate.
-	suppLink bool
-	// optical is set during pass 2 once the read names have been compared.
-	optical bool
+// Markdup runs two passes over input and emits marked BAM records.
+func Markdup(opener ReaderOpener, out io.Writer, opts MarkdupOptions) (MarkdupResult, error) {
+	open := func() (alnio.Reader, error) {
+		rc, err := opener()
+		if err != nil {
+			return nil, err
+		}
+		r, err := sam.NewReader(rc)
+		if err != nil {
+			rc.Close()
+			return nil, err
+		}
+		return &markdupReader{r, rc}, nil
+	}
+	dst := alignmentDestination{dst: out, format: "bam", level: -1, threads: opts.Threads}
+	return markdupPasses(open, dst.write, opts)
 }
 
-// Markdup runs the two-pass mark-duplicate algorithm using opener for both
-// passes and emits BAM to out.
-func Markdup(opener ReaderOpener, out io.Writer, opts MarkdupOptions) (MarkdupResult, error) {
-	if opts.MaxLen <= 0 {
-		opts.MaxLen = 300
-	}
-	if opts.ExcludeFlags == 0 {
-		// Upstream's default-but-implicit set: skip secondary and supplementary
-		// for scoring (we still emit them, and inherit the primary's dup flag).
-		// We do NOT default to dropping qcfail here so the include/exclude
-		// behaviour matches CLI usage.
-		opts.ExcludeFlags = sam.FlagSecondary | sam.FlagSupplementary
-	}
+type markdupReader struct {
+	sam.Reader
+	io.Closer
+}
 
-	// ---- Pass 1: collect keys (coordinate-windowed, online resolution) ---
-	//
-	// Upstream maintains TWO hashes:
-	//   - pair_hash    (paired reads only, keyed on the full pair-key)
-	//   - single_hash  (every primary record, keyed on its single-end key)
-	//
-	// Within `single_hash`, a paired read always WINS over an unpaired one
-	// at the same key — so an isolated singleton that happens to coincide
-	// with a paired read's coordinate gets marked as a duplicate. This is
-	// the "singleton-vs-pair" override that makes upstream output match
-	// for fixtures like 5_markdup.sam where one mate's mate is unmapped.
-	//
-	// Memory: upstream keeps only a MOVING WINDOW of reads — once a buffered
-	// read's coordinate + max_length is behind the current read's coordinate
-	// (same tid), it can never match another read and is purged from both
-	// hashes. We reproduce that here: each hash slot holds only the CURRENT
-	// winner (resolution is fully online), and slots whose coordinate has
-	// fallen behind the window are evicted, so peak memory is O(active
-	// window) rather than O(whole file). The set of records flagged duplicate
-	// is identical to the accumulate-then-resolve approach because a beaten
-	// winner is re-marked in primaryDup the moment it loses.
+// markdupPasses identifies duplicates by input ordinal, not by name. The
+// two ends of a template can compete in different single-end buckets.
+func markdupPasses(open func() (alnio.Reader, error), write func(*sam.Header, func(sam.Writer) error) error, opts MarkdupOptions) (MarkdupResult, error) {
+	var res MarkdupResult
+	rules, err := newMarkdupRules(opts)
+	if err != nil {
+		return res, err
+	}
+	br1, err := open()
+	if err != nil {
+		return res, err
+	}
+	defer br1.Close()
+	hdr := br1.Header()
+	for _, field := range hdr.HDFields {
+		if field.Tag == "SO" && field.Value == "queryname" {
+			return res, fmt.Errorf("queryname sorted, must be sorted by coordinate")
+		}
+	}
+	if opts.UseReadGroups && len(hdr.ReadGroups) == 0 {
+		opts.UseReadGroups = false
+	}
+	groups := newMarkdupGroups(hdr, opts.UseReadGroups)
+	if opts.groups != nil {
+		*opts.groups = groups
+	}
 	pairSlots := make(map[markdupKey]*markdupSlot)
 	singleSlots := make(map[markdupKey]*markdupSlot)
-	primaryDup := make(map[string]*dupInfo) // qname -> dup classification
-
-	rc1, err := opener()
-	if err != nil {
-		return MarkdupResult{}, fmt.Errorf("markdup pass 1 open: %w", err)
+	losses := make(map[int]*markdupEntry)
+	linked := make(map[string]*markdupEntry)
+	counts := make(map[int]int)
+	mark := func(loser, winner *markdupEntry) {
+		loser.parent = winner
+		// The supplementary lookup records the first winner, before
+		// any later displacement or duplicate-chain retagging.
+		if opts.Supp && loser.suppLink && linked[loser.qname] == nil {
+			snapshot := *loser
+			snapshot.optical = rules.optical(winner.qname, loser.qname)
+			linked[loser.qname] = &snapshot
+		}
+		losses[loser.id] = loser
+		if opts.DuplicateCount {
+			increment := 1
+			if loser.paired == winner.paired && counts[loser.id] > 0 {
+				increment = counts[loser.id]
+			}
+			counts[winner.id] = max(1, counts[winner.id]) + increment
+		}
 	}
-	br1, err := sam.NewReader(rc1)
-	if err != nil {
-		_ = rc1.Close()
-		return MarkdupResult{}, fmt.Errorf("markdup pass 1 header: %w", err)
-	}
-	hdr := br1.Header()
-	res := MarkdupResult{}
-
-	// Sweep window state. curTid/curCoord track the current read's reference
-	// and (raw, unclipped-single-key) coordinate; slots on curTid whose coord
-	// falls more than MaxLen behind curCoord are purged. maxLen mirrors
-	// upstream's param->max_length (-l, default 300).
 	maxLen := int64(opts.MaxLen)
-	curTid := int32(-2)
-	curCoord := int64(0)
-
-	// evictBehind removes hash slots that can no longer match any future read.
-	// A slot on the current reference is dead once its coordinate is more than
-	// maxLen behind the sweep front; every slot on a previous reference is
-	// dead (a new reference resets the coordinate frame). Marking is already
-	// resolved online, so purging a slot loses no information.
-	evictBehind := func() {
-		for k, s := range pairSlots {
-			if s.tid != curTid || s.coord+maxLen <= curCoord {
-				delete(pairSlots, k)
-			}
-		}
-		for k, s := range singleSlots {
-			if s.tid != curTid || s.coord+maxLen <= curCoord {
-				delete(singleSlots, k)
-			}
-		}
+	if maxLen <= 0 {
+		maxLen = 300
 	}
-
-	// markPairDup records e as a pair duplicate of dupOf. When e was itself a
-	// former winner already recorded as an original, its accumulated supp link
-	// is OR-ed in (upstream registers a qname for -S marking when ANY of its
-	// reads carries SA/XA or an unmapped mate).
-	markPairDup := func(e *markdupEntry, dupOf string) {
-		if d, already := primaryDup[e.qname]; already && d.paired {
-			d.suppLink = d.suppLink || e.suppLink
-			return
-		}
-		primaryDup[e.qname] = &dupInfo{dupOf: dupOf, paired: true, suppLink: e.suppLink}
-	}
-	markSingleDup := func(e *markdupEntry, dupOf string) {
-		primaryDup[e.qname] = &dupInfo{dupOf: dupOf, paired: false, suppLink: e.suppLink}
-	}
-
+	var lastPos int64
+	var lastTid int32 = -1
+	var inputErr error
+	// Track the prefix already flushed by the upstream moving window.
+	// On malformed input only that prefix can be sent to stdout.
+	var pending []int64
+	flushed := 0
 	for {
 		rec, err := br1.Read()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			_ = rc1.Close()
-			return res, fmt.Errorf("markdup pass 1: %w", err)
+			return res, err
 		}
 		res.Reading++
-		// Upstream's exclude mask is SECONDARY|SUPPLEMENTARY|UNMAP|QCFAIL
-		// (bam_markdup.c:1692-1696). Records hitting it — including unmapped
-		// reads — are counted as EXCLUDED and skipped; everything else,
-		// including records that already carry the duplicate flag, is EXAMINED
-		// and (re-)scored.
+		tid := int32(hdr.RefIndex(rec.RName)) + 1
+		if tid > 0 && (tid < lastTid || tid == lastTid && rec.Pos < lastPos) {
+			inputErr = fmt.Errorf("not in coordinate sorted order")
+			break
+		}
+		if tid != lastTid {
+			pending = pending[:0]
+		}
+		lastTid, lastPos = tid, rec.Pos
+		for len(pending) > 0 && pending[0]+maxLen < rec.Pos {
+			pending = pending[1:]
+		}
+		pending = append(pending, rec.Pos-1)
+		flushed = res.Reading - len(pending)
 		if !primaryEligible(rec, opts) {
 			res.Excluded++
 			continue
 		}
 		res.Examined++
-		entry := &markdupEntry{
-			qname:    rec.QName,
-			flag:     rec.Flag,
-			score:    calcScore(rec),
-			paired:   hasMate(rec),
-			suppLink: hasSuppLink(rec),
+		e := &markdupEntry{id: res.Reading, qname: rec.QName, flag: rec.Flag, score: calcScore(rec), paired: hasMate(rec), suppLink: hasSuppLink(rec)}
+		key := singleKey(rec, hdr)
+		key.ReadGroup = groups.id(rec)
+		key.barcode = rules.barcode(rec)
+		pos := key.ThisCoord
+		pending[len(pending)-1] = pos
+		for _, slots := range []map[markdupKey]*markdupSlot{singleSlots, pairSlots} {
+			for k, s := range slots {
+				if s.tid != tid || s.coord+maxLen < rec.Pos {
+					delete(slots, k)
+				}
+			}
 		}
-
-		// Advance the sweep front and purge slots that fell behind the window.
-		// The coordinate frame is the single-key's this_coord (the same value
-		// upstream stores in in_read->pos for the window test). A new reference
-		// resets the frame and drops every prior-reference slot.
-		sKey := singleKey(rec, hdr)
-		recTid := sKey.ThisRef
-		recCoord := sKey.ThisCoord
-		if recTid != curTid {
-			curTid = recTid
-			curCoord = recCoord
-		} else if recCoord > curCoord {
-			curCoord = recCoord
-		}
-		evictBehind()
-
-		// single_hash bookkeeping (every record gets a single-key).
-		if slot, ok := singleSlots[sKey]; ok {
+		if slot := singleSlots[key]; slot != nil {
 			cur := slot.entry
-			// Pairing wins. If the incoming is paired and the slot's occupant is
-			// not (or vice versa), the unpaired side is marked as a duplicate.
-			if entry.paired != cur.paired {
-				if entry.paired {
-					// Incoming pair displaces the singleton occupant.
-					if !cur.paired {
-						markSingleDup(cur, entry.qname)
-					}
-					slot.entry = entry
-				} else {
-					// Slot is paired, incoming is singleton — mark incoming.
-					markSingleDup(entry, cur.qname)
-				}
-			} else if !entry.paired {
-				// Two singletons at the same coord: keep highest score. Upstream's
-				// single-hash swap is `if (new_score > old_score)` (bam_markdup.c
-				// ~1901) — a STRICT comparison with NO qname tie-break — so on an
-				// exact score tie the incumbent (the record encountered first in
-				// coordinate order) stays and the new arrival is the duplicate.
-				if betterSingle(entry, cur) {
-					markSingleDup(cur, entry.qname)
-					slot.entry = entry
-				} else {
-					markSingleDup(entry, cur.qname)
-				}
+			switch {
+			case e.paired && !cur.paired || !cur.paired && betterSingle(e, cur):
+				mark(cur, e)
+				slot.entry = e
+			case !e.paired:
+				mark(e, cur)
 			}
-			// Two paired records at the same single-key: resolved in pair_hash.
-			slot.tid, slot.coord = recTid, recCoord
 		} else {
-			singleSlots[sKey] = &markdupSlot{entry: entry, tid: recTid, coord: recCoord}
+			singleSlots[key] = &markdupSlot{e, tid, pos}
 		}
-
-		// pair_hash bookkeeping (paired records only), resolved ONLINE against
-		// the current winner so no whole-file bucket list is retained.
-		if entry.paired {
-			res.Paired++
-			pKey, single := buildKey(rec, opts.Mode, hdr)
-			if !single {
-				if slot, ok := pairSlots[pKey]; ok {
-					// Collision: the higher score (pair tie-break: smaller qname)
-					// stays as the winner; the loser is flagged a pair duplicate.
-					if betterPair(entry, slot.entry) {
-						markPairDup(slot.entry, entry.qname)
-						slot.entry = entry
-					} else {
-						markPairDup(entry, slot.entry.qname)
-					}
-					slot.tid, slot.coord = recTid, recCoord
-				} else {
-					pairSlots[pKey] = &markdupSlot{entry: entry, tid: recTid, coord: recCoord}
-				}
-			}
-		} else {
+		if !e.paired {
 			res.Single++
-		}
-	}
-	_ = rc1.Close()
-
-	// ---- Pass 2: re-stream and emit --------------------------------------
-	rc2, err := opener()
-	if err != nil {
-		return res, fmt.Errorf("markdup pass 2 open: %w", err)
-	}
-	defer rc2.Close()
-	br2, err := sam.NewReader(rc2)
-	if err != nil {
-		return res, fmt.Errorf("markdup pass 2 header: %w", err)
-	}
-	bw := sam.NewBAMWriterThreads(out, opts.Threads)
-	// closeBW drains the parallel BGZF back end's worker goroutines on any
-	// early error return. Close is idempotent, so the success path's explicit
-	// Close still reports the flush/EOF error.
-	closed := false
-	closeBW := func() {
-		if !closed {
-			_ = bw.Close()
-		}
-	}
-	if err := bw.WriteHeader(br2.Header()); err != nil {
-		closeBW()
-		return res, err
-	}
-	// opticalCache memoises the per-qname-pair optical classification so the
-	// (potentially repeated) read-name parsing runs at most once per pair.
-	opticalCache := make(map[string]bool)
-	isOptical := func(d *dupInfo, dupQName string) bool {
-		if opts.MaxDist <= 0 {
-			return false
-		}
-		key := d.dupOf + "\x00" + dupQName
-		if v, ok := opticalCache[key]; ok {
-			return v
-		}
-		v := opticalDuplicate(d.dupOf, dupQName, opts.MaxDist)
-		opticalCache[key] = v
-		return v
-	}
-
-	for {
-		rec, err := br2.Read()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			closeBW()
-			return res, fmt.Errorf("markdup pass 2: %w", err)
-		}
-		if opts.ClearTags {
-			rec.Aux = stripAuxTags(rec.Aux, "do", "dt", "mc")
-		}
-		nonPrimary := rec.Flag&(sam.FlagSecondary|sam.FlagSupplementary) != 0 || rec.IsUnmapped()
-		if d, ok := primaryDup[rec.QName]; ok && !rec.IsUnmapped() {
-			if !nonPrimary {
-				// Primary duplicate: always marked. Count per record so a
-				// duplicate pair contributes 2 to DUPLICATE PAIR, matching
-				// upstream's per-pair-key accounting.
-				rec.Flag |= sam.FlagDuplicate
-				optical := isOptical(d, rec.QName)
-				if d.paired {
-					res.DuplicatePair++
-					if optical {
-						res.DuplicatePairOptical++
-					}
-				} else {
-					res.DuplicateSingle++
-					if optical {
-						res.DuplicateSingleOptical++
-					}
-				}
-				// Upstream mark_duplicates writes 'do' before 'dt'.
-				if opts.AddTag {
-					setAuxStringMD(rec, "do", d.dupOf)
-				}
-				if opts.MaxDist > 0 {
-					if optical {
-						setAuxStringMD(rec, "dt", "SQ")
-					} else {
-						setAuxStringMD(rec, "dt", "LB")
-					}
-				}
-			} else if opts.Supp && d.suppLink {
-				// Non-primary record whose primary is a duplicate: only marked
-				// under -S, and only when the chosen duplicate primary carried
-				// an SA/XA tag or an unmapped mate (upstream's add_duplicate
-				// gate populates the dup_hash only in that case).
-				rec.Flag |= sam.FlagDuplicate
-				res.DuplicateNonPrimary++
-				optical := isOptical(d, rec.QName)
-				// Upstream's supplementary pass writes 'do' before 'dt'.
-				if opts.AddTag {
-					setAuxStringMD(rec, "do", d.dupOf)
-				}
-				if opts.MaxDist > 0 {
-					if optical {
-						setAuxStringMD(rec, "dt", "SQ")
-						res.DuplicateNonPrimaryOptical++
-					} else {
-						setAuxStringMD(rec, "dt", "LB")
-					}
-				}
-			}
-		}
-		if opts.RemoveDups && rec.Flag&sam.FlagDuplicate != 0 {
 			continue
 		}
-		if err := bw.Write(rec); err != nil {
-			closeBW()
-			return res, err
+		res.Paired++
+		if opts.path != "" {
+			if _, ok := mateCigarString(rec); !ok {
+				inputErr = fmt.Errorf("no MC tag. Please run samtools fixmate on file first")
+				break
+			}
+			ms, ok := rec.GetAux("ms")
+			_, valid := ms.Int()
+			e.missingScore = !ok || !valid
 		}
-		res.Writing++
+		pk, _ := buildKey(rec, opts.Mode, hdr)
+		pk.ReadGroup, pk.barcode = key.ReadGroup, key.barcode
+		if slot := pairSlots[pk]; slot != nil {
+			if (e.missingScore || slot.entry.missingScore) && (e.flag^slot.entry.flag)&sam.FlagQCFail == 0 {
+				inputErr = fmt.Errorf("no ms score tag. Please run samtools fixmate on file first")
+				break
+			}
+			if betterPair(e, slot.entry) {
+				mark(slot.entry, e)
+				slot.entry = e
+			} else {
+				mark(e, slot.entry)
+			}
+		} else {
+			pairSlots[pk] = &markdupSlot{e, tid, pos}
+		}
 	}
-	res.Written = res.Writing
+	if inputErr != nil && (opts.path == "" || opts.Output.Path != "-") {
+		return res, inputErr
+	}
+	if opts.Supp {
+		flushed = 0
+	}
+	rules.resolve(losses)
+	br2, err := open()
+	if err != nil {
+		return res, err
+	}
+	defer br2.Close()
+	h := br2.Header()
+	if !opts.NoPG {
+		opts.Output.addProgram(h)
+	}
+	err = write(h, func(w sam.Writer) error {
+		for id := 1; ; id++ {
+			if inputErr != nil && id > flushed {
+				return nil
+			}
+			rec, err := br2.Read()
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if opts.ClearTags && rec.Flag&sam.FlagDuplicate != 0 {
+				rec.Flag &^= sam.FlagDuplicate
+				rec.Aux = stripAuxTags(rec.Aux, "do", "dt")
+				rebuildAuxIndex(rec)
+			}
+			nonPrimary := rec.Flag&(sam.FlagSecondary|sam.FlagSupplementary|sam.FlagUnmapped) != 0
+			alreadyMarked := rec.Flag&sam.FlagDuplicate != 0
+			e := losses[id]
+			if opts.Supp && nonPrimary {
+				e = linked[rec.QName]
+			}
+			if e != nil {
+				rec.Flag |= sam.FlagDuplicate
+				if opts.AddTag {
+					setAuxStringMD(rec, "do", e.parent.qname)
+				}
+				if opts.MaxDist > 0 {
+					kind := "LB"
+					if e.optical {
+						kind = "SQ"
+					}
+					setAuxStringMD(rec, "dt", kind)
+				}
+				res.addLoss(e, nonPrimary)
+			}
+			if opts.DuplicateCount {
+				if rec.Flag&sam.FlagDuplicate == 0 {
+					setAuxInt(rec, "dc", int64(max(1, counts[id])))
+				} else if opts.Supp {
+					rec.Aux = stripAuxTags(rec.Aux, "dc")
+				}
+			}
+			if opts.MoveUMI {
+				rules.move(rec)
+			}
+			drop := opts.RemoveDups && rec.Flag&sam.FlagDuplicate != 0
+			// WRITTEN counts the first pass, before -S removes newly
+			// marked supplementary, secondary and unmapped alignments.
+			countDrop := drop && (!nonPrimary || alreadyMarked)
+			if !countDrop {
+				res.Writing++
+			}
+			if opts.UseReadGroups {
+				groups.record(rec, e, nonPrimary, countDrop, opts)
+			}
+			if drop {
+				continue
+			}
+			if err := w.Write(rec); err != nil {
+				return err
+			}
+			res.Written++
+		}
+	})
+	if inputErr != nil {
+		return res, inputErr
+	}
 	res.Duplicates = res.DuplicatePair + res.DuplicateSingle + res.DuplicateNonPrimary
-	if werr := writeMarkdupStats(opts, &res); werr != nil {
-		closeBW()
-		return res, werr
+	if err != nil {
+		return res, err
 	}
-	closed = true
-	return res, bw.Close()
+	return res, writeMarkdupStats(opts, &res)
+}
+
+func (r *MarkdupResult) addLoss(e *markdupEntry, nonPrimary bool) {
+	switch {
+	case nonPrimary:
+		r.DuplicateNonPrimary++
+		if e.optical {
+			r.DuplicateNonPrimaryOptical++
+		}
+	case e.paired:
+		r.DuplicatePair++
+		if e.optical {
+			r.DuplicatePairOptical++
+		}
+	default:
+		r.DuplicateSingle++
+		if e.optical {
+			r.DuplicateSingleOptical++
+		}
+	}
 }
 
 // markdupKey is the bucket key. For singletons OtherRef/OtherCoord are zero
 // and Single==1 — keeping single and paired keys partitioned even if they
 // happen to collide on (this_ref,this_coord).
 type markdupKey struct {
+	barcode     string
 	ThisRef     int32
 	ThisCoord   int64
 	OtherRef    int32
@@ -533,10 +451,13 @@ type markdupSlot struct {
 }
 
 type markdupEntry struct {
-	qname  string
-	flag   uint16
-	score  int64
-	paired bool
+	id                    int
+	parent                *markdupEntry
+	optical, missingScore bool
+	qname                 string
+	flag                  uint16
+	score                 int64
+	paired                bool
 	// suppLink records whether this record carries the links upstream uses to
 	// gate supplementary-duplicate marking (an SA or XA aux tag, or a flagged
 	// unmapped mate). Only when the *chosen duplicate* primary has suppLink set
@@ -572,6 +493,9 @@ func singleKey(rec *sam.Record, hdr *sam.Header) markdupKey {
 // (tie_add = +1 when qname(a) < qname(b), so a swaps in). a is the newer
 // arrival, b the incumbent.
 func betterPair(a, b *markdupEntry) bool {
+	if (a.flag^b.flag)&sam.FlagQCFail != 0 {
+		return a.flag&sam.FlagQCFail == 0
+	}
 	if a.score != b.score {
 		return a.score > b.score
 	}
@@ -608,7 +532,7 @@ func primaryEligible(rec *sam.Record, opts MarkdupOptions) bool {
 	if opts.ExcludeFlags != 0 && rec.Flag&opts.ExcludeFlags != 0 {
 		return false
 	}
-	if rec.Flag&(sam.FlagSecondary|sam.FlagSupplementary|sam.FlagUnmapped|sam.FlagQCFail) != 0 {
+	if rec.Flag&(sam.FlagSecondary|sam.FlagSupplementary|sam.FlagUnmapped) != 0 || !opts.IncludeFails && rec.Flag&sam.FlagQCFail != 0 {
 		return false
 	}
 	return true

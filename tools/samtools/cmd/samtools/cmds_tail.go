@@ -7,7 +7,6 @@ package main
 // into the library options struct, and call into pkg/samtools.
 
 import (
-	"bytes"
 	"errors"
 	"flag"
 	"fmt"
@@ -895,15 +894,33 @@ Options:
   -S                      Also mark supplementary/secondary duplicates.
   -m, --mode {t|s|tp}     Key mode: template (default), sequence, or
                           template+position (folded into template).
-  -T, --tmpdir PATH       Accepted; v1 keeps state in memory.
+  -T, --tmpdir PATH       Temporary prefix for stdin.
   -l, --max-len N         Max read length considered (default 300).
       --include-flags N   Require ALL bits set.
       --exclude-flags N   Drop records with ANY bit set.
-  -c, --clear-tags        Clear pre-existing dup tags (do/dt/mc).
+  -c, --clear-tags        Clear prior duplicate flags and do/dt tags.
   -t, --add-tag           Write the 'do' aux tag on flagged duplicates.
   -@, --threads N         BGZF compression worker count for BAM output.
   -o, --output FILE       Output path (default stdout).
-      --no-PG             Suppress @PG injection (we never inject anyway).
+      --no-PG             Suppress @PG injection.
+  -u, -O FORMAT           Uncompressed output or SAM, BAM or CRAM format.
+  --reference FASTA       Reference for alignment I/O.
+  --input-fmt-option OPT  Input format option.
+  --output-fmt-option OPT Output format option.
+  --write-index           Index the output file.
+  --verbosity INT         Diagnostic level.
+  --duplicate-count       Set dc on originals.
+  --include-fails         Include QC-failed reads.
+  --no-multi-dup          Skip duplicate chain checks.
+  --use-read-groups       Match within read groups.
+  --barcode-tag TAG       Match a barcode tag.
+  --barcode-name          Match the eighth name field.
+  --barcode-rgx REGEX     Match barcode capture group one.
+  --move-umi-to-tag       Move the name barcode to RX.
+  --umi-separator CHAR    Separator to remove with the barcode.
+  --read-coords REGEX     Parse optical coordinates.
+  --coords-order ORDER    Coordinate capture order (default txy).
+  --json                  Emit JSON statistics.
   -h, --help              Show this help.
   -v, --version           Show version.
 `
@@ -921,7 +938,6 @@ func runMarkdup(args []string) int {
 		excludeF   int
 		clearTags  bool
 		addTag     bool
-		threads    int
 		outPath    string
 		noPG       bool
 		showHelp   bool
@@ -945,30 +961,41 @@ func runMarkdup(args []string) int {
 	fs.IntVar(&excludeF, "exclude-flags", 0, "")
 	cliflag.BoolVar(fs, &clearTags, "c", "clear-tags", false, "")
 	cliflag.BoolVar(fs, &addTag, "t", "add-tag", false, "")
-	cliflag.IntVar(fs, &threads, "@", "threads", 0, "")
 	cliflag.StringVar(fs, &outPath, "o", "output", "", "")
 	fs.BoolVar(&noPG, "no-PG", false, "")
 	fs.BoolVar(&showHelp, "h", false, "")
 	fs.BoolVar(&showHelp, "help", false, "")
 	fs.BoolVar(&showVer, "v", false, "")
 	fs.BoolVar(&showVer, "version", false, "")
-	// Upstream markdup (bam_markdup.c getopt "rsl:StT:O:@:f:d:cm:u") extras the
-	// Go port accepts but does not act on:
-	//   -O FMT    output format (this port emits BAM)
-	//   -u        uncompressed BAM output (accepted no-op)
-	var (
-		mdOutFmt string
-		mdUncomp bool
-	)
-	cliflag.StringVar(fs, &mdOutFmt, "O", "output-fmt", "", "Output format (accepted)")
-	fs.BoolVar(&mdUncomp, "u", false, "")
+	var opts samtools.MarkdupOptions
+	var jsonStats, uncompressed bool
+	flags := reportFlags{verbosity: 3}
+	fs.Func("verbosity", "Diagnostic level", flags.integer(&flags.verbosity, "verbosity"))
+	alignmentInputFlags(fs, &flags, &opts.Input, &opts.Output)
+	cliflag.IntVar(fs, &opts.Output.Threads, "@", "threads", 0, "")
+	fs.StringVar(&opts.Output.Reference, "reference", "", "")
+	cliflag.StringVar(fs, &opts.Output.Format, "O", "output-fmt", "", "")
+	fs.Func("output-fmt-option", "", func(s string) error { opts.Output.FormatOptions = append(opts.Output.FormatOptions, s); return nil })
+	fs.BoolVar(&uncompressed, "u", false, "")
+	fs.BoolVar(&opts.WriteIndex, "write-index", false, "")
+	fs.BoolVar(&opts.IncludeFails, "include-fails", false, "")
+	fs.BoolVar(&opts.NoMultiDup, "no-multi-dup", false, "")
+	fs.BoolVar(&opts.DuplicateCount, "duplicate-count", false, "")
+	fs.BoolVar(&opts.UseReadGroups, "use-read-groups", false, "")
+	fs.BoolVar(&opts.BarcodeName, "barcode-name", false, "")
+	fs.BoolVar(&opts.MoveUMI, "move-umi-to-tag", false, "")
+	fs.BoolVar(&jsonStats, "json", false, "")
+	fs.StringVar(&opts.UMISeparator, "umi-separator", ":", "")
+	fs.StringVar(&opts.BarcodeTag, "barcode-tag", "", "")
+	fs.StringVar(&opts.BarcodeRegex, "barcode-rgx", "", "")
+	fs.StringVar(&opts.ReadCoords, "read-coords", "", "")
+	fs.StringVar(&opts.CoordsOrder, "coords-order", "txy", "")
 	if err := cliflag.Parse(fs, args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		fmt.Fprint(os.Stderr, markdupUsage)
 		return 2
 	}
-	_ = mdOutFmt
-	_ = mdUncomp
+
 	if showHelp {
 		fmt.Print(markdupUsage)
 		return 0
@@ -997,57 +1024,24 @@ func runMarkdup(args []string) int {
 	if fs.NArg() > 1 && outPath == "" {
 		outPath = fs.Arg(1)
 	}
-	opener := func() (io.ReadCloser, error) {
-		return iohelper.OpenReader(inPath)
+	opts.RemoveDups, opts.MaxDist, opts.Mode, opts.TmpDir, opts.MaxLen = removeDups, maxDist, mode, tmpDir, maxLen
+	opts.IncludeFlags, opts.ExcludeFlags = uint16(includeF), uint16(excludeF)
+	opts.ClearTags, opts.AddTag, opts.Supp, opts.NoPG = clearTags, addTag, supp, noPG
+	opts.Stats, opts.StatsFile = doStats, statsFile
+	opts.Output.Path = outPath
+	if uncompressed {
+		level := 0
+		opts.Output.BAMLevel = &level
 	}
-	out, err := openOut(outPath)
-	if err != nil {
+	command := strings.Join(append([]string{os.Args[0], "markdup"}, args...), " ")
+	if !noPG {
+		opts.Output.Command = command
+		opts.Output.Version = version
+	}
+	if err := samtools.MarkdupFile(inPath, opts, command, jsonStats); err != nil {
 		fmt.Fprintf(os.Stderr, "samtools markdup: %v\n", err)
 		return 1
 	}
-	defer out.Close()
-	// -f implies -s. The CLI owns the destination so it can prepend the
-	// upstream-style "COMMAND:" line (which echoes the argv) to both the
-	// stderr report and the -f stats file; the library only formats the
-	// counter block.
-	wantStats := doStats || statsFile != ""
-	var statsBuf bytes.Buffer
-	res, err := samtools.Markdup(opener, out, samtools.MarkdupOptions{
-		RemoveDups:   removeDups,
-		MaxDist:      maxDist,
-		Mode:         mode,
-		TmpDir:       tmpDir,
-		MaxLen:       maxLen,
-		IncludeFlags: uint16(includeF),
-		ExcludeFlags: uint16(excludeF),
-		ClearTags:    clearTags,
-		AddTag:       addTag,
-		Threads:      threads,
-		Supp:         supp,
-		Stats:        wantStats,
-		StatsWriter:  &statsBuf,
-		NoPG:         noPG,
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools markdup: %v\n", err)
-		return 1
-	}
-	if wantStats {
-		// Upstream prints "COMMAND: <argv>" then the counter block then a
-		// trailing blank line.
-		command := fmt.Sprintf("COMMAND: samtools markdup %s\n", strings.Join(args, " "))
-		report := append([]byte(command), statsBuf.Bytes()...)
-		report = append(report, '\n')
-		if statsFile != "" {
-			if werr := os.WriteFile(statsFile, report, 0o644); werr != nil {
-				fmt.Fprintf(os.Stderr, "samtools markdup: cannot write stats to %s: %v\n", statsFile, werr)
-				return 1
-			}
-		} else {
-			_, _ = os.Stderr.Write(report)
-		}
-	}
-	_ = res
 	return 0
 }
 
