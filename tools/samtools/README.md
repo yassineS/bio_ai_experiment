@@ -715,15 +715,16 @@ unit-tested without a TTY. **Piped `-d C` exits with a clear message** (use
 
 ### `samtools phase`
 
-Phases heterozygous SNPs from a coordinate-sorted BAM and emits the upstream
+Phases heterozygous SNPs from coordinate-sorted SAM, BAM or CRAM and emits the upstream
 `phase.c` text stream (CC banner + `PS`/`FL`/`M`/`EV`/`//` records) to stdout
 (or `-o`). With `-b PREFIX` it **additionally splits the input reads into three
-per-haplotype BAMs**, exactly as upstream `phase.c::dump_aln`:
+alignment files** (BAM by default), following upstream `phase.c::dump_aln`:
 
 ```bash
 samtools phase -b out aln.bam          # writes out.0.bam, out.1.bam, out.chimera.bam
 samtools phase -b out -A aln.bam       # drop ambiguous reads into the chimera bucket
 samtools phase -b out -F aln.bam       # do not attempt to fix chimeras
+samtools phase --reference ref.fa --output-fmt sam -b out aln.cram
 ```
 
 | Short | Long              | Description                                                  |
@@ -737,7 +738,11 @@ samtools phase -b out -F aln.bam       # do not attempt to fix chimeras
 | `-D`  | —                 | Max read depth (default 256).                               |
 | `-l`  | —                 | List of sites to phase.                                     |
 | `-e`  | —                 | Restrict phasing to the `-l` site list.                     |
-|       | `--no-PG`         | Do not add a `@PG` line (we never inject one).              |
+|       | `--no-PG`         | Do not add a program record to the split outputs. |
+|       | `--reference FILE` | Reference sequence for CRAM. |
+|       | `--input-fmt-option OPT` | Decoder option or input filter. |
+|       | `--output-fmt FMT` | Select SAM, BAM or CRAM and the corresponding filename extension. |
+|       | `--output-fmt-option OPT` | Encoder option, e.g. `level=1`. |
 
 **Read routing (`-b`).** Each read is classified by the per-read phase flags
 that the dynamic-programming + `fragphase` pass computes, mirroring

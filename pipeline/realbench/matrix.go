@@ -158,6 +158,10 @@ func samtoolsCells() []CellSpec {
 		{Tool: t, Name: "samtools_depad_embedded", Subcommand: "depad embedded reference", Need: NeedPadded, Post: PostViewSAM, WriteOut: ".bam",
 			OurArgs: []string{"depad", "--no-PG", "-S", "-1", "-o", phOut, phPaddedSAM}},
 
+		stdout(t, "samtools_phase", "phase default", NeedBAM, "phase", phBAM),
+		stdout(t, "samtools_phase_filtered", "phase filtered", NeedBAM, "phase", "-k9", "-q25", "-Q20", "-D100", "-FA", "--no-PG", phBAM),
+		stdout(t, "samtools_phase_cram", "phase CRAM", NeedCRAM|NeedRef, "phase", "--reference", phRef, "--min-BQ", "15", "-k10", "-q30", "-D200", phCRAM),
+
 		// consensus.
 		stdout(t, "samtools_consensus_fa", "consensus -f fasta", NeedBAM, "consensus", "-f", "fasta", phBAM),
 		stdout(t, "samtools_consensus_simple", "consensus filtered FASTQ", NeedBAM|NeedVCF, "consensus", "-m", "simple", "-f", "fastq", "-q", "-A", "-d3", "--min-MQ", "20", "--min-BQ", "10", "--rf", "PAIRED", "--ff", "2304", "--show-del", "yes", "--mark-ins", "-r", phVCFRegion, phBAM),

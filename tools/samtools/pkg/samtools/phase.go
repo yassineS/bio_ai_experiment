@@ -63,6 +63,7 @@ package samtools
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -76,6 +77,8 @@ import (
 
 // PhaseOptions configures the Phase walker.
 type PhaseOptions struct {
+	Input  AlignmentInput
+	Output AlignmentOutput
 	// BlockWindow is the maximum number of intervening (non-phased)
 	// het sites between two successfully-phased sites before a new
 	// phase block starts. Matches upstream samtools phase -k.
@@ -238,8 +241,25 @@ func Phase(in io.Reader, out io.Writer, opts PhaseOptions) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("samtools phase: open input: %w", err)
 	}
+	if opts.MinBaseQ == 0 {
+		opts.MinBaseQ = DefaultPhaseMinBaseQ
+	}
+	return phaseRecords(r, out, opts)
+}
+
+// PhaseFile runs the upstream phase report with explicit CLI thresholds.
+func PhaseFile(path string, out io.Writer, opts PhaseOptions) (int, error) {
+	r, err := opts.Input.open(path, opts.Output.Reference, ReadDecodeThreads(opts.Output.Threads))
+	if err != nil {
+		return 0, err
+	}
+	defer r.Close()
+	return phaseRecords(r, out, opts)
+}
+
+func phaseRecords(r sam.Reader, out io.Writer, opts PhaseOptions) (count int, err error) {
 	bw := bufio.NewWriter(out)
-	defer bw.Flush()
+	defer func() { err = errors.Join(err, bw.Flush()) }()
 
 	byRef := make(map[string][]*sam.Record)
 	refOrder := []string{}
@@ -272,11 +292,11 @@ func Phase(in io.Reader, out io.Writer, opts PhaseOptions) (int, error) {
 	// Open the per-haplotype BAM writers up front if requested.
 	var bamSplit *bamSplitWriter
 	if opts.OutputPrefix != "" {
-		bs, err := newBAMSplitWriter(opts.OutputPrefix, r.Header())
+		bs, err := newBAMSplitWriter(opts.OutputPrefix, r.Header(), opts.Output)
 		if err != nil {
 			return 0, err
 		}
-		defer bs.Close()
+		defer func() { err = errors.Join(err, bs.Close()) }()
 		bamSplit = bs
 	}
 
@@ -294,13 +314,10 @@ func Phase(in io.Reader, out io.Writer, opts PhaseOptions) (int, error) {
 
 	runner := &upstreamPhaseRunner{
 		k:          DefaultPhaseBlockWindow,
-		minBaseQ:   DefaultPhaseMinBaseQ,
+		minBaseQ:   opts.MinBaseQ,
 		minVarLOD:  DefaultPhaseMinVarLOD,
 		maxDepth:   opts.MaxDepth,
 		fixChimera: !(opts.NoFixChimera || opts.FullRead),
-	}
-	if opts.MinBaseQ != 0 {
-		runner.minBaseQ = opts.MinBaseQ
 	}
 	if opts.MinVarLOD >= 0 {
 		runner.minVarLOD = opts.MinVarLOD
@@ -338,9 +355,7 @@ func Phase(in io.Reader, out io.Writer, opts PhaseOptions) (int, error) {
 		sort.SliceStable(recs, func(i, j int) bool { return recs[i].Pos < recs[j].Pos })
 		// runUpstreamPhase interleaves phaseEmit with dump_aln when
 		// bamSplit is non-nil, matching upstream phase.c byte-for-byte
-		// on reads with confident haplotype evidence. Evidence-less
-		// reads use math/rand (seeded RNG) rather than upstream's
-		// drand48 — see PhaseOptions.RNGSeed.
+		// including the order of random draws for uninformative reads.
 		n, err := runUpstreamPhase(runner, hash, recs, ref, ri == len(refOrder)-1, bw, bamSplit, rng, opts)
 		if err != nil {
 			return emitted, err
@@ -391,7 +406,7 @@ func phaseLegacyTSV(in io.Reader, out io.Writer, opts PhaseOptions) (int, error)
 
 	var bamSplit *bamSplitWriter
 	if opts.OutputPrefix != "" {
-		bs, err := newBAMSplitWriter(opts.OutputPrefix, r.Header())
+		bs, err := newBAMSplitWriter(opts.OutputPrefix, r.Header(), opts.Output)
 		if err != nil {
 			return 0, err
 		}

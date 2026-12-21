@@ -1529,25 +1529,19 @@ func runImport(args []string) int {
 const phaseUsage = `samtools phase - phase haplotypes from heterozygous SNPs.
 
 Usage:
-  samtools phase [options] <in.bam|in.sam>
+  samtools phase [options] <in.bam|in.sam|in.cram>
 
-Walks reads against an in-memory pileup, calls heterozygous SNPs
-(positions with at least two alleles, each backed by ≥ 2 reads), then
-chains each het across overlapping reads using a greedy majority-vote
-solver. Emits a 4-column TSV per het site:
-
-  PS<TAB>chrom<TAB>pos<TAB>{0|1|2}
-
-where 0 = ambiguous (no consistent cluster), 1 = hap1, 2 = hap2.
-Positions are 1-based to match SAM POS.
+Emit a tab-separated phase report and optionally split alignments by haplotype.
 
 Options:
-  -k INT       Block-merge window: max number of unphased hets between
-               two phased hets before a new block starts. (Default 13.)
-  -b STR       Output prefix for per-haplotype BAMs. When set, three
-               BAM files are written: <prefix>.0.bam, <prefix>.1.bam,
-               and <prefix>.chimera.bam, alongside the TSV stream on
-               stdout/-o.
+  -k INT       Haplotype block length (default 13).
+  -b STR       Write <prefix>.{0,1,chimera}.<format> (default BAM).
+  --no-PG      Suppress new program records in split output.
+  --reference FILE           Reference for CRAM input/output.
+  --input-fmt-option OPT     Input decoding or filter option.
+  --output-fmt FMT           SAM, BAM or CRAM and optional settings.
+  --output-fmt-option OPT    Output encoding option.
+  --verbosity INT            Diagnostic level.
   -q INT       Min het Phred-LOD: a pileup column is treated as a
                variant (het) site only when its gl2cns LOD reaches
                this. (Default 37.)
@@ -1568,10 +1562,7 @@ Options:
   -h, --help   Show this help.
       --version  Show version.
 
-The chimera-repair flip-point search is the deterministic Go port of
-upstream's fragphase scoring loop. Ambiguous reads in -b mode are
-routed using a seeded math/rand source (seed 1); RNG byte-parity with
-upstream's drand48() is not pursued. See docs/PARITY_ROADMAP.md.
+Reads without allele evidence follow the upstream drand48 sequence.
 `
 
 func runPhase(args []string) int {
@@ -1597,7 +1588,7 @@ func runPhase(args []string) int {
 	// MAPQ CLI flag — MAPQ only enters via min(baseQ, mapq) during het
 	// detection and the per-read core.qual==0 skip in fragment build.
 	fs.IntVar(&minVarLOD, "q", samtools.DefaultPhaseMinVarLOD, "")
-	fs.IntVar(&minBaseQ, "Q", samtools.DefaultPhaseMinBaseQ, "")
+	cliflag.IntVar(fs, &minBaseQ, "Q", "min-BQ", samtools.DefaultPhaseMinBaseQ, "Minimum base quality")
 	fs.IntVar(&maxDepth, "D", samtools.DefaultPhaseMaxDepth, "")
 	cliflag.BoolVar(fs, &noFixChimera, "F", "no-fix-chimera", false, "")
 	fs.BoolVar(&dropAmbig, "A", false, "")
@@ -1612,13 +1603,14 @@ func runPhase(args []string) int {
 	)
 	fs.BoolVar(&listExclusive, "e", false, "")
 	fs.StringVar(&listFile, "l", "", "")
-	// --no-PG: upstream uses this to suppress @PG injection in the
-	// per-haplotype BAMs written under -b. Our port never injects @PG
-	// (those BAMs use a verbatim copy of the input header), so the flag
-	// is accepted-and-ignored. The TSV stream itself never carries @PG
-	// either, so the flag is a no-op for the byte-parity comparison.
-	var phaseNoPG bool
-	fs.BoolVar(&phaseNoPG, "no-PG", false, "")
+	var input samtools.AlignmentInput
+	var output samtools.AlignmentOutput
+	flags := reportFlags{verbosity: 3}
+	fs.Func("verbosity", "Diagnostic level", flags.integer(&flags.verbosity, "verbosity"))
+	alignmentOutputFlags(fs, &output)
+	alignmentInputFlags(fs, &flags, &input, &output)
+	phaseNoPG := fs.Bool("no-PG", false, "Suppress new program header")
+	fs.BoolVar(&showVer, "v", false, "")
 	cliflag.StringVar(fs, &outPath, "o", "output", "", "")
 	fs.BoolVar(&showHelp, "h", false, "")
 	fs.BoolVar(&showHelp, "help", false, "")
@@ -1641,24 +1633,22 @@ func runPhase(args []string) int {
 		fmt.Println(version)
 		return 0
 	}
-	_ = phaseNoPG
-	if fs.NArg() == 0 {
+	if fs.NArg() != 1 || blockK < 1 || blockK > 24 || maxDepth < 0 || minBaseQ < 0 || minBaseQ > 255 {
 		fmt.Fprint(os.Stderr, phaseUsage)
-		return 2
-	}
-	in, err := iohelper.OpenReader(fs.Arg(0))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools phase: %v\n", err)
 		return 1
 	}
-	defer in.Close()
+	if !*phaseNoPG {
+		output.Command = strings.Join(append([]string{os.Args[0], "phase"}, args...), " ")
+		output.Version = version
+	}
 	out, err := openOut(outPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "samtools phase: %v\n", err)
 		return 1
 	}
 	defer out.Close()
-	if _, err := samtools.Phase(in, out, samtools.PhaseOptions{
+	if _, err := samtools.PhaseFile(fs.Arg(0), out, samtools.PhaseOptions{
+		Input: input, Output: output,
 		BlockWindow:    blockK,
 		MinVarLOD:      minVarLOD,
 		MinBaseQ:       uint8(minBaseQ),

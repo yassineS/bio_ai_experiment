@@ -1,76 +1,52 @@
 package samtools
 
 import (
+	"errors"
 	"fmt"
-	"os"
+	"strings"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
 )
 
-// bamSplitWriter owns the three per-haplotype BAM files written when
-// `phase -b STR` is in effect. Files are opened lazily on construction
-// and closed by the caller via Close.
+// bamSplitWriter keeps all three phase destinations open during routing.
 type bamSplitWriter struct {
-	files   [3]*os.File
-	writers [3]*sam.BAMWriter
-	names   [3]string
+	destinations [3]alignmentDestination
+	writers      [3]sam.Writer
+	names        [3]string
 }
 
-// newBAMSplitWriter opens `<prefix>.0.bam`, `<prefix>.1.bam` and
-// `<prefix>.chimera.bam`, writes the BAM header (a copy of hdr) into
-// each, and returns the bundle. On any error it closes whatever files
-// it has already opened.
-func newBAMSplitWriter(prefix string, hdr *sam.Header) (*bamSplitWriter, error) {
-	suffix := [3]string{"0", "1", "chimera"}
+func newBAMSplitWriter(prefix string, hdr *sam.Header, o AlignmentOutput) (*bamSplitWriter, error) {
+	ext, _, _ := strings.Cut(strings.ToLower(o.Format), ",")
+	if ext == "" {
+		ext = "bam"
+	}
+	o.addProgram(hdr)
 	w := &bamSplitWriter{}
-	for i, s := range suffix {
-		name := fmt.Sprintf("%s.%s.bam", prefix, s)
-		f, err := os.Create(name)
+	for i, suffix := range []string{"0", "1", "chimera"} {
+		o.Path = fmt.Sprintf("%s.%s.%s", prefix, suffix, ext)
+		w.names[i] = o.Path
+		d := &w.destinations[i]
+		if err := o.openDestination(d); err != nil {
+			return nil, errors.Join(err, w.Close())
+		}
+		writer, err := d.writer(hdr)
 		if err != nil {
-			w.cleanupOnError(i)
-			return nil, fmt.Errorf("samtools phase: create %s: %w", name, err)
+			return nil, errors.Join(err, w.Close())
 		}
-		bw := sam.NewBAMWriter(f)
-		if err := bw.WriteHeader(hdr); err != nil {
-			f.Close()
-			w.cleanupOnError(i)
-			return nil, fmt.Errorf("samtools phase: write header to %s: %w", name, err)
-		}
-		w.files[i] = f
-		w.writers[i] = bw
-		w.names[i] = name
+		w.writers[i] = writer
 	}
 	return w, nil
 }
 
-func (w *bamSplitWriter) cleanupOnError(upTo int) {
-	for i := 0; i < upTo; i++ {
-		if w.writers[i] != nil {
-			_ = w.writers[i].Close()
+// Close finalises each encoder before its underlying destination.
+func (w *bamSplitWriter) Close() (err error) {
+	for i, writer := range w.writers {
+		if writer != nil {
+			err = errors.Join(err, writer.Close())
 		}
-		if w.files[i] != nil {
-			_ = w.files[i].Close()
-		}
+		err = errors.Join(err, w.destinations[i].close())
 	}
-}
-
-// Close flushes and closes the three BAM streams. The first error
-// encountered is returned; remaining streams are still closed.
-func (w *bamSplitWriter) Close() error {
-	var firstErr error
-	for i := 0; i < 3; i++ {
-		if w.writers[i] != nil {
-			if err := w.writers[i].Close(); err != nil && firstErr == nil {
-				firstErr = err
-			}
-		}
-		if w.files[i] != nil {
-			if err := w.files[i].Close(); err != nil && firstErr == nil {
-				firstErr = err
-			}
-		}
-	}
-	return firstErr
+	return err
 }
 
 // assignAndWrite classifies every record in recs against the phased
