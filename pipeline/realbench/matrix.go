@@ -56,9 +56,11 @@ func samtoolsCells() []CellSpec {
 
 		// sort.
 		{Tool: t, Name: "samtools_sort", Subcommand: "sort", Need: NeedBAM, Post: PostViewSAM,
-			OurArgs: []string{"sort", "-o", phOut, phBAM}, WriteOut: ".bam"},
+			OurArgs: []string{"sort", "--no-PG", "-o", phOut, phBAM}, WriteOut: ".bam"},
 		{Tool: t, Name: "samtools_sort_n", Subcommand: "sort -n", Need: NeedBAM, Post: PostViewSAM,
-			OurArgs: []string{"sort", "-n", "-o", phOut, phBAM}, WriteOut: ".bam"},
+			OurArgs: []string{"sort", "--no-PG", "-n", "-o", phOut, phBAM}, WriteOut: ".bam"},
+		{Tool: t, Name: "samtools_sort_cram_tag", Subcommand: "sort CRAM by NM and name", Need: NeedCRAM | NeedRef, Post: PostViewSAM,
+			OurArgs: []string{"sort", "--no-PG", "--reference", phRef, "-@2", "-t", "NM", "-N", "-m128M", "-o", phOut, phCRAM}, WriteOut: ".bam"},
 
 		// Alignment metadata, checksums and record transformations.
 		stdout(t, "samtools_head", "head -h -n", NeedBAM, "head", "-h", "3", "-n", "100", phBAM),

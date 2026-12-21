@@ -341,31 +341,33 @@ samtools view -H in.bam
 
 ### `samtools sort`
 
-External-merge sort that bounds memory use by spilling chunked-and-sorted
-runs to temporary BAM files, then doing a k-way heap merge for the final
-output. The sort is stable.
+Sort SAM, BAM or CRAM by coordinate by default. Omit the input path or
+use `-` for stdin. The stable external sort spills temporary BAM runs
+when the memory budget is reached, then merges them in input order for ties.
 
-| Short | Long                       | Description                              |
-|-------|----------------------------|------------------------------------------|
-| `-o`  | `--output PATH`            | Output path (default stdout).            |
-| `-O`  | `--output-fmt {bam,sam}`   | Force output format.                     |
-| `-n`  | `--by-name`                | Sort by QName (lexicographic).           |
-| `-N`  | `--by-natural-name`        | Sort by QName with numeric-run ordering. |
-| `-t`  | `--by-tag TAG`             | Sort by an Aux tag value.                |
-| `-m`  | `--max-mem N[K\|M\|G]`       | Per-shard memory budget (default 768M).  |
-| `-T`  | `--tmpdir PREFIX`          | Tmpfile prefix for spill files.          |
-| `-l`  | `--compress-level N`       | BGZF deflate level 0..9.                 |
-| `-@`  | `--threads N`              | Accepted; single-threaded in v1.         |
-|       | `--no-PG`                  | No `@PG` injection (v1 never injects).   |
+- `-n` compares numeric runs naturally (`r2` before `r10`). `-N` compares
+  names lexicographically. With `-t TAG`, either order breaks ties instead
+  of the default coordinate order.
+- `--template-coordinate` sorts by unclipped template endpoints. Supply
+  mate CIGAR tags for mapped mates, for example with `samtools fixmate`.
+- `-M` clusters unplaced reads by minimiser. `-K` selects the k-mer size
+  (default 20), `-H` squashes homopolymers and `-R` disables reverse
+  orientation. `-I FASTA` enables reference-based minimisers with window
+  size `-w` (default 100).
+- `-m SIZE` sets the spill budget (default 768M, minimum 1M), `-T PREFIX`
+  sets the temporary file prefix and `-@ INT` adds I/O workers.
+- `-o FILE` selects the destination (default stdout). Use `-O` for SAM,
+  BAM or CRAM, `--reference FASTA` for CRAM and `--input-fmt-option` or
+  `--output-fmt-option` for format settings. BAM is the default on stdout.
+  `-l` selects compression level and `-u` requests uncompressed BAM.
+- `--no-PG` suppresses program metadata. `--write-index` indexes a named
+  coordinate or minimiser output. Other sort orders are not indexable.
 
 ```bash
-samtools sort -o out.bam in.bam            # coordinate sort
-samtools sort -n -o by-name.bam in.bam     # query-name sort
-samtools sort -t NM -o by-nm.bam in.bam    # sort by NM tag value
+samtools sort --write-index -o out.bam in.bam
+samtools sort -n -o by-name.bam in.bam
+samtools sort --reference ref.fa -t NM -N -o by-nm.bam in.cram
 ```
-
-The output's `@HD SO:` field is rewritten to match the chosen order
-(`coordinate`, `queryname`, or `unknown` for tag-sorted output).
 
 ### `samtools idxstats`
 
