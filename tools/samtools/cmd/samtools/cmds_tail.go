@@ -573,181 +573,109 @@ func runFixmate(args []string) int {
 
 // ----- merge ------------------------------------------------------------
 
-const mergeUsage = `samtools merge - merge sorted BAMs.
-
-Usage:
-  samtools merge [options] <out.bam> <in1.bam> [<in2.bam> ...]
-
-Options:
-  -n                K-way merge of name-sorted inputs (lexicographic).
-  -b FILE-LIST      File of input BAM paths, one per line.
-  -h FILE           Header override (SAM text).
-  -r RG             Force every record's RG tag to this RG-line's ID.
-  -c                Combine @RG headers with colliding IDs (default: rename
-                    a colliding ID to a distinct "<id>-<8 hex>" form).
-  -p                Combine @PG headers with colliding IDs.
-  -s SEED           Seed for the @RG-collision rename PRNG (default: wall clock).
-  -R STR            Merge only reads overlapping region STR (e.g. chr20:1-2000000);
-                    inputs are queried through their sibling .bai/.csi index.
-  -l N              Output BGZF deflate level (0..9).
-  -@, --threads N   Accepted; ignored.
-  -h, --help        Show this help.
-  -v, --version     Show version.
+const mergeUsage = `Usage: samtools merge [options] [-o] <output> <input> ...
+  -n, -N     Merge by natural or ASCII query name
+  -t TAG     Primary sort tag
+  --template-coordinate   Merge by paired template coordinates
+  -r         Attach read group from each input filename
+  -c, -p     Combine colliding read group or program IDs
+  -s SEED    Seed for collision suffixes
+  -b FILE    Read input paths from file
+  -h FILE    Start with FILE's header
+  -R REGION  Indexed region
+  -L BED     Indexed intervals
+  -X         Input paths followed by corresponding index paths
+  -f         Overwrite output
+  -u, -1, -l INT   Uncompressed, fast or selected compression level
+  -O, --output-fmt FORMAT[,OPT...]
+  --input-fmt-option OPT
+  --output-fmt-option OPT
+  --reference FILE
+  --no-PG
+  --write-index
+  -@, --threads INT
+  --verbosity INT
+  --help, --version
 `
 
 func runMerge(args []string) int {
 	fs := flag.NewFlagSet("samtools merge", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	var (
-		byName    bool
-		fofn      string
-		hdrPath   string
-		forceRG   string
-		combineRG bool
-		combinePG bool
-		compLevel int
-		threads   int
-		showHelp  bool
-		showVer   bool
-	)
-	fs.BoolVar(&byName, "n", false, "")
-	fs.StringVar(&fofn, "b", "", "")
-	// Upstream merge spells the header override as the value-taking short flag
-	// -h FILE (bam_sort.c getopt "...h:..."), so register -h directly as a
-	// string flag; --header is our long alias and --help is the separate help
-	// switch below. Routing through cliflag.Parse means a bundled value flag
-	// like `-h FILE` is handled by getopt's "next token is the value" rule
-	// without a manual pre-scan.
-	fs.StringVar(&hdrPath, "h", "", "")
-	fs.StringVar(&hdrPath, "header", "", "")
-	fs.StringVar(&forceRG, "r", "", "")
-	fs.BoolVar(&combineRG, "c", false, "")
-	fs.BoolVar(&combinePG, "p", false, "")
-	fs.IntVar(&compLevel, "l", -1, "")
-	cliflag.IntVar(fs, &threads, "@", "threads", 0, "")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "v", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-	// Upstream merge (bam_sort.c getopt "h:nNru1R:o:f@:l:cps:b:O:t:XL:")
-	// exposes several flags this port does not act on. Register them as
-	// accepted stubs so legacy command lines and bundled clusters parse:
-	//   -N        merge name-sorted with natural (numeric) ordering (accepted;
-	//             this port's name merge is lexicographic — see -n)
-	//   -u        uncompressed BAM output (accepted no-op)
-	//   -1        fastest compression (level 1) (accepted no-op)
-	//   -f        force overwrite of the output (accepted; we always write it)
-	//   -o FILE   output file (accepted; v1 takes the output as the first
-	//             positional, matching the historical merge CLI)
-	//   -s SEED   subsample seed (accepted no-op)
-	//   -O FMT    output format (accepted; this port emits BAM)
-	//   -t TAG    merge by an aux tag's sort order (accepted no-op)
-	//   -X        expect explicit index-file arguments (accepted no-op)
-	//   -L BED    restrict to a BED of regions (accepted no-op)
-	var (
-		mgNatural bool
-		mgUncomp  bool
-		mgLevel1  bool
-		mgForce   bool
-		mgRegion  string
-		mgOutFile string
-		mgSeed    int
-		mgOutFmt  string
-		mgTag     string
-		mgCustom  bool
-		mgBed     string
-	)
-	fs.BoolVar(&mgNatural, "N", false, "")
-	fs.BoolVar(&mgUncomp, "u", false, "")
-	fs.BoolVar(&mgLevel1, "1", false, "")
-	fs.BoolVar(&mgForce, "f", false, "")
-	fs.StringVar(&mgRegion, "R", "", "")
-	fs.StringVar(&mgOutFile, "o", "", "")
-	fs.IntVar(&mgSeed, "s", 0, "")
-	cliflag.StringVar(fs, &mgOutFmt, "O", "output-fmt", "", "Output format (accepted)")
-	fs.StringVar(&mgTag, "t", "", "")
-	fs.BoolVar(&mgCustom, "X", false, "")
-	fs.StringVar(&mgBed, "L", "", "")
-
+	fs.Usage = func() { fmt.Fprint(fs.Output(), mergeUsage) }
+	var o samtools.MergeOptions
+	var files []string
+	alignmentOutputFlags(fs, &o.Output)
+	alignmentInputFlags(fs, &reportFlags{}, &o.Input, &o.Output)
+	fs.StringVar(&o.Output.Path, "o", "", "")
+	fs.BoolVar(&o.AttachRG, "r", false, "")
+	fs.BoolVar(&o.CombineRG, "c", false, "")
+	fs.BoolVar(&o.CombinePG, "p", false, "")
+	fs.BoolVar(&o.Force, "f", false, "")
+	fs.BoolVar(&o.WriteIndex, "write-index", false, "")
+	fs.StringVar(&o.Region, "R", "", "")
+	fs.StringVar(&o.Bed, "L", "", "")
+	fs.StringVar(&o.Tag, "t", "", "")
+	cliflag.StringVar(fs, &o.HeaderOverride, "h", "header", "", "")
+	fs.Int64Var(&o.RandomSeed, "s", 0, "")
+	fs.IntVar(&o.CompressLevel, "l", -1, "")
+	fs.BoolFunc("1", "", func(string) error { o.CompressLevel = 1; return nil })
+	fs.BoolFunc("u", "", func(string) error { o.CompressLevel = 0; return nil })
+	ascii := false
+	fs.BoolFunc("N", "", func(string) error { ascii = true; o.ByName = true; o.TemplateCoordinate = false; return nil })
+	fs.BoolFunc("n", "", func(string) error { o.ByName = true; o.TemplateCoordinate = false; return nil })
+	fs.BoolFunc("template-coordinate", "", func(string) error { o.ByName = false; o.TemplateCoordinate = true; return nil })
+	fs.Func("b", "", func(s string) error { paths, err := samtools.LoadFOFN(s); files = append(files, paths...); return err })
+	custom := fs.Bool("X", false, "")
+	noPG := fs.Bool("no-PG", false, "")
+	fs.Int("verbosity", 3, "")
+	help := fs.Bool("help", false, "")
+	ver := fs.Bool("version", false, "")
+	fs.BoolVar(ver, "v", false, "")
 	if err := cliflag.Parse(fs, args); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprint(os.Stderr, mergeUsage)
-		return 2
+		return 1
 	}
-	_ = mgNatural
-	_ = mgUncomp
-	_ = mgLevel1
-	_ = mgForce
-	_ = mgOutFmt
-	_ = mgTag
-	_ = mgCustom
-	_ = mgBed
-	// -s SEED seeds the @RG-collision disambiguation PRNG. Track whether it was
-	// given so the merge can match upstream's seeded rename (and otherwise fall
-	// back to a wall-clock seed, as upstream does).
-	seedSet := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "s" {
-			seedSet = true
-		}
-	})
-	if showHelp {
+	if *help || len(args) == 0 {
 		fmt.Print(mergeUsage)
 		return 0
 	}
-	if showVer {
+	if *ver {
 		fmt.Println(version)
 		return 0
 	}
-
-	positional := fs.Args()
-	// Upstream merge accepts the output either as the first positional
-	// (legacy form: `merge out.bam in1.bam ...`) or via -o FILE. When -o is
-	// given every positional is an input; otherwise the first positional is
-	// the output.
-	var outPath string
-	var inputs []string
-	if mgOutFile != "" {
-		outPath = mgOutFile
-		inputs = append([]string{}, positional...)
-	} else {
-		if len(positional) == 0 {
-			fmt.Fprint(os.Stderr, mergeUsage)
-			return 2
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "s" {
+			o.SeedSet = true
 		}
-		outPath = positional[0]
-		inputs = append([]string{}, positional[1:]...)
-	}
-	if fofn != "" {
-		extra, err := samtools.LoadFOFN(fofn)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "samtools merge: %v\n", err)
+	})
+	paths := fs.Args()
+	if o.Output.Path == "" {
+		if len(paths) == 0 {
+			fs.Usage()
 			return 1
 		}
-		inputs = append(inputs, extra...)
+		o.Output.Path, paths = paths[0], paths[1:]
 	}
-	if len(inputs) == 0 {
-		fmt.Fprintln(os.Stderr, "samtools merge: no input files")
-		return 2
+	if *custom {
+		if len(files) > 0 || len(paths)%2 != 0 {
+			fmt.Fprintln(os.Stderr, "samtools merge: -X requires inputs followed by their indexes, without -b")
+			return 1
+		}
+		paths, o.Indexes = paths[:len(paths)/2], paths[len(paths)/2:]
 	}
-	out, err := openOut(outPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools merge: %v\n", err)
-		return 1
+	o.ByNameNatural = o.ByName && !ascii
+	if o.Tag != "" {
+		o.TemplateCoordinate = false
 	}
-	defer out.Close()
-	if err := samtools.MergeFiles(inputs, out, samtools.MergeOptions{
-		ByName:         byName,
-		HeaderOverride: hdrPath,
-		ForceRGLine:    forceRG,
-		CompressLevel:  compLevel,
-		CombineRG:      combineRG,
-		CombinePG:      combinePG,
-		RandomSeed:     int64(mgSeed),
-		SeedSet:        seedSet,
-		Region:         mgRegion,
-		Threads:        threads,
-	}); err != nil {
-		fmt.Fprintf(os.Stderr, "samtools merge: %v\n", err)
+	o.Threads = o.Output.Threads
+	if o.CompressLevel >= 0 {
+		o.CompressLevel = min(9, o.CompressLevel)
+		o.Output.BAMLevel = &o.CompressLevel
+	}
+	if !*noPG {
+		o.Output.Command = strings.Join(append([]string{os.Args[0], "merge"}, args...), " ")
+		o.Output.Version = version
+	}
+	if err := samtools.MergeAlignmentFiles(append(files, paths...), o); err != nil {
+		fmt.Fprintln(os.Stderr, "samtools merge:", err)
 		return 1
 	}
 	return 0

@@ -91,6 +91,23 @@ for exact overlaps. Add `-f` to copy complete overlapping containers.
 Parts (`-p N/M`) are one-based and split on container boundaries, including
 when no region is provided (see [upstream bugs](../../docs/UPSTREAM_BUGS.md)).
 
+### `samtools merge`
+
+Merge already-sorted SAM, BAM or CRAM files. Use coordinate order by default,
+`-n` for natural query names, `-N` for ASCII names or `-t TAG` for a primary
+tag key. For `--template-coordinate`, mapped mates need the MC tag. The
+command does not sort the input files for you.
+
+```sh
+samtools merge -cp --reference chr20.fa --write-index -o merged.bam a.bam b.cram
+samtools merge -R chr20:70000-80000 -X region.bam a.bam b.bam a.bai b.bai
+```
+
+Use `-c` and `-p` to combine matching read group and program IDs, or
+`-s SEED` for reproducible collision suffixes. Use `-r` for filename-based
+read groups. The header supplied with `-h FILE` comes before input headers.
+Both `-R REGION` and `-L BED` require indexes. Choose one, not both.
+
 ### `samtools split`
 
 By default, each header read group gets a numbered BAM file. Use

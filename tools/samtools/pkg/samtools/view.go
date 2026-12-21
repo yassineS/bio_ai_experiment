@@ -138,6 +138,8 @@ type ViewOptions struct {
 	// conventional sibling `<input>.csi`/`<input>.bai` lookup; the index
 	// kind (CSI or BAI) is auto-detected from the file's magic bytes.
 	IndexPath string
+	// Indexed merge cannot silently fall back to scanning an unindexed input.
+	requireIndex bool
 	// Threads is the worker count from `-@/--threads`, applied to both input
 	// decode and output encode. A value >= 2 enables the parallel BGZF back
 	// end for BAM output and the block/slice-parallel input decoder for
@@ -372,6 +374,9 @@ func ViewFile(inPath string, out io.Writer, opts ViewOptions, warnW io.Writer) (
 	baiPath := inPath + ".bai"
 	baiBytes, baiErr := hfile.ReadFile(baiPath)
 	if baiErr != nil {
+		if opts.requireIndex {
+			return 0, baiErr
+		}
 		if warnW != nil {
 			fmt.Fprintf(warnW, "samtools view: no index at %s, falling back to linear scan\n", baiPath)
 		}
@@ -433,6 +438,9 @@ func viewCRAMIndexed(inPath string, out io.Writer, opts ViewOptions, warnW io.Wr
 	}
 	craiBytes, craiErr := hfile.ReadFile(craiPath)
 	if craiErr != nil {
+		if opts.requireIndex {
+			return 0, craiErr
+		}
 		if warnW != nil {
 			fmt.Fprintf(warnW, "samtools view: no CRAM index at %s, falling back to linear scan\n", craiPath)
 		}

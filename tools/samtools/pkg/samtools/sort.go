@@ -797,7 +797,7 @@ type mergeIterator struct {
 	less func(a, b *sam.Record) bool
 }
 
-func newMergeIterator(readers []*sam.BAMReader, less func(a, b *sam.Record) bool) recordIter {
+func newMergeIterator[R sam.Reader](readers []R, less func(a, b *sam.Record) bool) recordIter {
 	h := &recordHeap{less: less}
 	heap.Init(h)
 	for i, rd := range readers {
@@ -843,7 +843,7 @@ func (e *errIter) Next() (*sam.Record, error) { return nil, e.err }
 type mergeEntry struct {
 	rec    *sam.Record
 	src    int
-	reader *sam.BAMReader
+	reader sam.Reader
 }
 
 type recordHeap struct {
@@ -1093,6 +1093,13 @@ func tagLess(a, b *sam.Record, tag string, refIndex map[string]int) bool {
 // tagCmp returns a negative, zero, or positive value mirroring upstream's
 // bam1_cmp_by_tag three-way result.
 func tagCmp(a, b *sam.Record, tag string, refIndex map[string]int) int {
+	if c := auxTagCmp(a, b, tag); c != 0 {
+		return c
+	}
+	return tagCoordCmp(a, b, refIndex)
+}
+
+func auxTagCmp(a, b *sam.Record, tag string) int {
 	av, aok := a.GetAux(tag)
 	bv, bok := b.GetAux(tag)
 	// Reads not carrying the tag sort first (return -1 means a < b).
@@ -1102,7 +1109,7 @@ func tagCmp(a, b *sam.Record, tag string, refIndex map[string]int) int {
 	case aok && !bok:
 		return 1
 	case !aok && !bok:
-		return tagCoordCmp(a, b, refIndex)
+		return 0
 	}
 
 	atype := normalizeAuxType(av.Type)
@@ -1167,8 +1174,7 @@ func tagCmp(a, b *sam.Record, tag string, refIndex map[string]int) int {
 			return 1
 		}
 	}
-	// Tags are equal — fall back to the coordinate secondary key.
-	return tagCoordCmp(a, b, refIndex)
+	return 0
 }
 
 // normalizeAuxType folds a SAM aux type byte to the canonical letter upstream
