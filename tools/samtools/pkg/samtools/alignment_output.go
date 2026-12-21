@@ -95,6 +95,7 @@ func (o AlignmentOutput) write(h *sam.Header, emit func(sam.Writer) error) error
 // Opening the output separately lets commands with multiple destinations
 // validate and open all of them before emitting a header.
 type alignmentDestination struct {
+	closers           []io.Closer
 	compressedSAM     bool
 	noRef             bool
 	dst               io.Writer
@@ -103,6 +104,25 @@ type alignmentDestination struct {
 }
 
 func (o AlignmentOutput) withDestination(use func(alignmentDestination) error) (err error) {
+	var d alignmentDestination
+	if err := o.openDestination(&d); err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, d.close()) }()
+	return use(d)
+}
+
+func (d *alignmentDestination) close() (err error) {
+	for i := len(d.closers) - 1; i >= 0; i-- {
+		err = errors.Join(err, d.closers[i].Close())
+	}
+	d.closers = nil
+	return err
+}
+
+// openDestination also supports commands such as split that keep several
+// outputs open while dispatching records from a single input stream.
+func (o AlignmentOutput) openDestination(d *alignmentDestination) (err error) {
 	options := strings.Split(o.Format, ",")
 	format := strings.ToLower(options[0])
 	if format == "" {
@@ -163,7 +183,7 @@ func (o AlignmentOutput) withDestination(use func(alignmentDestination) error) (
 		if e != nil {
 			return e
 		}
-		defer func() { err = errors.Join(err, f.Close()) }()
+		d.closers = append(d.closers, f)
 		dst = f
 	}
 	if format == "sam" && compressSAM {
@@ -174,25 +194,35 @@ func (o AlignmentOutput) withDestination(use func(alignmentDestination) error) (
 			z, err = bgzf.NewWriterLevel(dst, level)
 		}
 		if err != nil {
-			return err
+			return errors.Join(err, d.close())
 		}
-		defer func() { err = errors.Join(err, z.Close()) }()
+		d.closers = append(d.closers, z)
 		dst = z
 	}
 	if noRef {
 		o.Reference = ""
 	}
-	return use(alignmentDestination{noRef: noRef, compressedSAM: compressSAM && format == "sam", dst: dst, format: format, level: level, threads: o.Threads, reference: o.Reference})
+	d.noRef, d.compressedSAM, d.dst = noRef, compressSAM && format == "sam", dst
+	d.format, d.level, d.threads, d.reference = format, level, o.Threads, o.Reference
+	return nil
 }
 
 func (d alignmentDestination) write(h *sam.Header, emit func(sam.Writer) error) error {
+	w, err := d.writer(h)
+	if err != nil {
+		return err
+	}
+	return errors.Join(emit(w), w.Close())
+}
+
+func (d alignmentDestination) writer(h *sam.Header) (sam.Writer, error) {
 	var err error
 	var w sam.Writer
 	if d.format == "bam" {
 		// Do not put a typed nil in w: cleanup would call Close on it.
 		bw, openErr := sam.NewBAMWriterOptions(d.dst, sam.BAMWriterOptions{Level: d.level, Uncompressed: d.level == 0, Threads: d.threads})
 		if openErr != nil {
-			return openErr
+			return nil, openErr
 		}
 		w = bw
 		err = w.WriteHeader(h)
@@ -203,7 +233,7 @@ func (d alignmentDestination) write(h *sam.Header, emit func(sam.Writer) error) 
 		if w != nil {
 			w.Close()
 		}
-		return err
+		return nil, err
 	}
-	return errors.Join(emit(w), w.Close())
+	return w, nil
 }
