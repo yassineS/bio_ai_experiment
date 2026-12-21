@@ -81,6 +81,16 @@ contig preserves its slot. The port accepts additional references but
 rejects a shorter dictionary because it could leave invalid record IDs.
 Upstream permits shrinking the dictionary without inspecting the records.
 
+### `samtools fixmate`
+
+Use `samtools fixmate -m names.bam fixed.bam` on name-grouped input.
+Coordinate-sorted headers are rejected. The command synchronises mate
+coordinates and tags, including supplementary alignments. Use `-c` for
+the template CIGAR, `-M` to check or trim modification tags, `-p` to
+disable the FR check and `-r` to omit unmapped and secondary reads.
+Use `-z off` to disable sanitisation. The port also accepts the documented
+`--sanitize` spelling, which upstream 1.25 advertises but rejects.
+
 ### `samtools collate`
 
 Group alignments by read name with `samtools collate -O input.bam`.

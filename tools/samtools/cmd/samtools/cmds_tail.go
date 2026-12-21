@@ -513,105 +513,81 @@ func runAddReplaceRG(args []string) int {
 
 // ----- fixmate ----------------------------------------------------------
 
-const fixmateUsage = `samtools fixmate - fill in mate-read fields.
-
-Usage:
-  samtools fixmate [options] <in.namesorted.bam> [<out.bam>]
+const fixmateUsage = `Usage: samtools fixmate [options] <in.nameSrt.bam> <out.nameSrt.bam>
 
 Options:
-  -m              Add ms (mate score) tag (MQ and MC are added by default).
-  -c              Accepted for compatibility (MC is added by default).
-  -r              Remove unmapped reads (and pairs entirely unmapped).
-  -p, --no-PG     Accepted; v1 never injects @PG.
-      --threads N Accepted; ignored.
-  -h, --help      Show this help.
-  -v, --version   Show version.
+  -r               Remove unmapped and secondary reads
+  -p               Disable the FR proper-pair check
+  -c               Add the template cigar ct tag
+  -m               Add the ms mate score
+  -M               Repair base modification tags
+  -u               Uncompressed BAM output
+  -z, --sanitize FLAGS   Sanitise alignment fields (default all)
+  -O, --output-fmt FORMAT   SAM, BAM or CRAM
+      --input-fmt-option OPT
+      --output-fmt-option OPT
+      --reference FILE
+      --no-PG
+  -@, --threads INT
+      --verbosity INT
 `
 
 func runFixmate(args []string) int {
 	fs := flag.NewFlagSet("samtools fixmate", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	var (
-		addMS    bool
-		addMC    bool
-		rmUnmap  bool
-		noPG     bool
-		threads  int
-		showHelp bool
-		showVer  bool
-	)
-	fs.BoolVar(&addMS, "m", false, "")
-	fs.BoolVar(&addMC, "c", false, "")
-	fs.BoolVar(&rmUnmap, "r", false, "")
-	cliflag.BoolVar(fs, &noPG, "p", "no-PG", false, "")
-	cliflag.IntVar(fs, &threads, "@", "threads", 0, "")
-	fs.BoolVar(&showHelp, "h", false, "")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "v", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-	// Upstream fixmate (bam_mate.c getopt "rpcmMO:@:uz:") exposes a few more
-	// flags. Register them as accepted stubs so legacy command lines and
-	// bundled clusters parse:
-	//   -M        add base-modification (MM/ML) mate handling (accepted no-op)
-	//   -O FMT    output format (accepted; this port emits BAM)
-	//   -u        uncompressed BAM output (accepted no-op)
-	//   -z FLAGS  record-sanitisation flags (accepted no-op)
-	var (
-		fmBaseMods bool
-		fmOutFmt   string
-		fmUncomp   bool
-		fmSanitize string
-	)
-	fs.BoolVar(&fmBaseMods, "M", false, "")
-	cliflag.StringVar(fs, &fmOutFmt, "O", "output-fmt", "", "Output format (accepted)")
-	fs.BoolVar(&fmUncomp, "u", false, "")
-	fs.StringVar(&fmSanitize, "z", "", "")
-
-	if err := cliflag.Parse(fs, args); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprint(os.Stderr, fixmateUsage)
-		return 2
-	}
-	_ = fmBaseMods
-	_ = fmOutFmt
-	_ = fmUncomp
-	_ = fmSanitize
-	if showHelp {
+	fs.Usage = func() { fmt.Fprint(fs.Output(), fixmateUsage) }
+	var o samtools.FixmateOptions
+	showHelp := fs.Bool("help", false, "Show help")
+	fs.BoolVar(showHelp, "h", false, "Show help")
+	showVer := fs.Bool("version", false, "Show version")
+	fs.BoolVar(showVer, "v", false, "Show version")
+	var dest samtools.AlignmentOutput
+	var input samtools.AlignmentInput
+	fs.BoolVar(&o.AddMateScore, "m", false, "")
+	fs.BoolVar(&o.AddMateCigar, "c", false, "")
+	fs.BoolVar(&o.RemoveUnmapped, "r", false, "")
+	fs.BoolVar(&o.DisableFR, "p", false, "")
+	fs.BoolVar(&o.BaseMods, "M", false, "")
+	fs.BoolVar(&o.NoPG, "no-PG", false, "")
+	plain := fs.Bool("u", false, "")
+	cliflag.StringVar(fs, &o.Sanitize, "z", "sanitize", "all", "")
+	cliflag.StringVar(fs, &dest.Format, "O", "output-fmt", "", "")
+	cliflag.IntVar(fs, &dest.Threads, "@", "threads", 0, "")
+	fs.StringVar(&dest.Reference, "reference", "", "")
+	fs.Int("verbosity", 3, "")
+	fs.Func("output-fmt-option", "Output option", func(s string) error { dest.FormatOptions = append(dest.FormatOptions, s); return nil })
+	alignmentInputFlags(fs, &reportFlags{}, &input, &dest)
+	if len(args) == 0 {
 		fmt.Print(fixmateUsage)
 		return 0
 	}
-	if showVer {
+	if err := cliflag.Parse(fs, args); err != nil {
+		return 1
+	}
+	if *showHelp {
+		fmt.Print(fixmateUsage)
+		return 0
+	}
+	if *showVer {
 		fmt.Println(version)
 		return 0
 	}
-	if fs.NArg() == 0 {
-		fmt.Fprint(os.Stderr, fixmateUsage)
-		return 2
-	}
-	in, err := iohelper.OpenReader(fs.Arg(0))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools fixmate: %v\n", err)
+	if fs.NArg() != 2 {
+		fs.Usage()
 		return 1
 	}
-	defer in.Close()
-	outPath := ""
-	if fs.NArg() > 1 {
-		outPath = fs.Arg(1)
+	dest.Path = fs.Arg(1)
+	if dest.Format == "" && !strings.HasSuffix(dest.Path, ".sam") && !strings.HasSuffix(dest.Path, ".sam.gz") && !strings.HasSuffix(dest.Path, ".cram") {
+		dest.Format = "bam"
 	}
-	out, err := openOut(outPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools fixmate: %v\n", err)
-		return 1
+	if *plain {
+		dest.BAMLevel = new(int)
 	}
-	defer out.Close()
-	if err := samtools.Fixmate(in, out, samtools.FixmateOptions{
-		AddMateScore:   addMS,
-		AddMateCigar:   addMC,
-		RemoveUnmapped: rmUnmap,
-		NoPG:           noPG,
-		Threads:        threads,
-	}); err != nil {
-		fmt.Fprintf(os.Stderr, "samtools fixmate: %v\n", err)
+	if !o.NoPG {
+		dest.Command = strings.Join(append([]string{os.Args[0], "fixmate"}, args...), " ")
+		dest.Version = version
+	}
+	if err := samtools.FixmateFile(fs.Arg(0), input, dest, o); err != nil {
+		fmt.Fprintln(os.Stderr, "samtools fixmate:", err)
 		return 1
 	}
 	return 0

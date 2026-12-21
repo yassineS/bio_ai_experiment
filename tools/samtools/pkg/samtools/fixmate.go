@@ -1,146 +1,181 @@
 package samtools
 
 import (
+	"errors"
+	"fmt"
 	"io"
+	"strings"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
 )
 
-// FixmateOptions configures Fixmate. The defaults match `samtools fixmate`'s
-// DEFAULT behaviour: fix RNEXT/PNEXT/TLEN/0x8 flags AND add the MC (mate CIGAR)
-// and MQ (mate MAPQ) aux tags. Upstream (bam_mate.c: sync_mate -> sync_mq_mc)
-// writes MC/MQ unconditionally on every pair, so this port does too. Optional
-// knobs add the `ms` mate-score tag and remove unmapped reads.
+// FixmateOptions selects mate repairs and optional template tags.
 type FixmateOptions struct {
-	// AddMateScore (-m) writes the `ms` aux tag (sum of base qualities of
-	// the mate's bases >= Q15). MQ (mate MAPQ) is written by default (upstream
-	// adds MQ unconditionally in sync_mq_mc, not only under -m).
-	AddMateScore bool
-	// AddMateCigar (-c) is retained for CLI compatibility. Upstream's real -c
-	// adds the CT template-cigar tag; the MC (mate CIGAR) tag it is commonly
-	// associated with is now emitted BY DEFAULT (upstream writes MC in
-	// sync_mq_mc regardless of any flag), so this field no longer gates MC.
-	AddMateCigar bool
-	// RemoveUnmapped (-r) drops records where both this read and its
-	// mate are unmapped (and unpaired entirely-unmapped singletons).
-	RemoveUnmapped bool
-	// NoPG suppresses @PG injection. v1 never injects @PG so this is a
-	// no-op kept for flag-compat.
-	NoPG bool
-	// Threads is accepted for upstream-CLI compatibility; ignored.
-	Threads int
+	AddMateScore, AddMateCigar, RemoveUnmapped bool
+	DisableFR, BaseMods, NoPG                  bool
+	Sanitize                                   string
+	Threads                                    int
 }
 
-// Fixmate walks the input as consecutive pairs (the upstream contract:
-// the input must be name-sorted or name-collated so the two mates of a
-// pair sit adjacent). For each pair we compute and patch:
-//   - RNext: mate's RNAME (or "=" for same chromosome)
-//   - PNext: mate's POS (1-based)
-//   - TLen: signed insert size, leftmost mate negative, rightmost positive
-//   - 0x8 flag (mate unmapped) toggled to match reality
-//   - 0x20 flag (mate reverse) toggled to match reality
-//
-// When AddMateCigar/AddMateScore are set, the corresponding MQ/MC/ms aux
-// tags are added too. Singleton (unpaired-by-flag) records pass through
-// unchanged. The implementation is single-pass and streams.
-func Fixmate(in io.Reader, out io.Writer, opts FixmateOptions) error {
-	br, err := sam.NewReader(in)
+// FixmateFile repairs consecutive name groups with format-aware input and output.
+func FixmateFile(path string, input AlignmentInput, dest AlignmentOutput, o FixmateOptions) error {
+	// Reject invalid options before opening or truncating an output file.
+	if _, err := parseChecksumSanitize(o.Sanitize); err != nil {
+		return err
+	}
+	r, err := input.open(path, dest.Reference, dest.Threads)
 	if err != nil {
 		return err
 	}
-	hdr := br.Header()
-	bw := sam.NewBAMWriter(out)
-	if err := bw.WriteHeader(hdr); err != nil {
+	defer r.Close()
+	h := r.Header()
+	for _, line := range h.Lines {
+		if line.Tag == "HD" {
+			if order, _ := line.Get("SO"); order == "coordinate" {
+				return fmt.Errorf("coordinate sorted input is not supported; collate or sort by name first")
+			}
+		}
+	}
+	if !o.NoPG {
+		dest.addProgram(h)
+	}
+	return dest.write(h, func(w sam.Writer) error { return fixTemplates(r, w, o) })
+}
+
+// Fixmate reads name-grouped SAM or BAM and writes repaired BAM.
+func Fixmate(in io.Reader, out io.Writer, o FixmateOptions) error {
+	r, err := sam.NewReader(in)
+	if err != nil {
 		return err
 	}
-
-	var prev *sam.Record
-	emit := func(r *sam.Record) error {
-		if r == nil {
-			return nil
-		}
-		if opts.RemoveUnmapped && fixmateShouldDrop(r) {
-			return nil
-		}
-		return bw.Write(r)
+	w, err := sam.NewBAMWriterOptions(out, sam.BAMWriterOptions{Threads: o.Threads})
+	if err != nil {
+		return err
 	}
+	if err = w.WriteHeader(r.Header()); err == nil {
+		err = fixTemplates(r, w, o)
+	}
+	return errors.Join(err, w.Close())
+}
 
+func fixTemplates(r sam.Reader, w sam.Writer, o FixmateOptions) error {
+	if o.Sanitize == "" {
+		o.Sanitize = "all"
+	}
+	clean, err := checksumSanitizer(o.Sanitize, r.Header())
+	if err != nil {
+		return err
+	}
+	var group []*sam.Record
 	for {
-		rec, err := br.Read()
+		rec, err := r.Read()
 		if err == io.EOF {
-			break
+			return fixTemplate(group, w, o)
 		}
 		if err != nil {
 			return err
 		}
-		if prev == nil {
-			prev = rec
-			continue
-		}
-		if prev.QName == rec.QName && prev.IsPaired() && rec.IsPaired() {
-			fixPair(prev, rec, opts)
-			if err := emit(prev); err != nil {
+		if len(group) != 0 && group[0].QName != rec.QName {
+			if err := fixTemplate(group, w, o); err != nil {
 				return err
 			}
-			if err := emit(rec); err != nil {
+			clear(group)
+			group = group[:0]
+		}
+		if clean != nil {
+			if err := clean(rec); err != nil {
 				return err
 			}
-			prev = nil
+		}
+		group = append(group, rec)
+	}
+}
+
+// Keep the original order, even if a supplementary alignment occurs
+// before or between its two primaries.
+func fixTemplate(group []*sam.Record, w sam.Writer, o FixmateOptions) error {
+	const extra = sam.FlagSecondary | sam.FlagSupplementary
+	var primary [2]*sam.Record
+	var first *sam.Record
+	paired := false
+	for _, r := range group {
+		if r.Flag&extra != 0 {
 			continue
 		}
-		// prev was a singleton: its mate is not present in the collated
-		// stream, so upstream (bam_mate.c, the "!cur && pre" block) fixes up
-		// the stale mate-related fields before writing it out.
-		fixSingleton(prev)
-		if err := emit(prev); err != nil {
+		primary[(r.Flag>>7)&1] = r
+		if o.BaseMods {
+			fixModTags(nil, r)
+		}
+		if first == nil {
+			first = r
+			continue
+		}
+		paired = true
+		fixPair(first, r, o)
+	}
+	if first != nil && !paired {
+		fixSingleton(first)
+	}
+	for _, r := range group {
+		if r.Flag&extra != 0 {
+			idx := (r.Flag >> 7) & 1
+			if mate := primary[1-idx]; mate != nil && r.IsPaired() && r.Flag&sam.FlagSupplementary != 0 {
+				syncMateFlags(r, mate)
+				r.RNext, r.PNext = mateRName(r.RName, mate.RName), mate.Pos
+				syncMQMC(mate, r)
+			}
+			if o.BaseMods {
+				fixModTags(primary[idx], r)
+			}
+		}
+		if o.RemoveUnmapped && (r.IsUnmapped() || r.Flag&sam.FlagSecondary != 0) {
+			continue
+		}
+		if err := w.Write(r); err != nil {
 			return err
 		}
-		prev = rec
 	}
-	// A trailing singleton (the last record with no following mate) is fixed
-	// up too.
-	fixSingleton(prev)
-	if err := emit(prev); err != nil {
-		return err
-	}
-	return bw.Close()
+	return nil
 }
 
-// fixSingleton fixes up a paired-flagged read whose mate is not present in the
-// name-collated stream (e.g. the mate mapped off the region being processed).
-// It mirrors bam_mate.c's "!cur && pre" handling (the single-primary case):
-//   - if the read itself is unmapped, its FUNMAP bit is already set; upstream's
-//     sanitizer/next_template ensures this, and we mirror it defensively;
-//   - clear the mate-reverse (0x20) and proper-pair (0x2) flags, which cannot
-//     hold without a present mate;
-//   - set RNEXT="*" (mtid=-1), PNEXT=0 (mpos=-1 → 1-based 0) and TLEN=0.
-//
-// A record that is not paired-flagged is left untouched: fixmate only rewrites
-// mate fields for reads that claim to have a mate.
 func fixSingleton(r *sam.Record) {
-	if r == nil || !r.IsPaired() {
+	r.Flag &^= sam.FlagMateReverse | sam.FlagProperPair
+	r.RNext, r.PNext, r.TLen = "*", 0, 0
+}
+
+func templateCigar(a, b *sam.Record) {
+	if a.IsUnmapped() || b.IsUnmapped() || a.RName != b.RName || a.Pos < 1 || b.Pos < 1 {
 		return
 	}
-	if r.IsUnmapped() {
-		r.Flag |= sam.FlagUnmapped
+	if a.Pos > b.Pos {
+		a, b = b, a
 	}
-	r.Flag &^= sam.FlagMateReverse
-	r.Flag &^= sam.FlagProperPair
-	r.RNext = "*"
-	r.PNext = 0
-	r.TLen = 0
-}
-
-// fixmateShouldDrop reports whether a record should be removed under -r.
-// Upstream's policy: drop unmapped reads (we implement the standard
-// "FLAG & 0x4 set" form).
-func fixmateShouldDrop(r *sam.Record) bool {
-	return r.IsUnmapped()
+	segment := func(r *sam.Record) string {
+		part, strand := "2", "F"
+		if r.IsRead1() {
+			part = "1"
+		}
+		if r.Flag&sam.FlagReverse != 0 {
+			strand = "R"
+		}
+		return part + strand + strings.TrimSuffix(r.Cigar.String(), "*")
+	}
+	a.Aux = stripAuxTags(a.Aux, "ct")
+	b.Aux = stripAuxTags(b.Aux, "ct")
+	setAuxString(a, "ct", fmt.Sprintf("%s%dT%s", segment(a), b.Pos-1-bamEndposExcl0(a), segment(b)))
 }
 
 // fixPair patches the two records of a name-pair to make their
 // mate-related fields consistent. Both records' QName already match.
 func fixPair(a, b *sam.Record, opts FixmateOptions) {
+	a.Flag |= sam.FlagPaired
+	b.Flag |= sam.FlagPaired
+	if a.IsUnmapped() && b.IsMapped() {
+		a.RName, a.Pos = b.RName, b.Pos
+	}
+	if b.IsUnmapped() && a.IsMapped() {
+		b.RName, b.Pos = a.RName, a.Pos
+	}
 	// Mate-related flag fixups.
 	syncMateFlags(a, b)
 	syncMateFlags(b, a)
@@ -164,7 +199,30 @@ func fixPair(a, b *sam.Record, opts FixmateOptions) {
 	syncMQMC(a, b)
 	syncMQMC(b, a)
 
+	if opts.AddMateCigar {
+		templateCigar(a, b)
+	}
+	if !opts.DisableFR {
+		left, right := a, b
+		if fivePrime(left) > fivePrime(right) {
+			left, right = right, left
+		}
+		if left.IsUnmapped() || right.IsUnmapped() || left.RName != right.RName || left.Flag&sam.FlagReverse != 0 || right.Flag&sam.FlagReverse == 0 {
+			a.Flag &^= sam.FlagProperPair
+			b.Flag &^= sam.FlagProperPair
+		}
+	}
+	if opts.RemoveUnmapped {
+		if a.IsUnmapped() {
+			b.Flag &^= sam.FlagProperPair | sam.FlagMateReverse
+		}
+		if b.IsUnmapped() {
+			a.Flag &^= sam.FlagProperPair | sam.FlagMateReverse
+		}
+	}
 	if opts.AddMateScore {
+		a.Aux = stripAuxTags(a.Aux, "ms")
+		b.Aux = stripAuxTags(b.Aux, "ms")
 		setAuxInt(a, "ms", int64(mateScore(b)))
 		setAuxInt(b, "ms", int64(mateScore(a)))
 	}
@@ -183,9 +241,11 @@ func syncMQMC(src, dest *sam.Record) {
 	srcMapped := !src.IsUnmapped()
 	destMapped := !dest.IsUnmapped()
 	if srcMapped {
+		dest.Aux = stripAuxTags(dest.Aux, "MQ")
 		setAuxInt(dest, "MQ", int64(src.MapQ))
 	}
 	if srcMapped || destMapped {
+		dest.Aux = stripAuxTags(dest.Aux, "MC")
 		setAuxString(dest, "MC", src.Cigar.String())
 	}
 }
@@ -196,8 +256,6 @@ func syncMQMC(src, dest *sam.Record) {
 func syncMateFlags(dst, src *sam.Record) {
 	if src.IsUnmapped() {
 		dst.Flag |= sam.FlagMateUnmapped
-	} else {
-		dst.Flag &^= sam.FlagMateUnmapped
 	}
 	if src.Flag&sam.FlagReverse != 0 {
 		dst.Flag |= sam.FlagMateReverse
@@ -279,6 +337,9 @@ func bamEndposExcl0(r *sam.Record) int64 {
 // mateScore is the sum of every base quality >= 15 in the read,
 // matching upstream's `bam_aux_get_str("ms")` definition.
 func mateScore(r *sam.Record) int {
+	if len(r.Qual) == 0 {
+		return 255 * r.SeqLength()
+	}
 	score := 0
 	for _, q := range r.Qual {
 		if q >= 15 {

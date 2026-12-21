@@ -121,6 +121,8 @@ func samtoolsCells() []CellSpec {
 		// feed the derived name-collated BAM to both sides.
 		{Tool: t, Name: "samtools_fixmate", Subcommand: "fixmate", Need: NeedNameSortBAM, Post: PostViewSAM,
 			OurArgs: []string{"fixmate", phNameBAM, phOut}, WriteOut: ".bam"},
+		stdout(t, "samtools_fixmate_tags", "fixmate template tags", NeedNameSortBAM, "fixmate", "--no-PG", "-mrcM", "-O", "sam", phNameBAM, "-"),
+		stdout(t, "samtools_fixmate_filter", "fixmate selected alignments", NeedNameSortBAM, "fixmate", "--no-PG", "-p", "-z", "off", "--input-fmt-option", "filter=mapq>=30", "-@2", "-O", "sam", phNameBAM, "-"),
 		// markdup requires input that was name-sorted, fixmate -m'd, then coord
 		// re-sorted; feed the derived markdup-ready BAM to both sides.
 		{Tool: t, Name: "samtools_markdup", Subcommand: "markdup", Need: NeedFixmateBAM, Post: PostViewSAM,
