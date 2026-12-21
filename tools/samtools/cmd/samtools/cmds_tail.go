@@ -683,138 +683,119 @@ func runMerge(args []string) int {
 
 // ----- coverage ---------------------------------------------------------
 
-const coverageUsage = `samtools coverage - per-region coverage summary.
-
-Usage:
-  samtools coverage [options] <in.bam>
-
-Tabular output (default):
-  #rname startpos endpos numreads covbases coverage meandepth baseq mapq
-
-Options:
-  -r, --region SPEC      Restrict to region (repeatable).
-  -l, --min-read-len N   Ignore reads shorter than N bp.
-  -q, --min-mapq N       Skip records with MAPQ below N.
-  -Q, --min-baseq N      Skip bases with quality below N.
-  -f, --include-flags N  Required flag bits.
-  -F, --exclude-flags N  Excluded flag bits (default 0xF04).
-      --min-depth N      Minimum depth to count a position as covered [1].
-  -d, --depth N          Accepted; depth cap (no-op — the Go port does not
-                         clamp depth).
-  -o, --output PATH      Output path (default stdout).
-  -H                     Suppress the column-header line.
-  -m, --histogram        Show the per-reference histogram instead of the table.
-  -D, --plot-depth       Plot summed depth per bin (implies histogram).
-  -A, --ascii            Render the histogram with ASCII (".", ":") glyphs
-                         instead of UTF-8 block characters (implies histogram).
-  -w, --n-bins N         Histogram bin count (implies histogram) [40].
-  -h, --help             Show this help.
-  -v, --version          Show version.
+const coverageUsage = `Usage: samtools coverage [options] <input> [...]
+  -b, --bam-list FILE    Read input paths from FILE
+  -r, --region SPEC      Restrict to an indexed region
+  -l, --min-read-len N   Minimum query length
+  -q, --min-MQ N         Minimum mapping quality
+  -Q, --min-BQ N         Minimum base quality
+  --rf, --incl-flags MASK  Require any of these flags
+  --ff, --excl-flags MASK  Skip any matching flag [UNMAP,SECONDARY,QCFAIL,DUP]
+  -d, --depth N          Per-input pileup limit [1000000], 0 for unlimited
+      --min-depth N      Minimum combined depth [1]
+  -o, --output FILE      Write report to FILE
+  -H, --no-header        Hide column names
+  -m, --histogram        Plot breadth of coverage
+  -D, --plot-depth       Plot depth
+  -A, --ascii            Use ASCII bars
+  -w, --n-bins N         Number of histogram bins
+  --input-fmt-option OPT
+  --reference FILE
+  --verbosity N
+  -h, --help
+  -v, --version
 `
 
 func runCoverage(args []string) int {
 	fs := flag.NewFlagSet("samtools coverage", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	var (
-		regions  multiString
-		minMAPQ  int
-		minBaseQ int
-		incFlags int
-		excFlags int
-		outPath  string
-		noHdr    bool
-		hist     bool
-		showHelp bool
-		showVer  bool
-	)
-	cliflag.Var(fs, &regions, "r", "region", "")
-	cliflag.IntVar(fs, &minMAPQ, "q", "min-mapq", 0, "")
-	cliflag.IntVar(fs, &minBaseQ, "Q", "min-baseq", 0, "")
-	cliflag.IntVar(fs, &incFlags, "f", "include-flags", 0, "")
-	cliflag.IntVar(fs, &excFlags, "F", "exclude-flags", 0, "")
+	fs.Usage = func() { fmt.Fprint(fs.Output(), coverageUsage) }
+	var o samtools.CoverageOptions
+	var input samtools.AlignmentOutput
+	var list, reg, outPath string
+	cliflag.StringVar(fs, &list, "b", "bam-list", "", "")
+	cliflag.StringVar(fs, &reg, "r", "region", "", "")
 	cliflag.StringVar(fs, &outPath, "o", "output", "", "")
-	fs.BoolVar(&noHdr, "H", false, "")
-	fs.BoolVar(&showHelp, "h", false, "")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "v", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-	// Histogram mode (upstream coverage.c getopt "Ao:l:q:Q:hHw:r:b:md:D").
-	// Any of -A / -m / -D / -w turns on histogram output. -A selects the
-	// ASCII glyph ramp; -D plots summed depth; -w sets the bin count.
-	var (
-		covAscii    bool
-		covHistM    bool
-		covHistD    bool
-		covBins     int
-		covMinLen   int
-		covMinDepth int
-	)
-	cliflag.BoolVar(fs, &covAscii, "A", "ascii", false, "")
-	cliflag.BoolVar(fs, &covHistM, "m", "histogram", false, "")
-	cliflag.BoolVar(fs, &covHistD, "D", "plot-depth", false, "")
-	cliflag.IntVar(fs, &covBins, "w", "n-bins", 0, "")
-	cliflag.IntVar(fs, &covMinLen, "l", "min-read-len", 0, "")
-	fs.IntVar(&covMinDepth, "min-depth", 0, "")
-	// Upstream extras the Go port accepts but does not act on:
-	//   -b FILE   file of input BAM paths (the Go port takes one input)
-	//   -d N      maximum coverage depth (the Go delta-map path does not clamp)
-	var (
-		covFileList string
-		covMaxDepth int
-	)
-	fs.StringVar(&covFileList, "b", "", "")
-	cliflag.IntVar(fs, &covMaxDepth, "d", "depth", 0, "")
-
+	cliflag.IntVar(fs, &o.MinReadLen, "l", "min-read-len", 0, "")
+	cliflag.IntVar(fs, &o.MaxDepth, "d", "depth", 1000000, "")
+	fs.IntVar(&o.MinDepth, "min-depth", 1, "")
+	for _, name := range []string{"q", "min-MQ", "min-mq", "min-mapq"} {
+		fs.IntVar(&o.MinMAPQ, name, 0, "")
+	}
+	for _, name := range []string{"Q", "min-BQ", "min-bq", "min-baseq"} {
+		fs.IntVar(&o.MinBaseQ, name, 0, "")
+	}
+	for _, name := range []string{"rf", "incl-flags", "include-flags", "f", "ff", "excl-flags", "exclude-flags", "F"} {
+		fs.Func(name, "", func(s string) error {
+			mask, ok := samtools.ParseFlagWord(s)
+			if !ok {
+				return fmt.Errorf("bad flag mask %q", s)
+			}
+			switch name {
+			case "rf", "incl-flags", "include-flags", "f":
+				o.IncludeFlags = uint16(mask)
+			default:
+				o.ExcludeFlags = uint16(mask)
+				o.ExcludeSet = true
+			}
+			return nil
+		})
+	}
+	cliflag.BoolVar(fs, &o.HeaderOff, "H", "no-header", false, "")
+	cliflag.BoolVar(fs, &o.Histogram, "m", "histogram", false, "")
+	cliflag.BoolVar(fs, &o.PlotDepth, "D", "plot-depth", false, "")
+	cliflag.BoolVar(fs, &o.ASCII, "A", "ascii", false, "")
+	cliflag.IntVar(fs, &o.NBins, "w", "n-bins", 40, "")
+	fs.StringVar(&input.Reference, "reference", "", "")
+	fs.Int("verbosity", 3, "")
+	alignmentInputFlags(fs, &reportFlags{}, &o.Input, &input)
+	help := fs.Bool("help", false, "")
+	fs.BoolVar(help, "h", false, "")
+	ver := fs.Bool("version", false, "")
+	fs.BoolVar(ver, "v", false, "")
 	if err := cliflag.Parse(fs, args); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprint(os.Stderr, coverageUsage)
-		return 2
+		return 1
 	}
-	_ = covFileList
-	_ = covMaxDepth
-	// -A / -m / -D / -w each enable histogram mode upstream.
-	if covAscii || covHistM || covHistD || covBins > 0 {
-		hist = true
-	}
-	if showHelp {
-		fmt.Print(coverageUsage)
-		return 0
-	}
-	if showVer {
+	if *ver {
 		fmt.Println(version)
 		return 0
 	}
-	if fs.NArg() == 0 {
-		fmt.Fprint(os.Stderr, coverageUsage)
-		return 2
+	if *help || fs.NArg() == 0 && list == "" {
+		fmt.Print(coverageUsage)
+		return 0
 	}
-	in, err := iohelper.OpenReader(fs.Arg(0))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools coverage: %v\n", err)
-		return 1
+	o.Reference, o.Threads = input.Reference, input.Threads
+	if reg != "" {
+		o.Regions = []string{reg}
 	}
-	defer in.Close()
+	o.Histogram = o.Histogram || o.PlotDepth || o.ASCII
+	width := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "w" || f.Name == "n-bins" {
+			width = true
+			o.Histogram = true
+		}
+	})
+	if outPath != "" && !width {
+		o.NBins = 50
+	}
+	paths := fs.Args()
+	if list != "" {
+		p, err := samtools.LoadFOFN(list)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		paths = p
+	}
 	out, err := openOut(outPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools coverage: %v\n", err)
-		return 1
+	if err == nil {
+		err = samtools.CoverageFiles(paths, out, o)
+		if e := out.Close(); err == nil {
+			err = e
+		}
 	}
-	defer out.Close()
-	if err := samtools.Coverage(in, out, samtools.CoverageOptions{
-		Regions:      []string(regions),
-		MinMAPQ:      uint8(minMAPQ),
-		MinBaseQ:     uint8(minBaseQ),
-		IncludeFlags: uint16(incFlags),
-		ExcludeFlags: uint16(excFlags),
-		MinReadLen:   covMinLen,
-		MinDepth:     covMinDepth,
-		Histogram:    hist,
-		PlotDepth:    covHistD,
-		ASCII:        covAscii,
-		NBins:        covBins,
-		HeaderOff:    noHdr,
-	}); err != nil {
-		fmt.Fprintf(os.Stderr, "samtools coverage: %v\n", err)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "samtools coverage:", err)
 		return 1
 	}
 	return 0

@@ -91,6 +91,23 @@ for exact overlaps. Add `-f` to copy complete overlapping containers.
 Parts (`-p N/M`) are one-based and split on container boundaries, including
 when no region is provided (see [upstream bugs](../../docs/UPSTREAM_BUGS.md)).
 
+### `samtools coverage`
+
+Combine coordinate-sorted alignments from positional inputs or `-b FILE`.
+The pileup limit (`-d`) applies separately to each input. The minimum
+depth (`--min-depth`) applies after combining them. Use `--rf` to require
+any listed flag and `--ff 0` to clear the default exclusions.
+
+```sh
+samtools coverage --reference chr20.fa -Q 1 -r chr20:70000-80000 a.bam b.cram
+samtools coverage -D -A -w 60 --min-depth 2 -b inputs.list
+```
+
+Regional queries need indexes. As in upstream 1.25, CRAM input skips
+quality decoding at `-Q 0` and reports missing quality as 255. Use `-Q 1`
+to include stored qualities above zero. Depth plots show the depth before
+the minimum-depth threshold, while summary totals honour that threshold.
+
 ### `samtools merge`
 
 Merge already-sorted SAM, BAM or CRAM files. Use coordinate order by default,

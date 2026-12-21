@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"sort"
 	"strconv"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/region"
@@ -15,17 +14,22 @@ import (
 // CoverageOptions configures Coverage. Defaults match `samtools coverage`'s
 // tabular mode: one row per reference (or per region when Regions is set).
 type CoverageOptions struct {
+	Input      AlignmentInput
+	Reference  string
+	Threads    int
+	MaxDepth   int
+	ExcludeSet bool
 	// Regions restricts output to the given chr[:start-end] specs. When
 	// empty, every @SQ entry is reported.
 	Regions []string
 	// MinMAPQ skips records with MAPQ < MinMAPQ.
-	MinMAPQ uint8
+	MinMAPQ int
 	// MinBaseQ skips bases with quality < MinBaseQ from depth/baseq stats.
-	MinBaseQ uint8
-	// IncludeFlags requires every flag bit in the mask.
+	MinBaseQ int
+	// IncludeFlags requires any flag bit in the mask.
 	IncludeFlags uint16
 	// ExcludeFlags drops records with any of these flag bits. Defaults to
-	// FlagUnmapped|FlagSecondary|FlagSupplementary|FlagDuplicate when zero.
+	// FlagUnmapped|FlagSecondary|FlagQCFail|FlagDuplicate unless explicitly set.
 	ExcludeFlags uint16
 	// MinReadLen mirrors upstream's `-l`: records whose query length is
 	// shorter than MinReadLen are skipped (and do not count toward
@@ -68,106 +72,78 @@ type CoverageRow struct {
 	MeanMapQ  float64
 }
 
-// coverageRefState is the per-reference accumulator used during the
-// streaming pass.
+// coverageRefState holds only summary counts, histogram bins and the query window.
 type coverageRefState struct {
-	length int32
-	// nReads counts every record with this tid (before MAPQ/length/flag
-	// filters), mirroring upstream's stats_aux_t.n_reads.
-	nReads uint64
-	// nSelectedReads counts records that passed every filter, mirroring
-	// upstream's stats_aux_t.n_selected_reads.
-	nSelectedReads uint64
-	// posDelta maps 0-based reference position -> delta of in-flight depth.
-	posDelta map[int]int
-	// baseQSumAtPos / baseQCntAtPos accumulate, per 0-based reference
-	// position, the sum and count of qualifying base qualities. Upstream only
-	// folds these into the mean baseQ at positions counted as covered (depth
-	// >= mindepth), so they are kept per-position and summed in
-	// computeCoverageStats. They are only allocated when perPosBaseQ is set
-	// (mindepth > 1 or a region restriction) — otherwise the whole-contig,
-	// mindepth<=1 case uses the global sums below, since every base then sits at
-	// a covered position. Keeping per-position maps only when required avoids an
-	// O(reference length) blow-up (a whole-chromosome OOM on deep BAMs).
-	baseQSumAtPos map[int]uint64
-	baseQCntAtPos map[int]uint64
-	// baseQSumGlobal / baseQCntGlobal accumulate the same quantities over ALL
-	// qualifying bases; used directly when perPosBaseQ is false.
-	baseQSumGlobal uint64
-	baseQCntGlobal uint64
-	// perPosBaseQ records whether the per-position baseQ maps are populated.
-	perPosBaseQ bool
-	mapQSum     uint64
-	// regionRestricted, regBeg and regEnd mirror upstream's BAI-iterator
-	// behaviour under `-r`: only reads OVERLAPPING the requested window
-	// [regBeg, regEnd) (0-based, half-open) are returned by sam_itr_next, so
-	// only they count toward n_reads / n_selected_reads / summed_mapQ. When
-	// regionRestricted is false (whole-reference tabular/histogram output) every
-	// record with this tid is counted, matching upstream's plain sam_read1 loop.
-	regionRestricted bool
-	regBeg, regEnd   int
-	// streamed reports that the covered-base / summed-coverage aggregates were
-	// produced by the streaming interval sweep (the common tabular path) rather
-	// than by resolving posDelta. When set, posDelta is never populated and
-	// streamCovBases / streamSummedCov below carry the totals.
-	streamed        bool
-	streamCovBases  uint64
-	streamSummedCov uint64
+	length                                       int32
+	nReads, nSelectedReads, mapQSum              uint64
+	regionRestricted, visited                    bool
+	regBeg, regEnd                               int
+	covBases, summedCoverage, baseQSum, baseQCnt uint64
+	hist                                         []uint32
+	binWidth                                     int
 }
 
-// defaultCoverageNBins is the histogram column count used when no terminal
-// width is available (the Go port writes to a pipe/file, so upstream's
-// terminal-width probe yields its 40-column fallback). Upstream: coverage.c
-// `opt_n_bins = 40`.
 const defaultCoverageNBins = 40
 
-// Coverage walks records from in (a single BAM/SAM stream — multi-file
-// support layered by the CLI) and emits either the tabular summary (one row
-// per @SQ entry / region) or, when opts.Histogram is set, the per-reference
-// ASCII/UTF histogram.
+// Coverage summarises one SAM or BAM stream.
 func Coverage(in io.Reader, w io.Writer, opts CoverageOptions) error {
 	r, err := sam.NewReader(in)
 	if err != nil {
 		return err
 	}
-	hdr := r.Header()
+	return coverageReaders([]sam.Reader{r}, w, opts)
+}
 
+// CoverageFiles combines coordinate-sorted alignment inputs before applying
+// the minimum depth threshold. The maximum pileup depth applies per input.
+func CoverageFiles(paths []string, w io.Writer, opts CoverageOptions) error {
+	if len(paths) == 0 {
+		return fmt.Errorf("no input files")
+	}
+	readers := make([]sam.Reader, len(paths))
+	// coverage.c requests FLAG, RNAME, POS, MAPQ, CIGAR and SEQ. QUAL is
+	// only requested with a base quality filter; missing scores read as 255.
+	mask := 0x23e
+	if opts.MinBaseQ != 0 {
+		mask |= 0x400
+	}
+	opts.Input.RequiredFields = &mask
+	opts.Input.DisableMDNM = true
+	for i, path := range paths {
+		if len(opts.Regions) > 0 {
+			r, c, err := opts.Input.openIndexed(path, opts.Reference, "", opts.Regions)
+			if err != nil {
+				return err
+			}
+			defer c.Close()
+			readers[i] = r
+		} else {
+			r, err := opts.Input.open(path, opts.Reference, opts.Threads)
+			if err != nil {
+				return err
+			}
+			defer r.Close()
+			readers[i] = r
+		}
+	}
+	return coverageReaders(readers, w, opts)
+}
+
+func coverageReaders(readers []sam.Reader, w io.Writer, opts CoverageOptions) error {
+	hdr := readers[0].Header()
 	excl := opts.ExcludeFlags
-	if excl == 0 {
-		excl = sam.FlagUnmapped | sam.FlagSecondary | sam.FlagSupplementary | sam.FlagDuplicate
+	if excl == 0 && !opts.ExcludeSet {
+		excl = sam.FlagUnmapped | sam.FlagSecondary | sam.FlagQCFail | sam.FlagDuplicate
 	}
-	minDepth := opts.MinDepth
-	if minDepth <= 0 {
-		minDepth = 1
+	minDepth := max(opts.MinDepth, 1)
+	if opts.NBins <= 0 {
+		opts.NBins = defaultCoverageNBins
 	}
-
-	// Per-position baseQ bookkeeping is only needed when a base can sit at an
-	// UNcovered position (mindepth > 1) or the output is region-restricted; the
-	// common whole-contig, mindepth<=1 case uses the global sums instead.
-	perPosBaseQ := minDepth > 1 || len(opts.Regions) > 0
-	// The common tabular path (no histogram, mindepth<=1, whole references)
-	// streams a sorted interval sweep instead of materialising a per-position
-	// delta map for the entire contig — the whole-contig posDelta map was the
-	// last O(reference length) structure and dominated resident memory on deep,
-	// coordinate-sorted BAMs. The other output modes keep the delta map because
-	// they need per-position depth (histogram) or per-position baseQ (mindepth>1
-	// / region restriction) that the streaming totals do not retain.
-	streaming := !opts.Histogram && minDepth <= 1 && len(opts.Regions) == 0
 	states := make([]*coverageRefState, len(hdr.Refs))
+	refs := map[string]int{}
 	for i, ref := range hdr.Refs {
-		st := &coverageRefState{
-			length:      ref.Length,
-			perPosBaseQ: perPosBaseQ,
-			streamed:    streaming,
-		}
-		if !streaming {
-			st.posDelta = map[int]int{}
-		}
-		if perPosBaseQ {
-			st.baseQSumAtPos = map[int]uint64{}
-			st.baseQCntAtPos = map[int]uint64{}
-		}
-		states[i] = st
+		refs[ref.Name] = i
+		states[i] = &coverageRefState{length: ref.Length, regEnd: int(ref.Length)}
 	}
 
 	// Resolve regions list — when empty, every @SQ counts as the full
@@ -215,168 +191,75 @@ func Coverage(in io.Reader, w io.Writer, opts CoverageOptions) error {
 		}
 	}
 
-	// Streaming interval sweep state (common path only). sw is the sweep for
-	// the currently active reference; activeIdx is its tid, and finalised marks
-	// references whose sweep has already been drained so a coordinate-sort
-	// violation (a reference re-appearing after we moved past it, or a record
-	// preceding the sweep cursor) is caught rather than silently miscounted.
-	var sw *coverageSweep
-	activeIdx := -1
-	var finalised []bool
-	if streaming {
-		finalised = make([]bool, len(states))
+	for _, s := range specs {
+		st := states[s.idx]
+		if st.regEnd < st.regBeg {
+			return fmt.Errorf("invalid region for %s", s.name)
+		}
+		if opts.Histogram {
+			n := max(1, min(opts.NBins, st.regEnd-st.regBeg))
+			st.hist = make([]uint32, n)
+			st.binWidth = max(1, (st.regEnd-st.regBeg)/n)
+		}
 	}
-
+	it := newMergeIterator(readers, func(a, b *sam.Record) bool { return coordLess(a, b, refs) })
+	mi, ok := it.(*mergeIterator)
+	if !ok {
+		_, e := it.Next()
+		return e
+	}
+	caps := make([]coverageLimit, len(readers))
+	active, last := -1, -1
+	var pile coveragePile
 	for {
-		rec, err := r.Read()
-		if err == io.EOF {
+		rec, src, e := mi.nextWithSrc()
+		if e == io.EOF {
 			break
 		}
-		if err != nil {
-			return err
+		if e != nil {
+			return e
 		}
-		idx := -1
-		if rec.RName != "" && rec.RName != "*" {
-			idx = hdr.RefIndex(rec.RName)
-		}
-		if idx < 0 {
+		idx, valid := refs[rec.RName]
+		if !valid {
 			continue
 		}
 		st := states[idx]
-		// Under `-r`, upstream's BAI iterator only yields reads overlapping the
-		// requested window, so reads falling entirely outside it are counted
-		// toward NOTHING (neither n_reads nor n_selected_reads nor the depth
-		// stats). Depth/baseQ are additionally clipped to the window at summary
-		// time, so gating them here is not strictly required, but the read
-		// counters (n_reads / n_selected_reads / summed_mapQ) are NOT window-
-		// clipped later and must be restricted here to match upstream.
-		if st.regionRestricted {
-			recStart := int(rec.Pos) - 1
-			recEnd := recStart + cigarRefLen(rec.Cigar)
-			if recStart >= st.regEnd || recEnd <= st.regBeg {
-				continue // no overlap with the region window
-			}
+		if len(opts.Regions) > 0 && !st.regionRestricted {
+			continue
 		}
-		// n_reads counts every record with a valid tid, before any filter
-		// (upstream read_bam increments n_reads first).
+		start, end := int(rec.Pos)-1, int(rec.EndPosition())
+		if st.regionRestricted && (start >= st.regEnd || end <= st.regBeg) {
+			continue
+		}
 		st.nReads++
-		if rec.Flag&excl != 0 {
-			continue
-		}
-		if opts.IncludeFlags != 0 && rec.Flag&opts.IncludeFlags != opts.IncludeFlags {
-			continue
-		}
-		if rec.MapQ < opts.MinMAPQ {
-			continue
-		}
-		if opts.MinReadLen > 0 && cigarQueryLen(rec.Cigar) < opts.MinReadLen {
+		if rec.Flag&excl != 0 || opts.IncludeFlags != 0 && rec.Flag&opts.IncludeFlags == 0 || int(rec.MapQ) < opts.MinMAPQ || opts.MinReadLen > 0 && cigarQueryLen(rec.Cigar) < opts.MinReadLen {
 			continue
 		}
 		st.nSelectedReads++
 		st.mapQSum += uint64(rec.MapQ)
-
-		if streaming {
-			recStart := int(rec.Pos) - 1
-			if idx != activeIdx {
-				if sw != nil {
-					sw.advanceTo(math.MaxInt)
-					states[activeIdx].streamCovBases = sw.covBases
-					states[activeIdx].streamSummedCov = sw.summedCov
-					finalised[activeIdx] = true
-				}
-				if finalised[idx] {
-					return fmt.Errorf("samtools coverage: input is not coordinate-sorted (reference %q re-appears); sort the input first", rec.RName)
-				}
-				sw = newCoverageSweep(0, int(st.length), minDepth)
-				activeIdx = idx
-			}
-			if recStart < sw.cursor {
-				return fmt.Errorf("samtools coverage: input is not coordinate-sorted (record at %s:%d precedes cursor); sort the input first", rec.RName, recStart+1)
-			}
-			// Finalise every segment strictly before this record's leftmost
-			// reference position: coordinate order guarantees no later record
-			// (or run) contributes there.
-			sw.advanceTo(recStart)
+		if rec.IsUnmapped() || start < 0 || rec.Cigar.ReferenceLength() == 0 {
+			continue
 		}
-
-		// Walk CIGAR, accumulating per-base depth and baseQ stats. Bases
-		// below MinBaseQ contribute neither to depth nor baseq sums
-		// (matches upstream).
-		refPos := int(rec.Pos) - 1
-		queryPos := 0
-		for _, op := range rec.Cigar {
-			length := int(op.Length())
-			switch op.Op() {
-			case sam.CigarMatch, sam.CigarEqual, sam.CigarMismatch:
-				if opts.MinBaseQ == 0 {
-					// No base-quality filter: every base of the run counts toward
-					// depth, so record the depth delta ONCE for the whole run
-					// instead of a posDelta entry per reference position (the
-					// telescoping intermediate entries are net-zero — same sweep,
-					// O(1) instead of O(length)).
-					if streaming {
-						sw.pushInterval(refPos, refPos+length)
-					} else {
-						st.posDelta[refPos]++
-						st.posDelta[refPos+length]--
-					}
-					for i := 0; i < length; i++ {
-						var q uint8 = 0xff
-						if queryPos+i < len(rec.Qual) {
-							q = rec.Qual[queryPos+i]
-						}
-						if q != 0xff {
-							st.baseQSumGlobal += uint64(q)
-							st.baseQCntGlobal++
-							if st.perPosBaseQ {
-								st.baseQSumAtPos[refPos+i] += uint64(q)
-								st.baseQCntAtPos[refPos+i]++
-							}
-						}
-					}
-				} else {
-					for i := 0; i < length; i++ {
-						var q uint8 = 0xff
-						if queryPos+i < len(rec.Qual) {
-							q = rec.Qual[queryPos+i]
-						}
-						if q < opts.MinBaseQ {
-							continue
-						}
-						pos := refPos + i
-						if q != 0xff {
-							st.baseQSumGlobal += uint64(q)
-							st.baseQCntGlobal++
-							if st.perPosBaseQ {
-								st.baseQSumAtPos[pos] += uint64(q)
-								st.baseQCntAtPos[pos]++
-							}
-						}
-						if streaming {
-							sw.pushInterval(pos, pos+1)
-						} else {
-							st.posDelta[pos]++
-							st.posDelta[pos+1]--
-						}
-					}
-				}
-				refPos += length
-				queryPos += length
-			case sam.CigarInsertion, sam.CigarSoftClip:
-				queryPos += length
-			case sam.CigarDeletion, sam.CigarSkipped:
-				refPos += length
-			case sam.CigarHardClip, sam.CigarPadding:
-				// no movement on query or ref
-			}
+		if idx < active || idx == active && start < last {
+			return fmt.Errorf("input is not coordinate-sorted at %s:%d", rec.RName, rec.Pos)
 		}
+		if idx != active {
+			if active >= 0 {
+				pile.flush(states[active], math.MaxInt, minDepth, opts.PlotDepth)
+			}
+			active = idx
+			st.visited = true
+			clear(caps)
+		}
+		last = start
+		if opts.MaxDepth > 0 && !caps[src].admit(start, end, opts.MaxDepth) {
+			continue
+		}
+		pile.flush(st, start, minDepth, opts.PlotDepth)
+		pile.add(rec, st, opts.MinBaseQ)
 	}
-
-	// Drain the last active reference's sweep into its totals.
-	if streaming && sw != nil {
-		sw.advanceTo(math.MaxInt)
-		states[activeIdx].streamCovBases = sw.covBases
-		states[activeIdx].streamSummedCov = sw.summedCov
+	if active >= 0 {
+		pile.flush(states[active], math.MaxInt, minDepth, opts.PlotDepth)
 	}
 
 	if opts.Histogram {
@@ -389,14 +272,14 @@ func Coverage(in io.Reader, w io.Writer, opts CoverageOptions) error {
 		regionRestricted := len(opts.Regions) > 0
 		first := true
 		for _, s := range specs {
-			if !regionRestricted && states[s.idx].nSelectedReads == 0 {
+			if !regionRestricted && !states[s.idx].visited {
 				continue
 			}
 			if !first {
 				fmt.Fprint(w, "\n")
 			}
 			first = false
-			printCoverageHist(w, s.name, s.startPos, s.endPos, states[s.idx], opts, minDepth)
+			printCoverageHist(w, s.name, s.startPos, s.endPos, states[s.idx], opts)
 		}
 		return nil
 	}
@@ -411,7 +294,7 @@ func Coverage(in io.Reader, w io.Writer, opts CoverageOptions) error {
 	// on each tid transition, coverage.c:597/676) — and only then walks the
 	// remaining, never-covered references in header order (the trailing
 	// `if (!opt_reg)` loop, coverage.c:681-688). A reference is "covered" iff at
-	// least one selected read reached the pileup (nSelectedReads > 0), the same
+	// least one selected read reached a pileup column, the same
 	// criterion the histogram path uses. Region-restricted output (`-r`) keeps
 	// the requested order: upstream never runs its reorder loop under opt_reg,
 	// so specs are emitted as given. Only the O(#references) summary rows are
@@ -420,12 +303,12 @@ func Coverage(in io.Reader, w io.Writer, opts CoverageOptions) error {
 	order := make([]int, 0, len(specs))
 	if len(opts.Regions) == 0 {
 		for i, s := range specs {
-			if states[s.idx].nSelectedReads > 0 {
+			if states[s.idx].visited {
 				order = append(order, i)
 			}
 		}
 		for i, s := range specs {
-			if states[s.idx].nSelectedReads == 0 {
+			if !states[s.idx].visited {
 				order = append(order, i)
 			}
 		}
@@ -436,7 +319,7 @@ func Coverage(in io.Reader, w io.Writer, opts CoverageOptions) error {
 	}
 	for _, oi := range order {
 		s := specs[oi]
-		row := summariseCoverage(s.name, s.startPos, s.endPos, states[s.idx], minDepth)
+		row := summariseCoverage(s.name, s.startPos, s.endPos, states[s.idx])
 		// Match upstream coverage.c print_tabular_line exactly: %g for the
 		// coverage percentage and mean depth, %.3g for mean baseQ / mapQ.
 		fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\n",
@@ -447,100 +330,124 @@ func Coverage(in io.Reader, w io.Writer, opts CoverageOptions) error {
 	return nil
 }
 
-// coverageSweep computes the covered-base and summed-coverage aggregates for a
-// single reference by sweeping half-open depth intervals in coordinate order,
-// without ever materialising a per-position map. It reproduces exactly the
-// segment arithmetic of computeCoverageStats (same [lo,hi) clip and depth >=
-// minDepth gate), fed incrementally: pushInterval adds a read's covered run(s),
-// and advanceTo resolves every segment strictly before a frontier once the
-// coordinate-sorted stream guarantees nothing earlier remains.
-type coverageSweep struct {
-	lo, hi    int // half-open clip window [lo, hi) (0-based)
-	minDepth  int
-	cursor    int // next reference position not yet accounted
-	curDepth  int
-	starts    covStartHeap // pending intervals whose start >= cursor
-	ends      covEndHeap   // end positions of currently-open intervals
-	covBases  uint64
-	summedCov uint64
+// HTSlib admits the first read at a new start before advancing the pileup.
+// Additional reads at that same start compete for the remaining slots.
+type coverageLimit struct {
+	last int
+	ends covEndHeap
 }
 
-// newCoverageSweep returns a sweep clipped to the half-open window [lo, hi).
-func newCoverageSweep(lo, hi, minDepth int) *coverageSweep {
-	return &coverageSweep{lo: lo, hi: hi, minDepth: minDepth, cursor: lo}
-}
-
-// pushInterval queues the half-open covered interval [start, end). The caller
-// guarantees start >= cursor (coordinate order), so the interval waits in the
-// start heap until the sweep reaches it.
-func (s *coverageSweep) pushInterval(start, end int) {
-	if end <= start {
-		return
+func (c *coverageLimit) admit(start, end, limit int) bool {
+	for len(c.ends) > 0 && c.ends[0] < start {
+		heap.Pop(&c.ends)
 	}
-	heap.Push(&s.starts, covInterval{start: start, end: end})
+	if start == c.last && len(c.ends) >= limit {
+		return false
+	}
+	c.last = start
+	heap.Push(&c.ends, end)
+	return true
 }
 
-// advanceTo resolves all segments and events strictly before frontier, folding
-// each covered segment (depth >= minDepth) into covBases / summedCov with the
-// same [lo,hi) clipping computeCoverageStats applies. Passing math.MaxInt drains
-// every remaining interval.
-func (s *coverageSweep) advanceTo(frontier int) {
-	for {
-		next := frontier
-		if s.starts.Len() > 0 && s.starts[0].start < next {
-			next = s.starts[0].start
-		}
-		if s.ends.Len() > 0 && s.ends[0] < next {
-			next = s.ends[0]
-		}
-		if s.curDepth >= s.minDepth {
-			from, to := s.cursor, next
-			if from < s.lo {
-				from = s.lo
+// Store only blocks still reachable by an overlapping alignment. A skipped
+// intron costs no space, even for a chromosome-wide depth histogram.
+const coverageBlockSize = 1024
+
+type coverageColumn struct{ depth, count, sum uint64 }
+type coverageBlock [coverageBlockSize]coverageColumn
+type coveragePile struct {
+	blocks map[int]*coverageBlock
+	starts covEndHeap
+	spare  *coverageBlock
+}
+
+func (p *coveragePile) block(start int) *coverageBlock {
+	if b := p.blocks[start]; b != nil {
+		return b
+	}
+	if p.blocks == nil {
+		p.blocks = make(map[int]*coverageBlock)
+	}
+	b := p.spare
+	if b == nil {
+		b = new(coverageBlock)
+	} else {
+		clear(b[:])
+		p.spare = nil
+	}
+	p.blocks[start] = b
+	heap.Push(&p.starts, start)
+	return b
+}
+
+func (p *coveragePile) add(r *sam.Record, st *coverageRefState, minQ int) {
+	pos, q := int(r.Pos)-1, 0
+	seqLen := max(len(r.Seq), r.SeqLen)
+	for _, op := range r.Cigar {
+		n := int(op.Length())
+		switch op.Op() {
+		case sam.CigarMatch, sam.CigarEqual, sam.CigarMismatch:
+			stop := min(st.regEnd, pos+n)
+			for i := max(pos, st.regBeg); i < stop; {
+				start := i / coverageBlockSize * coverageBlockSize
+				block := p.block(start)
+				until := min(start+coverageBlockSize, stop)
+				for ; i < until; i++ {
+					col := &block[i-start]
+					j := q + i - pos
+					if j < seqLen {
+						quality := 255
+						if j < len(r.Qual) {
+							quality = int(r.Qual[j])
+						}
+						if quality < minQ {
+							continue
+						}
+						col.sum += uint64(quality)
+						col.count++
+					}
+					col.depth++
+				}
 			}
-			if to > s.hi {
-				to = s.hi
-			}
-			if to > from {
-				n := uint64(to - from)
-				s.covBases += n
-				s.summedCov += uint64(s.curDepth) * n
-			}
-		}
-		s.cursor = next
-		if next == frontier {
-			return
-		}
-		// Apply every event coincident with `next`. Start/end ordering at a
-		// shared position does not affect any segment or the final depth.
-		for s.starts.Len() > 0 && s.starts[0].start == next {
-			iv := heap.Pop(&s.starts).(covInterval)
-			heap.Push(&s.ends, iv.end)
-			s.curDepth++
-		}
-		for s.ends.Len() > 0 && s.ends[0] == next {
-			heap.Pop(&s.ends)
-			s.curDepth--
+			pos += n
+			q += n
+		case sam.CigarInsertion, sam.CigarSoftClip:
+			q += n
+		case sam.CigarDeletion, sam.CigarSkipped:
+			pos += n
 		}
 	}
 }
 
-// covInterval is a half-open covered interval awaiting the sweep cursor.
-type covInterval struct{ start, end int }
-
-// covStartHeap is a min-heap of pending intervals ordered by start position.
-type covStartHeap []covInterval
-
-func (h covStartHeap) Len() int           { return len(h) }
-func (h covStartHeap) Less(i, j int) bool { return h[i].start < h[j].start }
-func (h covStartHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *covStartHeap) Push(x any)        { *h = append(*h, x.(covInterval)) }
-func (h *covStartHeap) Pop() any {
-	old := *h
-	n := len(old)
-	v := old[n-1]
-	*h = old[:n-1]
-	return v
+func (p *coveragePile) flush(st *coverageRefState, before, minDepth int, plot bool) {
+	for len(p.starts) > 0 && p.starts[0]+coverageBlockSize <= before {
+		start := heap.Pop(&p.starts).(int)
+		b := p.blocks[start]
+		delete(p.blocks, start)
+		for i, col := range b {
+			if col.depth == 0 {
+				continue
+			}
+			covered := col.depth >= uint64(minDepth)
+			if covered {
+				st.covBases++
+				st.summedCoverage += col.depth
+				st.baseQSum += col.sum
+				st.baseQCnt += col.count
+			}
+			if len(st.hist) > 0 {
+				bin := (start + i - st.regBeg) / st.binWidth
+				if bin < len(st.hist) {
+					if plot {
+						st.hist[bin] += uint32(col.depth)
+					} else if covered {
+						st.hist[bin]++
+					}
+				}
+			}
+		}
+		p.spare = b
+	}
 }
 
 // covEndHeap is a min-heap of open-interval end positions.
@@ -571,133 +478,8 @@ func cigarQueryLen(cig []sam.CigarOp) int {
 	return n
 }
 
-// cigarRefLen returns the number of reference bases spanned by cig
-// (M/D/N/=/X), matching htslib's bam_cigar2rlen. It gives the read's reference
-// end offset used to test overlap with a `-r` region window.
-func cigarRefLen(cig []sam.CigarOp) int {
-	n := 0
-	for _, op := range cig {
-		switch op.Op() {
-		case sam.CigarMatch, sam.CigarDeletion, sam.CigarSkipped, sam.CigarEqual, sam.CigarMismatch:
-			n += int(op.Length())
-		}
-	}
-	return n
-}
-
-// coverageStats holds the aggregate per-region statistics shared by the
-// tabular and histogram renderers. covDepth maps each covered 0-based
-// position within [start-1, end) to its (filtered) depth. baseQSum / baseQCnt
-// accumulate the per-base quality sums at covered positions only, matching
-// upstream which folds baseQ into the mean only where depth >= mindepth.
-type coverageStats struct {
-	covBases       uint64
-	summedCoverage uint64
-	baseQSum       uint64
-	baseQCnt       uint64
-	covDepth       map[int]int
-}
-
-// walkDepths resolves the running delta map into a per-position depth map for
-// the half-open 0-based window [start-1, end), keeping only positions whose
-// depth is >= minDepth.
-func walkDepths(start, end int32, st *coverageRefState, minDepth int) map[int]int {
-	out := map[int]int{}
-	if len(st.posDelta) == 0 {
-		return out
-	}
-	keys := make([]int, 0, len(st.posDelta))
-	for k := range st.posDelta {
-		keys = append(keys, k)
-	}
-	sort.Ints(keys)
-	lo := int(start) - 1
-	hi := int(end)
-	depth := 0
-	prev := keys[0]
-	for _, k := range keys {
-		if depth >= minDepth && k > prev {
-			from := prev
-			to := k
-			if from < lo {
-				from = lo
-			}
-			if to > hi {
-				to = hi
-			}
-			for p := from; p < to; p++ {
-				out[p] = depth
-			}
-		}
-		depth += st.posDelta[k]
-		prev = k
-	}
-	return out
-}
-
-// computeCoverageStats resolves the covered-base / summed-coverage / baseQ
-// totals for the half-open 0-based window [start-1, end) by SWEEPING the depth
-// delta intervals — it never materialises a per-position depth map for the
-// tabular row (the O(reference length) blow-up). Positions with depth < minDepth
-// are not counted as covered, mirroring upstream's `depth >= mindepth` gate.
-// baseQ is taken from the global sums when the per-position maps were not kept
-// (the whole-contig, mindepth<=1 case — every base then sits at a covered
-// position), else summed per covered position. When wantCovDepth is set (the
-// histogram renderer) the per-position depth map is materialised as before.
-func computeCoverageStats(start, end int32, st *coverageRefState, minDepth int, wantCovDepth bool) coverageStats {
-	var cs coverageStats
-	if wantCovDepth {
-		cs.covDepth = map[int]int{}
-	}
-	lo := int(start) - 1
-	hi := int(end)
-	if len(st.posDelta) > 0 {
-		keys := make([]int, 0, len(st.posDelta))
-		for k := range st.posDelta {
-			keys = append(keys, k)
-		}
-		sort.Ints(keys)
-		depth := 0
-		prev := keys[0]
-		for _, k := range keys {
-			if depth >= minDepth && k > prev {
-				from, to := prev, k
-				if from < lo {
-					from = lo
-				}
-				if to > hi {
-					to = hi
-				}
-				if to > from {
-					n := uint64(to - from)
-					cs.covBases += n
-					cs.summedCoverage += uint64(depth) * n
-					if st.perPosBaseQ {
-						for p := from; p < to; p++ {
-							cs.baseQSum += st.baseQSumAtPos[p]
-							cs.baseQCnt += st.baseQCntAtPos[p]
-						}
-					}
-					if wantCovDepth {
-						for p := from; p < to; p++ {
-							cs.covDepth[p] = depth
-						}
-					}
-				}
-			}
-			depth += st.posDelta[k]
-			prev = k
-		}
-	}
-	if !st.perPosBaseQ {
-		cs.baseQSum = st.baseQSumGlobal
-		cs.baseQCnt = st.baseQCntGlobal
-	}
-	return cs
-}
-
 // summariseCoverage computes the per-region tabular row from a refState.
-func summariseCoverage(name string, start, end int32, st *coverageRefState, minDepth int) CoverageRow {
+func summariseCoverage(name string, start, end int32, st *coverageRefState) CoverageRow {
 	row := CoverageRow{
 		RName:    name,
 		StartPos: start,
@@ -707,28 +489,14 @@ func summariseCoverage(name string, start, end int32, st *coverageRefState, minD
 	if st.nSelectedReads > 0 {
 		row.MeanMapQ = float64(st.mapQSum) / float64(st.nSelectedReads)
 	}
-	var cs coverageStats
-	if st.streamed {
-		// Common path: covered-base / summed-coverage totals were produced by
-		// the streaming interval sweep, and (perPosBaseQ being false there)
-		// baseQ comes from the global running sums.
-		cs = coverageStats{
-			covBases:       st.streamCovBases,
-			summedCoverage: st.streamSummedCov,
-			baseQSum:       st.baseQSumGlobal,
-			baseQCnt:       st.baseQCntGlobal,
-		}
-	} else {
-		cs = computeCoverageStats(start, end, st, minDepth, false)
+	if st.baseQCnt > 0 {
+		row.MeanBaseQ = float64(st.baseQSum) / float64(st.baseQCnt)
 	}
-	if cs.baseQCnt > 0 {
-		row.MeanBaseQ = float64(cs.baseQSum) / float64(cs.baseQCnt)
-	}
-	row.CovBases = cs.covBases
+	row.CovBases = st.covBases
 	regionLen := float64(end - (start - 1))
 	if regionLen > 0 {
-		row.Coverage = 100.0 * float64(cs.covBases) / regionLen
-		row.MeanDepth = float64(cs.summedCoverage) / regionLen
+		row.Coverage = 100.0 * float64(st.covBases) / regionLen
+		row.MeanDepth = float64(st.summedCoverage) / regionLen
 	}
 	return row
 }
@@ -745,51 +513,14 @@ const verticalLine = "│" // BOX DRAWINGS LIGHT VERTICAL
 
 // printCoverageHist renders the per-reference histogram, mirroring upstream
 // coverage.c print_hist. start/end are 1-based inclusive region bounds.
-func printCoverageHist(w io.Writer, name string, start, end int32, st *coverageRefState, opts CoverageOptions, minDepth int) {
+func printCoverageHist(w io.Writer, name string, start, end int32, st *coverageRefState, opts CoverageOptions) {
 	beg := int64(start) - 1 // 0-based, half-open with end
 	endPos := int64(end)
 	regionLen := float64(endPos - beg)
 
-	nBins := opts.NBins
-	if nBins <= 0 {
-		nBins = defaultCoverageNBins
-	}
-	if int64(nBins) > endPos-beg {
-		nBins = int(endPos - beg)
-	}
-	if nBins < 1 {
-		nBins = 1
-	}
-	binWidth := (endPos - beg) / int64(nBins)
-	if binWidth < 1 {
-		binWidth = 1
-	}
-
-	cs := computeCoverageStats(start, end, st, minDepth, true)
-
-	// Fill the per-bin histogram counts. Under -D (plot depth) upstream sums
-	// the depth at every position with depth >= 1 — BEFORE the mindepth gate
-	// (coverage.c:648) — so use a depth-1 walk there. The default breadth-of-
-	// coverage histogram counts only positions counted as covered (depth >=
-	// mindepth), so it reuses the covered set.
-	hist := make([]uint64, nBins)
-	if opts.PlotDepth {
-		for pos, depth := range walkDepths(start, end, st, 1) {
-			bin := (int64(pos) - beg) / binWidth
-			if bin < 0 || bin >= int64(nBins) {
-				continue
-			}
-			hist[bin] += uint64(depth)
-		}
-	} else {
-		for pos := range cs.covDepth {
-			bin := (int64(pos) - beg) / binWidth
-			if bin < 0 || bin >= int64(nBins) {
-				continue
-			}
-			hist[bin]++
-		}
-	}
+	nBins := len(st.hist)
+	binWidth := int64(st.binWidth)
+	hist := st.hist
 
 	full := !opts.ASCII
 	blockChars := blockChars8
@@ -862,23 +593,24 @@ func printCoverageHist(w io.Writer, name string, start, end int32, st *coverageR
 				fmt.Fprintf(w, "    (%d filtered)", st.nReads-st.nSelectedReads)
 			}
 		case 7:
-			fmt.Fprintf(w, "Covered bases:   %sbp", readableBPs(float64(cs.covBases)))
+			fmt.Fprintf(w, "Covered bases:   %sbp", readableBPs(float64(st.covBases)))
 		case 6:
-			fmt.Fprintf(w, "Percent covered: %s%%", formatG(100.0*float64(cs.covBases)/regionLen, 4))
+			fmt.Fprintf(w, "Percent covered: %s%%", formatG(100.0*float64(st.covBases)/regionLen, 4))
 		case 5:
-			fmt.Fprintf(w, "Mean coverage:   %sx", formatG(float64(cs.summedCoverage)/regionLen, 3))
+			fmt.Fprintf(w, "Mean coverage:   %sx", formatG(float64(st.summedCoverage)/regionLen, 3))
 		case 4:
 			mbq := 0.0
-			if cs.baseQCnt > 0 {
-				mbq = float64(cs.baseQSum) / float64(cs.baseQCnt)
+			if st.baseQCnt > 0 {
+				mbq = float64(st.baseQSum) / float64(st.baseQCnt)
 			}
 			fmt.Fprintf(w, "Mean baseQ:      %s", formatG(mbq, 3))
 		case 3:
-			mmq := 0.0
+			// The histogram uses the raw quotient, unlike tabular output.
+			mmq := "nan"
 			if st.nSelectedReads > 0 {
-				mmq = float64(st.mapQSum) / float64(st.nSelectedReads)
+				mmq = formatG(float64(st.mapQSum)/float64(st.nSelectedReads), 3)
 			}
-			fmt.Fprintf(w, "Mean mapQ:       %s", formatG(mmq, 3))
+			fmt.Fprintf(w, "Mean mapQ:       %s", mmq)
 		case 1:
 			fmt.Fprintf(w, "Histo bin width: %sbp", readableBPs(float64(binWidth)))
 		case 0:

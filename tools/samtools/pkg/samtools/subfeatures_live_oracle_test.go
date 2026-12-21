@@ -106,6 +106,9 @@ func TestLiveCoverageHistogram(t *testing.T) {
 		// position with depth>=1 (before the mindepth gate), so the depth
 		// bars differ from the breadth gate.
 		{"coverage", "-D", "--min-depth", "2", bam},
+		{"coverage", "-d", "1", "--min-depth", "2", bam, bam},
+		{"coverage", "--ff", "0", "--rf", "READ1,READ2", "--no-header", bam},
+		{"coverage", "--min-MQ", "20", "--min-BQ", "10", "-DAw20", bam, bam},
 	}
 	for _, args := range cases {
 		// COLUMNS unset so upstream's terminal-width probe yields the 40-bin

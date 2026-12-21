@@ -105,6 +105,8 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_depth_a", "depth -a", NeedBAM, "depth", "-a", phBAM),
 		stdout(t, "samtools_depth_b", "depth -b bed", NeedBAM|NeedBED, "depth", "-b", phBED, phBAM),
 		stdout(t, "samtools_coverage", "coverage", NeedBAM, "coverage", phBAM),
+		stdout(t, "samtools_coverage_filtered", "coverage filtered depth", NeedBAM, "coverage", "-H", "-q30", "-Q20", "-l100", "--rf", "PAIRED", "--ff", "UNMAP,SECONDARY,QCFAIL,DUP", "-d200", "--min-depth", "2", phBAM),
+		stdout(t, "samtools_coverage_mixed", "coverage mixed depth plot", NeedBAM|NeedCRAM|NeedRef, "coverage", "--reference", phRef, "-D", "-A", "-w60", phBAM, phCRAM),
 		stdout(t, "samtools_mpileup", "mpileup -f", NeedBAM|NeedRef, "mpileup", "-f", phRef, phBAM),
 		stdout(t, "samtools_fastq_threaded", "fastq -@ 4 -n", NeedNameSortBAM, "fastq", "-@", "4", "-n", phNameBAM),
 		stdout(t, "samtools_fastq", "fastq", NeedBAM, "fastq", phBAM),
