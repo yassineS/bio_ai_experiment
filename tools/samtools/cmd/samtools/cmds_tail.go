@@ -391,108 +391,99 @@ func runReheader(args []string) int {
 
 // ----- addreplacerg -----------------------------------------------------
 
-const addReplaceRGUsage = `samtools addreplacerg - add/replace @RG line and per-record RG tag.
-
-Usage:
-  samtools addreplacerg [options] <in.bam>
-
-Options:
-  -r, --rg-line STRING   Full @RG line (e.g. "ID:rgX\tSM:s1").
-  -R, --rg-id ID         Existing RG ID from the header to apply.
-  -m, --mode MODE        "overwrite_all" (default) or "orphan_only".
-  -o, --output PATH      Output BAM (default stdout).
-  -w                     Overwrite an existing @RG line with the same ID.
-  -@, --threads N        Worker threads for BGZF (de)compression (input inflate
-                         and output deflate). Default 0 (single-threaded).
-      --no-PG            Accepted; v1 never injects @PG.
-  -h, --help             Show this help.
-  -v, --version          Show version.
+const addReplaceRGUsage = `Usage: samtools addreplacerg [options] <input>
+  -r, --rg-line STRING  Add a line or repeat for individual fields
+  -R, --rg-id ID        Use an existing group (default: first)
+  -m, --mode MODE       overwrite_all (default) or orphan_only
+  -w                    Replace an existing header line
+  -o, --output FILE     Output file (default: SAM on stdout)
+  -u                    Uncompressed BAM blocks
+  -O, --output-fmt FORMAT[,OPT...]
+      --output-fmt-option OPT
+      --input-fmt FORMAT[,OPT...]
+      --input-fmt-option OPT
+      --reference FILE
+      --write-index
+      --no-PG
+  -@, --threads INT
+      --verbosity INT
+  -h, --help
+  -v, --version
 `
 
 func runAddReplaceRG(args []string) int {
 	fs := flag.NewFlagSet("samtools addreplacerg", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	var (
-		rgLine     string
-		rgID       string
-		mode       string
-		outPath    string
-		overwriteW bool
-		noPG       bool
-		showHelp   bool
-		showVer    bool
-	)
-	cliflag.StringVar(fs, &rgLine, "r", "rg-line", "", "")
-	cliflag.StringVar(fs, &rgID, "R", "rg-id", "", "")
-	// Upstream default is overwrite_all (bam_addrprg.c retval->mode =
-	// overwrite_all), not orphan_only.
-	cliflag.StringVar(fs, &mode, "m", "mode", "overwrite_all", "")
-	cliflag.StringVar(fs, &outPath, "o", "output", "", "")
-	// -w (overwrite existing header @RG) is short-only; --no-PG is long-only.
-	fs.BoolVar(&overwriteW, "w", false, "")
-	fs.BoolVar(&noPG, "no-PG", false, "")
-	fs.BoolVar(&showHelp, "h", false, "")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "v", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-	// Upstream addreplacerg (bam_addrprg.c getopt "r:R:m:o:O:h@:uw") also
-	// accepts -O (output format), -@ (threads), and -u (uncompressed BAM).
-	// -@ is now honoured: it drives block-parallel BGZF (de)compression of the
-	// input and output. -O (output format) and -u (uncompressed BAM) remain
-	// accepted no-ops kept for compatibility (and so bundled clusters parse).
-	var (
-		arOutFmt  string
-		arThreads int
-		arUncomp  bool
-	)
-	cliflag.StringVar(fs, &arOutFmt, "O", "output-fmt", "", "Output format (accepted)")
-	cliflag.IntVar(fs, &arThreads, "@", "threads", 0, "Worker threads for BGZF (de)compression")
-	fs.BoolVar(&arUncomp, "u", false, "")
-
-	if err := cliflag.Parse(fs, args); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprint(os.Stderr, addReplaceRGUsage)
-		return 2
+	fs.Usage = func() { fmt.Fprint(fs.Output(), addReplaceRGUsage) }
+	var input samtools.AlignmentInput
+	var dest samtools.AlignmentOutput
+	var o samtools.AddReplaceRGOptions
+	var mode string
+	var lines []string
+	for _, name := range []string{"r", "rg-line"} {
+		fs.Func(name, "Read group fields", func(s string) error { lines = append(lines, s); return nil })
 	}
-	_ = arOutFmt
-	_ = arUncomp
-	if showHelp {
+	cliflag.StringVar(fs, &o.RGID, "R", "rg-id", "", "")
+	cliflag.StringVar(fs, &mode, "m", "mode", "overwrite_all", "")
+	cliflag.StringVar(fs, &dest.Path, "o", "output", "", "")
+	fs.BoolVar(&o.OverwriteHeaderRG, "w", false, "")
+	fs.BoolVar(&o.NoPG, "no-PG", false, "")
+	fs.BoolVar(&o.WriteIndex, "write-index", false, "")
+	plain := fs.Bool("u", false, "")
+	help := fs.Bool("help", false, "")
+	fs.BoolVar(help, "h", false, "")
+	ver := fs.Bool("version", false, "")
+	fs.BoolVar(ver, "v", false, "")
+	fs.Int("verbosity", 3, "")
+	alignmentOutputFlags(fs, &dest)
+	alignmentInputFlags(fs, &reportFlags{}, &input, &dest)
+	fs.Func("input-fmt", "Input format", func(value string) error {
+		parts := strings.Split(value, ",")
+		switch strings.ToLower(parts[0]) {
+		case "sam", "bam", "cram", "sam.gz":
+		default:
+			return fmt.Errorf("unknown input format %q", parts[0])
+		}
+		for _, opt := range parts[1:] {
+			if err := fs.Set("input-fmt-option", opt); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err := cliflag.Parse(fs, args); err != nil {
+		return 1
+	}
+	if *help {
 		fmt.Print(addReplaceRGUsage)
 		return 0
 	}
-	if showVer {
+	if *ver {
 		fmt.Println(version)
 		return 0
 	}
-	if fs.NArg() == 0 {
-		fmt.Fprint(os.Stderr, addReplaceRGUsage)
-		return 2
-	}
-	var rgMode samtools.AddReplaceRGMode
-	switch strings.ToLower(mode) {
-	case "overwrite_all", "":
-		rgMode = samtools.AddReplaceRGOverwriteAll
-	case "orphan_only":
-		rgMode = samtools.AddReplaceRGOrphanOnly
-	default:
-		fmt.Fprintf(os.Stderr, "samtools addreplacerg: bad -m %q (orphan_only|overwrite_all)\n", mode)
-		return 2
-	}
-	out, err := openOut(outPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools addreplacerg: %v\n", err)
+	if fs.NArg() != 1 || len(lines) > 0 && o.RGID != "" {
+		fs.Usage()
 		return 1
 	}
-	defer out.Close()
-	if err := samtools.AddReplaceRGFile(fs.Arg(0), out, samtools.AddReplaceRGOptions{
-		RGLine:            rgLine,
-		RGID:              rgID,
-		Mode:              rgMode,
-		OverwriteHeaderRG: overwriteW,
-		NoPG:              noPG,
-		Threads:           arThreads,
-	}); err != nil {
-		fmt.Fprintf(os.Stderr, "samtools addreplacerg: %v\n", err)
+	o.RGLine = strings.Join(lines, "\t")
+	switch mode {
+	case "overwrite_all":
+		o.Mode = samtools.AddReplaceRGOverwriteAll
+	case "orphan_only":
+		o.Mode = samtools.AddReplaceRGOrphanOnly
+	default:
+		fmt.Fprintf(os.Stderr, "samtools addreplacerg: invalid mode %q\n", mode)
+		return 1
+	}
+	if *plain {
+		dest.BAMLevel = new(int)
+	}
+	if !o.NoPG {
+		dest.Command = strings.Join(append([]string{os.Args[0], "addreplacerg"}, args...), " ")
+		dest.Version = version
+	}
+	if err := samtools.AddReplaceRGAlignment(fs.Arg(0), input, dest, o); err != nil {
+		fmt.Fprintln(os.Stderr, "samtools addreplacerg:", err)
 		return 1
 	}
 	return 0

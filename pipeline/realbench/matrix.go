@@ -155,7 +155,9 @@ func samtoolsCells() []CellSpec {
 
 		// addreplacerg / reheader / cat / merge / split — alignment-rewriting.
 		{Tool: t, Name: "samtools_addreplacerg", Subcommand: "addreplacerg", Need: NeedBAM, Post: PostViewSAM,
-			OurArgs: []string{"addreplacerg", "-r", "ID:rb\tSM:sample", "-o", phOut, phBAM}, WriteOut: ".bam"},
+			OurArgs: []string{"addreplacerg", "--no-PG", "-r", "ID:rb", "-r", "SM:sample", "-o", phOut, phBAM}, WriteOut: ".bam"},
+		{Tool: t, Name: "samtools_addreplacerg_orphans", Subcommand: "addreplacerg filtered CRAM", Need: NeedCRAM | NeedRef, Post: PostViewSAM,
+			OurArgs: []string{"addreplacerg", "--reference", phRef, "--no-PG", "-m", "orphan_only", "-r", "ID:rb", "-@2", "-u", "--input-fmt-option", "filter=mapq>=40", "-o", phOut, phCRAM}, WriteOut: ".bam"},
 		{Tool: t, Name: "samtools_reheader_bam", Subcommand: "reheader -c (bam)", Need: NeedBAM, Post: PostViewSAM, StdoutView: true,
 			OurArgs: []string{"reheader", "-P", "-c", editHeader, phBAM}},
 		{Tool: t, Name: "samtools_reheader_cram", Subcommand: "reheader --command (cram)", Need: NeedCRAM | NeedRef, Post: PostViewSAM, StdoutView: true, NeedsCRAMEnv: true,

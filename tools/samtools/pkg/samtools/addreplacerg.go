@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/alnio"
@@ -44,8 +45,10 @@ type AddReplaceRGOptions struct {
 	// old one and add the supplied -r line). Without it, an ID collision is
 	// an error, matching upstream.
 	OverwriteHeaderRG bool
-	// NoPG is accepted; v1 never emits @PG lines so this is a no-op.
+	// NoPG suppresses the program line in alignment output.
 	NoPG bool
+	// WriteIndex requests an index after closing the alignment output.
+	WriteIndex bool
 	// Threads is upstream's -@/--threads worker count. When > 1 it drives
 	// block-parallel BGZF inflate on the input and block-parallel BGZF
 	// deflate on the (always compressed) BAM output. Only the BGZF I/O is
@@ -70,11 +73,58 @@ func AddReplaceRG(in io.Reader, out io.Writer, opts AddReplaceRGOptions) error {
 	if rc, ok := br.(io.Closer); ok {
 		defer rc.Close()
 	}
-	hdr := br.Header()
+	dest := AlignmentOutput{Threads: opts.Threads}
+	return replaceReadGroups(br, opts, dest, func(h *sam.Header, emit func(sam.Writer) error) error {
+		var bw sam.Writer
+		if opts.Threads > 1 {
+			bw = sam.NewBAMWriterThreads(out, opts.Threads)
+		} else {
+			bw = sam.NewBAMWriter(out)
+		}
+		if err := bw.WriteHeader(h); err != nil {
+			return errors.Join(err, bw.Close())
+		}
+		return errors.Join(emit(bw), bw.Close())
+	})
+}
 
+// AddReplaceRGAlignment rewrites read groups using the requested alignment formats.
+func AddReplaceRGAlignment(path string, input AlignmentInput, dest AlignmentOutput, opts AddReplaceRGOptions) error {
+	out, index, explicit := strings.Cut(dest.Path, "##idx##")
+	if opts.WriteIndex && explicit && (index == "" || index == out || index == path) {
+		return errors.New("invalid output index path")
+	}
+	dest.Path = out
+	r, err := input.open(path, dest.Reference, dest.Threads)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if err := replaceReadGroups(r, opts, dest, dest.write); err != nil {
+		return err
+	}
+	if opts.WriteIndex && out != "" && out != "-" {
+		return IndexFile(out, index, IndexOptions{SelectCSI: !strings.HasSuffix(index, ".bai")})
+	}
+	return nil
+}
+
+func replaceReadGroups(br sam.Reader, opts AddReplaceRGOptions, dest AlignmentOutput, write func(*sam.Header, func(sam.Writer) error) error) error {
+	// CRAM records refer to the original header by numeric read group index.
+	h := *br.Header()
+	h.Lines = slices.Clone(h.Lines)
+	h.ReadGroups = slices.Clone(h.ReadGroups)
+	hdr := &h
 	id := opts.RGID
+	if opts.RGLine == "" && id == "" {
+		if len(h.ReadGroups) == 0 {
+			return errors.New("no RG specified on command line or in existing header")
+		}
+		id = h.ReadGroups[0].ID
+	}
 	if opts.RGLine != "" {
-		newRG, err := parseRGLine(opts.RGLine)
+		hl := sam.HeaderLine{Tag: "RG"}
+		newRG, err := parseRGFields(opts.RGLine, &hl)
 		if err != nil {
 			return err
 		}
@@ -89,7 +139,6 @@ func AddReplaceRG(in io.Reader, out io.Writer, opts AddReplaceRGOptions) error {
 			removeRG(hdr, id)
 		}
 		// Add the new @RG line.
-		hl := sam.HeaderLine{Tag: "RG", Fields: append([]sam.HeaderField{{Tag: "ID", Value: id}}, newRG.Extra...)}
 		hdr.Lines = append(hdr.Lines, hl)
 		hdr.ReadGroups = append(hdr.ReadGroups, newRG)
 		// In overwrite_all mode upstream removes every other @RG line
@@ -103,31 +152,25 @@ func AddReplaceRG(in io.Reader, out io.Writer, opts AddReplaceRGOptions) error {
 		}
 	}
 
-	// Output is always compressed BAM; -@ > 1 spreads its BGZF deflate across
-	// the worker pool (byte-identical to the serial writer at the same level).
-	var bw sam.Writer
-	if opts.Threads > 1 {
-		bw = sam.NewBAMWriterThreads(out, opts.Threads)
-	} else {
-		bw = sam.NewBAMWriter(out)
+	if !opts.NoPG {
+		dest.addProgram(hdr)
 	}
-	if err := bw.WriteHeader(hdr); err != nil {
-		return err
-	}
-	for {
-		rec, err := br.Read()
-		if err == io.EOF {
-			break
+	return write(hdr, func(bw sam.Writer) error {
+		for {
+			rec, err := br.Read()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			setRecordRG(rec, id, opts.Mode)
+			if err := bw.Write(rec); err != nil {
+				return err
+			}
 		}
-		if err != nil {
-			return err
-		}
-		setRecordRG(rec, id, opts.Mode)
-		if err := bw.Write(rec); err != nil {
-			return err
-		}
-	}
-	return bw.Close()
+		return nil
+	})
 }
 
 // AddReplaceRGFile is a path-based wrapper around AddReplaceRG. Under -@ >= 2
@@ -176,6 +219,10 @@ func setRecordRG(rec *sam.Record, id string, mode AddReplaceRGMode) {
 // `@RG\tID:foo\tSM:bar` and `ID:foo\tSM:bar` are accepted, matching
 // upstream's permissiveness.
 func parseRGLine(line string) (sam.ReadGroup, error) {
+	return parseRGFields(line, nil)
+}
+
+func parseRGFields(line string, hl *sam.HeaderLine) (sam.ReadGroup, error) {
 	s := line
 	// Allow literal "\t" sequences in addition to real TABs (CLI
 	// arguments often quote tabs as backslash-t).
@@ -196,6 +243,9 @@ func parseRGLine(line string) (sam.ReadGroup, error) {
 		}
 		tag := part[:2]
 		val := part[3:]
+		if hl != nil {
+			hl.Fields = append(hl.Fields, sam.HeaderField{Tag: tag, Value: val})
+		}
 		if tag == "ID" {
 			rg.ID = val
 		} else {
