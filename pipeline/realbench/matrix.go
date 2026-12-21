@@ -76,6 +76,8 @@ func samtoolsCells() []CellSpec {
 			OurArgs: []string{"cram-size", "-ve", "--output", phOut, phCRAM}},
 		stdout(t, "samtools_cram_size", "cram-size -v", NeedCRAM, "cram-size", "-v", phCRAM),
 		stdout(t, "samtools_fasta", "fasta -n", NeedBAM, "fasta", "-n", phBAM),
+		stdout(t, "samtools_fasta_filtered", "fasta clipped paired reads", NeedNameSortBAM, "fasta", "-@2", "-N", "--no-sc", "-T", "NM,MD", "--rf", "192", "-F", "2304", "-G", "12", phNameBAM),
+		stdout(t, "samtools_fasta_cram", "fasta CRAM tags", NeedCRAM|NeedRef, "fasta", "--reference", phRef, "-@2", "-n", "-t", "-d", "PG:novoalign", phCRAM),
 		{Tool: t, Name: "samtools_reset_cram", Subcommand: "reset filtered CRAM", Need: NeedCRAM | NeedRef, NeedsCRAMEnv: true, OurArgs: []string{"reset", "--no-PG", "--reference", phRef, "--threads", "3", "--input-fmt-option", "filter=mapq>=30 && !flag.dup", "--keep-tag", "RG,MD,NM", "--reject-PG", "samtools", phCRAM}},
 		{Tool: t, Name: "samtools_reset_bam", Subcommand: "reset BAM output", Need: NeedBAM, Post: PostViewSAM, WriteOut: ".bam", OurArgs: []string{"reset", "--no-PG", "--dupflag", "--no-RG", "--remove-tag", "BC,", "-@", "2", "--output-fmt", "bam,level=1", "-o", phOut, phBAM}},
 		stdout(t, "samtools_reset", "reset --no-PG", NeedBAM, "reset", "--no-PG", phBAM),
@@ -116,6 +118,8 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_mpileup", "mpileup -f", NeedBAM|NeedRef, "mpileup", "-f", phRef, phBAM),
 		stdout(t, "samtools_fastq_threaded", "fastq -@ 4 -n", NeedNameSortBAM, "fastq", "-@", "4", "-n", phNameBAM),
 		stdout(t, "samtools_fastq", "fastq", NeedBAM, "fastq", phBAM),
+		stdout(t, "samtools_fastq_filtered", "fastq clipped paired reads", NeedNameSortBAM, "fastq", "-@2", "-N", "-O", "--no-sc", "-T", "NM,MD", "--rf", "192", "-F", "2304", "-G", "12", phNameBAM),
+		stdout(t, "samtools_fastq_cram", "fastq CRAM tags", NeedCRAM|NeedRef, "fastq", "--reference", phRef, "-@2", "-n", "-t", "-d", "PG:novoalign", phCRAM),
 
 		// Keep the staged index intact and validate each generated BAI independently.
 		{Tool: t, Name: "samtools_index_bai", Subcommand: "index -b", Need: NeedBAM, Post: PostAlignmentIndex, OurArgs: []string{"index", "-b", phBAM, phOut}, WriteOut: ".bai"},

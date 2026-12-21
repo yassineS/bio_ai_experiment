@@ -9,13 +9,16 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/alnio"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/bgzf"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
 )
 
-// FastaOptions selects records, output destinations and FASTA header fields.
+// FastaOptions configures the shared FASTA and FASTQ read exporter.
 type FastaOptions struct {
+	Input                                                   AlignmentInput
+	Fastq, UseOQ                                            bool
+	IndexQuality                                            int
+	Log                                                     io.Writer
 	Paths                                                   [3]string
 	Singleton, Paired, Reference                            string
 	IndexPaths                                              [2]string
@@ -168,7 +171,11 @@ func (o *FastaOptions) format(rec *sam.Record) (string, string) {
 		seq = reverseComplement(seq)
 	}
 	var b strings.Builder
-	b.WriteByte('>')
+	if o.Fastq {
+		b.WriteByte('@')
+	} else {
+		b.WriteByte('>')
+	}
 	name := rec.QName
 	if o.UMI {
 		for _, tag := range o.UMITags {
@@ -216,9 +223,10 @@ func (o *FastaOptions) format(rec *sam.Record) (string, string) {
 }
 
 type fastaDest struct {
-	reads     [3]*bufio.Writer
-	singleton *bufio.Writer
-	indexes   [2]*bufio.Writer
+	singletons int
+	reads      [3]*bufio.Writer
+	singleton  *bufio.Writer
+	indexes    [2]*bufio.Writer
 }
 
 func (d *fastaDest) emit(group [3]*sam.Record, o *FastaOptions) error {
@@ -244,9 +252,24 @@ func (d *fastaDest) emit(group [3]*sam.Record, o *FastaOptions) error {
 		out := d.reads[i]
 		if i != 0 && group[3-i] == nil && d.singleton != nil {
 			out = d.singleton
+			d.singletons++
 		}
 		name, seq := o.format(rec)
-		if _, err := fmt.Fprintf(out, "%s\n%s\n", name, seq); err != nil {
+		if o.Fastq {
+			q := make([]byte, len(seq))
+			for j := range q {
+				q[j] = 'B'
+				if j < len(rec.Qual) && rec.Qual[j] != 255 {
+					q[j] = rec.Qual[j] + 33
+				}
+			}
+			if rec.Flag&sam.FlagReverse != 0 {
+				slices.Reverse(q)
+			}
+			if _, err := fmt.Fprintf(out, "%s\n%s\n+\n%s\n", name, seq, q); err != nil {
+				return err
+			}
+		} else if _, err := fmt.Fprintf(out, "%s\n%s\n", name, seq); err != nil {
 			return err
 		}
 		if d.indexes[0] == nil || i == 2 && group[1] != nil {
@@ -260,9 +283,19 @@ func (d *fastaDest) emit(group [3]*sam.Record, o *FastaOptions) error {
 			continue
 		}
 		format := o.IndexFormat
+		qt := fastaTag(rec, o.Quality)
+		if qt == "" && i == 1 {
+			qt = fastaTag(group[2], o.Quality)
+		}
+		if o.Fastq && len(qt) != len(bc) {
+			qt = strings.Repeat(string(byte(o.IndexQuality+33)), len(bc))
+		}
 		idx := 0
 		for len(format) > 1 && idx < 2 {
 			op := format[0]
+			if op != 'i' && op != 'n' {
+				return fmt.Errorf("unknown index format code %c", op)
+			}
 			format = format[1:]
 			n := 0
 			star := format[0] == '*'
@@ -282,12 +315,23 @@ func (d *fastaDest) emit(group [3]*sam.Record, o *FastaOptions) error {
 					if _, err := fmt.Fprintf(w, "%s\n%s\n", name, sam.UnpackSeq(sam.PackSeqInto(nil, bc[:n]), n)); err != nil {
 						return err
 					}
+					if o.Fastq {
+						if _, err := fmt.Fprintf(w, "+\n%s\n", qt[:n]); err != nil {
+							return err
+						}
+					}
 				}
 				idx++
 			}
 			bc = bc[n:]
+			if o.Fastq {
+				qt = qt[n:]
+			}
 			if star && len(bc) > 0 {
 				bc = bc[1:]
+				if o.Fastq {
+					qt = qt[1:]
+				}
 			}
 		}
 	}
@@ -301,16 +345,27 @@ func Fasta(path string, o FastaOptions) (err error) {
 	if n > 2 || n == 0 && (o.Illumina || o.IndexPaths[0] != "") || o.IndexPaths[1] != "" && o.IndexPaths[0] == "" {
 		return fmt.Errorf("invalid or missing index format or output")
 	}
-	r, err := alnio.OpenReaderThreaded(path, o.Reference, o.Threads)
+	// bam2fq projects CRAM before evaluating input expressions. In particular,
+	// unrequested MAPQ is 40 for mapped reads, not the stored value.
+	fields := 0x603 // QNAME | FLAG | SEQ | QUAL
+	if o.UseOQ || len(o.Tags) > 0 || o.IndexPaths[0] != "" || o.Illumina || len(o.Filters) > 0 {
+		fields |= 0x800 // AUX
+	}
+	o.Input.RequiredFields = &fields
+	o.Input.DisableMDNM = true
+	r, err := o.Input.open(path, o.Reference, ReadDecodeThreads(o.Threads))
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	if o.Reference == "" {
-		if err := attachLocalReference(r); err != nil {
-			return err
+	if o.Log != nil && readSortOrder(r.Header()) == "coordinate" {
+		name := "fasta"
+		if o.Fastq {
+			name = "fastq"
 		}
+		fmt.Fprintf(o.Log, "samtools %s: Coordinate sorted file.  Read pairs may be out of order\n", name)
 	}
+	processed := 0
 	var d fastaDest
 	files := fastaFiles{writers: make(map[string]*bufio.Writer)}
 	defer func() { err = errors.Join(err, files.close()) }()
@@ -342,7 +397,11 @@ func Fasta(path string, o FastaOptions) (err error) {
 	for {
 		rec, e := r.Read()
 		if e == io.EOF {
-			return d.emit(group, &o)
+			err = d.emit(group, &o)
+			if err == nil && o.Log != nil {
+				fmt.Fprintf(o.Log, "[M::bam2fq_mainloop] discarded %d singletons\n[M::bam2fq_mainloop] processed %d reads\n", d.singletons, processed)
+			}
+			return err
 		}
 		if e != nil {
 			return e
@@ -354,6 +413,19 @@ func Fasta(path string, o FastaOptions) (err error) {
 			rec.Seq = ""
 		}
 		rec.Seq = strings.ToUpper(rec.Seq)
+		if o.UseOQ {
+			if oq := fastaTag(rec, "OQ"); len(oq) > 0 {
+				if len(rec.Qual) == 0 {
+					rec.Qual = make([]byte, len(rec.Seq))
+					for j := range rec.Qual {
+						rec.Qual[j] = 255
+					}
+				}
+				for j := range min(len(rec.Qual), len(oq)) {
+					rec.Qual[j] = oq[j] - 33
+				}
+			}
+		}
 		if o.NoClip {
 			if len(rec.Seq) == 0 {
 				continue
@@ -365,6 +437,7 @@ func Fasta(path string, o FastaOptions) (err error) {
 				continue
 			}
 		}
+		processed++
 		if rec.QName != name {
 			if err := d.emit(group, &o); err != nil {
 				return err

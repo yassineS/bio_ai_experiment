@@ -18,7 +18,7 @@ Selected features include the following.
   a coordinate-sorted BAM;
 - `samtools flagstat` — the classic 16-line alignment summary;
 - `samtools depth` — per-position depth across one or more BAMs; and
-- `samtools fastq` (and the `bam2fq` alias) — convert SAM/BAM to FASTQ.
+- `samtools fastq` (and the `bam2fq` alias) — convert SAM/BAM/CRAM to FASTQ.
 
 `samtools` was a top early priority — the most widely-used CLI in genomics, with
 ~6.5M bioconda downloads over its lifetime.
@@ -45,8 +45,8 @@ samtools idxstats [-@ threads] [-X] <input> [index]
 samtools quickcheck [-qvu] <input> [...]
 samtools flagstat [-@ threads] [-O json|tsv] <in.bam|in.sam|in.cram>
 samtools depth    [options] <in1.bam> [<in2.bam> ...]
-samtools fastq    [options] <in.bam|in.sam>
-samtools bam2fq   [options] <in.bam|in.sam>   # alias for fastq
+samtools fastq    [options] <in.bam|in.sam|in.cram>
+samtools bam2fq   [options] <in.bam|in.sam|in.cram>   # alias for fastq
 samtools markdup  [options] <in.bam> <out.bam>
 samtools stats    [options] <in.bam|in.sam> [region ...]
 samtools depad    [options] <in.sam|in.bam|in.cram>
@@ -458,32 +458,40 @@ samtools depth -b regions.bed sample1.bam sample2.bam
 
 ### `samtools fastq` (alias `bam2fq`)
 
-Converts a SAM/BAM file to FASTQ. For paired output, name-sorted input is
-required — coordinate-sorted input falls back to writing every record to
-`-o` (or singletons) with a stderr warning.
+Converts SAM, BAM or CRAM to FASTQ. Collate by query name first for paired output.
+Each consecutive name group contributes one record per category, preferring
+the first record with qualities. Unspecified categories go to stdout.
 
 | Short | Long                   | Description                                |
 |-------|------------------------|--------------------------------------------|
 | `-1`  | `--read1 FILE`         | Output for first-in-pair reads.            |
 | `-2`  | `--read2 FILE`         | Output for second-in-pair reads.           |
-| `-0`  | `--read-orphan FILE`   | Paired reads where 0x40/0x80 are both set or both unset. |
-| `-s`  | `--singleton FILE`     | Output for unpaired reads.                 |
-| `-o`  | `--output FILE`        | Default sink (interleaved if `-1/-2` unset). |
+| `-0`  | `--read-orphan FILE`   | Reads where 0x40/0x80 are both set or both unset. |
+| `-s`  | `--singleton FILE`     | Reads missing their mate after filtering. |
+| `-o`  | `--output FILE`        | Interleave categories 1 and 2. |
 | `-N`  | `--output-name`        | Always append `/1` or `/2` to read names.  |
 | `-n`  | `--no-suffix`          | Never append `/1` `/2`.                    |
-| `-f`  | `--include-flags N`    | Required flag bits.                        |
+| `-f`  | `--require-flags N`    | Require all bits. |
+|       | `--rf`, `--incl-flags`, `--include-flags N` | Require any bit. |
 | `-F`  | `--exclude-flags N`    | Excluded flag bits (default `0x900`).      |
 | `-G`  | `--exclude-flags-all N`| Drop only when ALL bits match.             |
 | `-T`  | `--add-tags TAGS`      | Comma-separated aux tags to append to the read description. |
-| `-t`  | `--no-CO`              | Accepted; we never emit `@CO` lines.       |
-| `-c`  | `--compress-level N`   | Gzip level for `.gz` outputs.              |
+| `-t`  |                        | Copy RG, BC and QT. |
+| `-c`  | `--compress-level N`   | BGZF level for .gz, .bgz and .bgzf outputs. |
 | `-O`  | `--use-qq`             | Use `OQ` aux tag for quality when present. |
-|       | `--threads N`          | Accepted; single-threaded.                 |
+| `-@` | `--threads N` | Decode workers. |
+| `-d`, `-D` | `--tag`, `--tag-file` | Filter by TAG[:VALUE] or TAG:FILE. |
+| `-U` | `--UMI`, `--UMI-tag LIST` | Append a UMI from OX,RX by default. |
+| `-i` | `--index-format STR` | Add CASAVA fields using the barcode. |
+| `-v N` | `--i1 FILE`, `--i2 FILE` | Default index quality and index outputs. |
+| | `--barcode-tag`, `--quality-tag` | Override BC and QT. |
+| | `--no-sc`, `--sc-aux TAG`, `--no-sc-bkp` | Remove soft clips, naming or suppressing the backup tag. |
+| | `--reference FILE`, `--input-fmt-option OPT` | Reference and decoder options. |
 
-Reverse-strand records (`FLAG & 0x10`) have their SEQ reverse-complemented
-and QUAL reversed back to original-read orientation. Paired suffixes
-(`/1`, `/2`) are appended unless `-n` is set or the QNAME already ends
-with them.
+Reverse-strand reads return to original orientation. Mate suffixes are omitted
+with `-n`, `-1`, `-2` or `-o` unless forced with `-N`. Unlike upstream 1.25,
+replacing a missing-quality representative does not lose the next distinct
+name when the filter selects only one mate.
 
 ```bash
 # Split paired data into two files (name-sorted input):
@@ -824,12 +832,8 @@ follow-up PRs.
   key.
 - `samtools depth` requires identical `@SQ` ordering across all inputs and
   reports an error when they differ to avoid mislabelling columns.
-- `samtools fastq` requires **name-sorted** input when `-1`/`-2` are used
-  for paired-split output. Coordinate-sorted input is detected from the
-  `@HD SO:` field and falls back to writing every record through `-o` (or
-  to `-s` if only that is configured) with a warning to stderr. A second
-  pass that pairs records on disk for coordinate-sorted input may follow
-  in a later slice.
+- `samtools fastq` warns on coordinate-sorted input. Non-adjacent mates
+  are not joined. Use `samtools collate` before splitting paired output.
 
 ## What this unblocks
 
