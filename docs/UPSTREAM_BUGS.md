@@ -1858,3 +1858,11 @@ an alignment. The port opens the two files separately. The matrix compares
 BAI, CSI and CRAI against the oracle's `alignment##idx##index` syntax.
 `TestTviewCustomIndexUpstream` also moves a BAI out of the lookup path
 and verifies that the display still matches the original upstream window.
+
+## samtools depad can reuse previous bases for records without SEQ
+
+In 1.25, passing an aligned record with a query-consuming CIGAR and
+`SEQ=*` to `depad` can produce different output CIGARs depending on the
+preceding record. The port projects aligned columns using the CIGAR alone
+and leaves the sequence absent. Embedded references still require actual
+bases. See `TestDepadMissingSequence` and `TestDepadClipsOnly`.

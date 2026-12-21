@@ -16,6 +16,11 @@ import (
 // exposed here because the samtools CLI has no v3.1-output flag. A
 // caller needing v3.1 output uses cram.NewRecordWriterOpts directly.
 type CRAMWriteOptions struct {
+	// Version selects the output format. Zero selects CRAM 3.0.
+	Version cram.Version
+	// RecordsPerSlice sets the maximum record count per slice. Zero uses the writer default.
+	RecordsPerSlice int
+
 	// QualityBinning selects the lossy quality-binning scheme applied to
 	// each record's QUAL before encoding. The zero value, cram.BinningNone,
 	// disables binning and keeps the writer losslessly exact.
@@ -119,7 +124,7 @@ func (cw *cramWriter) WriteHeader(h *sam.Header) error {
 		cw.err = fmt.Errorf("alnio: CRAM output requires a SAM header")
 		return cw.err
 	}
-	rw, err := cram.NewRecordWriterOpts(cw.w, h, cram.WriterOptions{
+	rw, err := cram.NewRecordWriterOpts(cw.w, h, cram.WriterOptions{Version: cw.opts.Version, RecordsPerSlice: cw.opts.RecordsPerSlice,
 		Binning:           cw.opts.QualityBinning,
 		Reference:         cw.opts.Reference,
 		ReferenceProvider: cw.opts.ReferenceProvider,

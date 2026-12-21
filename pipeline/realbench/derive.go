@@ -15,7 +15,7 @@ import (
 const (
 	bamDerivations = NeedNameSortBAM | NeedFixmateBAM
 	bedDerivations = NeedBED4 | NeedBedGraph | NeedWindow | NeedBEDPE
-	allDerivations = bamDerivations | bedDerivations | NeedFastqPlain | NeedSampleRename | NeedNormGFF
+	allDerivations = bamDerivations | bedDerivations | NeedFastqPlain | NeedSampleRename | NeedNormGFF | NeedPadded
 )
 
 // deriveInputs synthesises the extra bed* inputs that a plain BED3 (the NIST
@@ -34,6 +34,7 @@ const (
 //     pairtopair / pairtobed.
 //   - BedGraph: a 4-column BedGraph (chrom start end value) derived from the
 //     BED3, for `bedtools unionbedg` (which SIGABRTs on a bare BED3).
+//   - PaddedBAM, PaddedSAM and PaddedRef: a window padded at real insertions.
 //   - SampleRename: a one-line sample-rename file for `bcftools reheader -s`.
 //
 // The samtoolsBin (a resolved samtools binary; upstream preferred, else ours)
@@ -54,6 +55,15 @@ func deriveInputs(in Inputs, dir, samtoolsBin string) (Inputs, error) {
 }
 
 func deriveInputsForNeeds(in Inputs, dir, samtoolsBin string, needs InputKind) (Inputs, error) {
+	if needs&NeedPadded != 0 && in.BAM != "" && in.Ref != "" {
+		in.PaddedBAM = filepath.Join(dir, "derived.padded.bam")
+		in.PaddedSAM = filepath.Join(dir, "derived.embedded.sam")
+		in.PaddedRef = filepath.Join(dir, "derived.padded.fa")
+		if err := derivePadded(in); err != nil {
+			return in, fmt.Errorf("deriving depad window: %w", err)
+		}
+	}
+
 	// Plain-FASTQ derivation: decompress Fastq1 into the scratch dir so the
 	// prinseq cells (both ours and upstream) read a plain FASTQ. prinseq-lite.pl
 	// 0.20.4 cannot read gzip, so feeding it the bgzipped R1 yields no output on

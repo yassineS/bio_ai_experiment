@@ -95,6 +95,7 @@ func (o AlignmentOutput) write(h *sam.Header, emit func(sam.Writer) error) error
 // Opening the output separately lets commands with multiple destinations
 // validate and open all of them before emitting a header.
 type alignmentDestination struct {
+	compressedSAM     bool
 	dst               io.Writer
 	format, reference string
 	level, threads    int
@@ -178,7 +179,7 @@ func (o AlignmentOutput) withDestination(use func(alignmentDestination) error) (
 		defer func() { err = errors.Join(err, z.Close()) }()
 		dst = z
 	}
-	return use(alignmentDestination{dst: dst, format: format, level: level, threads: o.Threads, reference: o.Reference})
+	return use(alignmentDestination{compressedSAM: compressSAM && format == "sam", dst: dst, format: format, level: level, threads: o.Threads, reference: o.Reference})
 }
 
 func (d alignmentDestination) write(h *sam.Header, emit func(sam.Writer) error) error {

@@ -66,7 +66,7 @@ Subcommands:
   phase         Phase haplotypes from heterozygous SNPs.
   targetcut     Emit FASTA slice of each aligned read.
   consensus     Call per-position consensus base (FASTA/FASTQ/pileup).
-  tview         Text/HTML alignment viewer (-d T | -d H).
+  tview         Interactive, text or HTML alignment viewer (-d C | T | H).
   help          Show this help.
   version       Show version.
 `

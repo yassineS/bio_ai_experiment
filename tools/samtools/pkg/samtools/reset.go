@@ -72,7 +72,7 @@ func Reset(path string, o ResetOptions) error {
 			if !o.KeepDuplicate {
 				flags &^= sam.FlagDuplicate
 			}
-			seq := resetSequence(rec.Seq, rec.Flag&sam.FlagReverse != 0)
+			seq := orientedSAMSequence(rec.Seq, rec.Flag&sam.FlagReverse != 0)
 			qual := rec.Qual
 			if rec.Flag&sam.FlagReverse != 0 {
 				slices.Reverse(qual)
@@ -83,40 +83,4 @@ func Reset(path string, o ResetOptions) error {
 			}
 		}
 	})
-}
-
-// SAM text enters htslib through the BAM nucleotide alphabet, including
-// numeric bases and uracil. Decode and orient it in a single pass.
-var resetNibbles = func() [256]byte {
-	table := seqNibble
-	table['U'], table['u'] = 8, 8
-	table['0'], table['1'], table['2'], table['3'] = 1, 2, 4, 8
-	return table
-}()
-
-func resetSequence(seq string, reverse bool) string {
-	const forward = "=ACMGRSVTWYHKDBN"
-	const complement = "=TGKCYSBAWRDMHVN"
-	if seq == "*" {
-		return seq
-	}
-	var b strings.Builder
-	if reverse {
-		b.Grow(len(seq))
-		for i := len(seq) - 1; i >= 0; i-- {
-			b.WriteByte(complement[resetNibbles[seq[i]]])
-		}
-		return b.String()
-	}
-	for i := 0; i < len(seq); i++ {
-		if seq[i] != forward[resetNibbles[seq[i]]] {
-			b.Grow(len(seq))
-			b.WriteString(seq[:i])
-			for ; i < len(seq); i++ {
-				b.WriteByte(forward[resetNibbles[seq[i]]])
-			}
-			return b.String()
-		}
-	}
-	return seq
 }

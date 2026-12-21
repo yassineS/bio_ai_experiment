@@ -1,6 +1,8 @@
 package main
 
 import (
+	"compress/gzip"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -142,6 +144,159 @@ cross	129	chr2	5	60	2M	chr1	3	0	GT	*
 			if got != upOut || gotErr != upErr {
 				t.Fatalf("got:\n%s\nstderr: %q\nwant:\n%s\nstderr: %q", got, gotErr, upOut, upErr)
 			}
+		})
+	}
+}
+
+func TestDepadCLIUpstream(t *testing.T) {
+	upstream, err := exec.LookPath("samtools")
+	if err != nil {
+		t.Skip("upstream samtools unavailable")
+	}
+	if v, _, _ := runSam(t, upstream, "--version-only"); !strings.HasPrefix(v, "1.25+") {
+		t.Skip("requires samtools 1.25")
+	}
+	ours := buildSamtoolsCLI(t)
+	path := filepath.Join(t.TempDir(), "padded.sam")
+	const data = "@SQ\tSN:x\tLN:1\nx\t0\tx\t1\t10\t1M\t*\t0\t0\tA\t*\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{}, {"-?"}, {"--input-fmt", "sam"}, {"--threads", "2"}, {"-o"}, {"-h"}, {"--invalid"}, {"--no-PG=1"}, {"--verbosity", "oops"},
+		{"--output-fmt", "unknown"}, {"--input-fmt-option", "bad=1"}, {"--output-fmt-option", "bad=1"},
+		{"--verbosity", "0", "--output-fmt", "sam,bad=1"},
+		{"--no-PG", "-SCsu", path}, {"--no-PG", "-s1", path}, {"--no-PG", "--output-fmt", "BAM", "-s", path},
+		{"--no-PG", "--output-fmt-option", "level=1", "-s", path},
+		{"--no-PG", "--input-fmt-option", "reference=unused", "-s", path},
+		{"--no-PG", "--input-fmt-option", "filter=mapq>20", "-s", path},
+		{"--no-PG", "--output-fmt=sam", path, "extra"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			argv := append([]string{"depad"}, args...)
+			wantOut, wantErr, wantCode := runSam(t, upstream, argv...)
+			gotOut, gotErr, gotCode := runSam(t, ours, argv...)
+			if gotCode != wantCode || gotOut != wantOut || gotErr != wantErr {
+				t.Fatalf("got %d %q %q, want %d %q %q", gotCode, gotOut, gotErr, wantCode, wantOut, wantErr)
+			}
+		})
+	}
+}
+
+func TestDepadOutputSelection(t *testing.T) {
+	bin := buildSamtoolsCLI(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "padded.sam")
+	const data = "@SQ\tSN:x\tLN:1\nx\t0\tx\t1\t10\t1M\t*\t0\t0\tA\t*\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, ext, magic string
+		flags            []string
+	}{
+		{"inferred", ".sam.gz", data, nil},
+		{"explicit", ".bam", data, []string{"--output-fmt", "sam.gz"}},
+		{"inline", ".sam", data, []string{"--output-fmt", "sam,level=1"}},
+		{"separate", ".sam", data, []string{"-s", "--output-fmt-option", "level=1"}},
+		{"binary", ".sam", "BAM\x01", []string{"-s", "--output-fmt", "bam"}},
+		{"raw", ".sam", "BAM\x01", []string{"-u"}},
+		{"cram", ".sam", "CRAM", []string{"-sC"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := filepath.Join(dir, tc.name+tc.ext)
+			args := append([]string{"depad", "--no-PG", "-o", dest}, tc.flags...)
+			stdout, stderr, code := runSam(t, bin, append(args, path)...)
+			if code != 0 || stdout != "" {
+				t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+			}
+			file, err := os.Open(dest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			var r io.Reader = file
+			if tc.magic != "CRAM" {
+				z, err := gzip.NewReader(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer z.Close()
+				r = z
+			}
+			got, err := io.ReadAll(r)
+			if err != nil || !strings.HasPrefix(string(got), tc.magic) {
+				t.Fatalf("output %q, err %v", got, err)
+			}
+		})
+	}
+}
+
+func TestDepadFastx(t *testing.T) {
+	bin := buildSamtoolsCLI(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "padded.sam")
+	const data = "@SQ\tSN:x\tLN:1\nx\t0\tx\t1\t10\t1M\t*\t0\t0\tA\t*\nq\t93\t*\t0\t0\t*\t*\t0\t0\tACG\t!34\tBC:Z:AT\tXY:Z:GC\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const fa = ">x\nA\n>q\nCGT\n"
+	const fq = "@x\nA\n+\nB\n@q\nCGT\n+\n43!\n"
+	for _, tc := range []struct {
+		ext, want string
+		flags     []string
+	}{
+		{".fa", fa, nil}, {".fasta.gz", fa, nil}, {".fq.gz", fq, []string{"--output-fmt-option", "level=1"}}, {".fastq", fq, nil},
+		{"", fq, []string{"--output-fmt", "fq.gz"}},
+		{"", fa, []string{"--output-fmt", "fa"}},
+		{"", ">x\nA\n>q\tBC:Z:AT\tXY:Z:GC\nCGT\n", []string{"--output-fmt", "fasta,fastq_aux"}},
+		{"", "@x 0:N:0:0\nA\n+\nB\n@q/1 1:N:0:GC\tBC:Z:AT\nCGT\n+\n43!\n", []string{"--output-fmt", "fastq,fastq_rnum,fastq_casava,fastq_barcode=XY", "--output-fmt-option", "fastq_aux=BC"}},
+	} {
+		t.Run(tc.ext+strings.Join(tc.flags, " "), func(t *testing.T) {
+			args := append([]string{"depad", "--no-PG"}, tc.flags...)
+			dest := filepath.Join(dir, "reads"+tc.ext)
+			if tc.ext != "" {
+				args = append(args, "-o", dest)
+			}
+			args = append(args, path)
+			check := func(bin string) {
+				t.Helper()
+				got, stderr, code := runSam(t, bin, args...)
+				if code != 0 {
+					t.Fatalf("%s exit %d: %s", bin, code, stderr)
+				}
+				if tc.ext != "" {
+					if got != "" {
+						t.Fatalf("unexpected stdout %q", got)
+					}
+					data, err := os.ReadFile(dest)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got = string(data)
+					if strings.HasSuffix(tc.ext, ".gz") {
+						z, err := gzip.NewReader(strings.NewReader(got))
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer z.Close()
+						data, err = io.ReadAll(z)
+						if err != nil {
+							t.Fatal(err)
+						}
+						got = string(data)
+					}
+				}
+				if got != tc.want {
+					t.Fatalf("%s got %q, want %q", bin, got, tc.want)
+				}
+			}
+			if upstream, err := exec.LookPath("samtools"); err == nil {
+				if v, _, _ := runSam(t, upstream, "--version-only"); strings.HasPrefix(v, "1.25+") {
+					check(upstream)
+				}
+			}
+			check(bin)
 		})
 	}
 }

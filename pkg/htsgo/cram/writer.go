@@ -338,6 +338,10 @@ func NewRecordWriterVersion(w io.Writer, h *sam.Header, version Version) (*Recor
 // provenance in the SAM header, so it lives here rather than in a
 // post-construction setter.
 type WriterOptions struct {
+	// RecordsPerSlice sets the record limit for each single-slice container.
+	// Zero uses the default of 10,000 records.
+	RecordsPerSlice int
+
 	// Version selects the CRAM format version (v3.0 or v3.1). The zero
 	// value, VersionV30, is the default.
 	Version Version
@@ -410,6 +414,12 @@ func NewRecordWriterOpts(w io.Writer, h *sam.Header, opts WriterOptions) (*Recor
 		// taken so the caller's header is left untouched.
 		h = headerWithBinningProvenance(h, opts.Binning)
 	}
+	if opts.RecordsPerSlice < 0 || opts.RecordsPerSlice > (1<<31-1)/512 {
+		return nil, fmt.Errorf("cram: invalid record limit %d", opts.RecordsPerSlice)
+	}
+	if opts.RecordsPerSlice == 0 {
+		opts.RecordsPerSlice = defaultRecordsPerSlice
+	}
 	rw := &RecordWriter{
 		w:               w,
 		header:          h,
@@ -419,7 +429,7 @@ func NewRecordWriterOpts(w io.Writer, h *sam.Header, opts WriterOptions) (*Recor
 		referencePath:   opts.ReferencePath,
 		encodeThreads:   resolveEncodeThreads(opts.EncodeThreads),
 		refIndex:        make(map[string]int32, len(h.Refs)),
-		recordsPerSlice: defaultRecordsPerSlice,
+		recordsPerSlice: opts.RecordsPerSlice,
 		bufRefID:        refIDUnset,
 	}
 	for i, ref := range h.Refs {

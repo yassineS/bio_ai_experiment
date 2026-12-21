@@ -49,6 +49,7 @@ samtools fastq    [options] <in.bam|in.sam>
 samtools bam2fq   [options] <in.bam|in.sam>   # alias for fastq
 samtools markdup  [options] <in.bam> <out.bam>
 samtools stats    [options] <in.bam|in.sam> [region ...]
+samtools depad    [options] <in.sam|in.bam|in.cram>
 samtools tview    [options] <in.bam|in.cram> [ref.fasta]
 samtools head      [options] [in.sam|in.bam|in.cram]
 samtools samples   [options] <input> [...]
@@ -108,7 +109,22 @@ and exits with status 1.
 Convert padded alignments to ungapped coordinates. Use `-T padded.fa`
 to update dictionary lengths and translate mates on other contigs.
 Embedded reference records also work, but leave dictionary lengths
-unchanged. Output defaults to BAM on stdout. Use `-s` for SAM.
+unchanged. When SAM has no sequence dictionary, the padded FASTA supplies it.
+Missing FASTA entries generate diagnostics. Conversion fails if a read or
+its mate needs a missing entry.
+
+Output defaults to BAM on stdout. Use `-s` for SAM, `-1` for fast BAM
+compression, `-u` for uncompressed BAM or `-C` for self-contained CRAM.
+The CRAM writer defaults to 3.1 and accepts `version=3.0` and
+`seqs_per_slice=N` through `--output-fmt-option`. The padded reference
+cannot serve as the reference for the ungapped output. `--write-index`
+creates a CSI for BAM or BGZF SAM, or a CRAI for CRAM. A custom BAI path
+can be supplied as `-o reads.bam##idx##reads.bai`.
+
+The real-data comparisons build a 100 kb window starting at the first
+mapped read. They place gaps at observed insertions and treat primary
+first segments and unpaired reads as single-end alignments. The tests
+compare external and embedded references, filtered CRAM and FASTQ output.
 
 ### `samtools checksum`
 

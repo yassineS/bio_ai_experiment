@@ -20,6 +20,11 @@ func TestDepadCigar(t *testing.T) {
 		{"join preceding pads", "A---CTGA", "CTGA", "1D4M", "3P4M", 4},
 		{"reference begins with gaps", "---ACT", "AACT", "4M", "1P1I3M", 3},
 		{"pad between insertions", "A---TG-C", "AATGAC", "2M1D3M1D1M", "1M1I1P1I3M", 1},
+		{"literal hyphen is N", "---AT", "GC-CC", "5M", "3I2M", 1},
+		{"equals over gap", "---AT", "GC=CC", "5M", "2I1P2M", 1},
+		{"equals over base", "ATA", "A=A", "3M", "1M1D1M", 1},
+		{"deletions without sequence", "ATA", "", "3D", "3D", 1},
+		{"last column in trailing gap", "ATA--", "C", "1M", "1P1I", 5},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -55,6 +60,56 @@ func TestDepadPaddedSequence(t *testing.T) {
 		if string(got) != "A-T-CGTA" {
 			t.Errorf("padded sequence = %q, want %q", got, "A-T-CGTA")
 		}
+	}
+}
+
+func TestDepadMissingSequence(t *testing.T) {
+	cigar, err := sam.ParseCigar("2S1=1X1D2M1S")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &sam.Record{Pos: 1, Cigar: cigar}
+	got, err := depadCigar(rec, []byte("A--TG"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.String() != "2S1M1I1P2M1S" || rec.SeqLength() != 0 {
+		t.Errorf("got CIGAR %s and SEQ %q, want 2S1M1I1P2M1S and absent SEQ", got, rec.Seq)
+	}
+	if _, err := paddedSequence(rec); err == nil {
+		t.Error("accepted embedded reference with missing sequence")
+	}
+}
+
+func TestDepadPaddedSequenceAlphabet(t *testing.T) {
+	cigar, err := sam.ParseCigar("10M")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &sam.Record{Seq: "u-0=1.2r3X", Cigar: cigar}
+	got, err := paddedSequence(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "TNA-CNGRTN" {
+		t.Errorf("padded sequence = %q, want %q", got, "TNA-CNGRTN")
+	}
+}
+
+// With no aligned columns there is no first operator to infer from the read.
+// Preserve the clips once even when the alignment starts inside a gap.
+func TestDepadClipsOnly(t *testing.T) {
+	cigar, err := sam.ParseCigar("2H3S1H")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &sam.Record{Pos: 3, Seq: "ACT", Cigar: cigar}
+	got, err := depadCigar(rec, []byte("A--T"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.String() != "2H3S1H" {
+		t.Errorf("CIGAR = %s, want 2H3S1H", got)
 	}
 }
 

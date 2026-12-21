@@ -29,10 +29,17 @@ import (
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
 )
 
-// paddedSequence expands a padded alignment into one byte per aligned column.
-// Clipped bases are skipped and deletions and reference skips become gaps.
+// paddedSequence reconstructs an embedded reference, which needs actual bases.
 func paddedSequence(rec *sam.Record) ([]byte, error) {
-	if rec.Cigar.QueryLength() != rec.SeqLength() {
+	return paddedColumns(rec, false)
+}
+
+// paddedColumns skips clips and represents deletions and reference skips as
+// gaps. Ordinary reads may have SEQ=* (e.g. secondary alignments). In that
+// case M, = and X still establish which columns consume query bases.
+func paddedColumns(rec *sam.Record, allowMissing bool) ([]byte, error) {
+	missing := allowMissing && rec.SeqLength() == 0
+	if !missing && rec.Cigar.QueryLength() != rec.SeqLength() {
 		return nil, fmt.Errorf("read %q has inconsistent SEQ and CIGAR lengths", rec.QName)
 	}
 	aligned := make([]byte, 0, rec.Cigar.ReferenceLength())
@@ -41,12 +48,15 @@ func paddedSequence(rec *sam.Record) ([]byte, error) {
 		length := int(op.Length())
 		switch op.Op() {
 		case sam.CigarMatch, sam.CigarEqual, sam.CigarMismatch:
+			if missing {
+				// Zero marks an occupied column of unknown identity. Only
+				// '-' counts as a gap when projecting onto the reference.
+				aligned = aligned[:len(aligned)+length]
+				continue
+			}
 			for range length {
-				base := rec.SeqBaseAt(queryPos)
+				base := samSequenceBase(rec.SeqBaseAt(queryPos))
 				queryPos++
-				if base >= 'a' && base <= 'z' {
-					base -= 'a' - 'A'
-				}
 				// Samtools represents both gaps and BAM base code 0 with zero.
 				if base == '=' {
 					base = '-'
@@ -77,7 +87,7 @@ func depadCigar(rec *sam.Record, paddedRef []byte) (sam.Cigar, error) {
 		int64(rec.Cigar.ReferenceLength()) > int64(len(paddedRef))-rec.Pos+1 {
 		return nil, fmt.Errorf("read %q lies outside padded reference %q at position %d", rec.QName, rec.RName, rec.Pos)
 	}
-	aligned, err := paddedSequence(rec)
+	aligned, err := paddedColumns(rec, true)
 	if err != nil {
 		return nil, err
 	}

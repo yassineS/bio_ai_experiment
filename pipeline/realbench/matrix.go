@@ -120,6 +120,14 @@ func samtoolsCells() []CellSpec {
 		{Tool: t, Name: "samtools_calmd", Subcommand: "calmd", Need: NeedBAM | NeedRef, Post: PostStdout,
 			OurArgs: []string{"calmd", phBAM, phRef}},
 
+		// Reconstruct the same gapped alignment from external and embedded references.
+		{Tool: t, Name: "samtools_depad_cram", Subcommand: "depad filtered CRAM output", Need: NeedPadded, Post: PostViewSAM, WriteOut: ".cram", NeedsCRAMEnv: true,
+			OurArgs: []string{"depad", "--no-PG", "--reference", phPaddedRef, "--verbosity", "0", "--input-fmt-option", "filter=mapq>=20", "-C", "--output-fmt-option", "version=3.1", "--write-index", "-o", phOut, phPaddedBAM}},
+		stdout(t, "samtools_depad_fastq", "depad FASTQ output", NeedPadded, "depad", "--no-PG", "-T", phPaddedRef, "--output-fmt", "fastq", phPaddedBAM),
+		stdout(t, "samtools_depad", "depad -T -s", NeedPadded, "depad", "--no-PG", "-T", phPaddedRef, "-s", phPaddedBAM),
+		{Tool: t, Name: "samtools_depad_embedded", Subcommand: "depad embedded reference", Need: NeedPadded, Post: PostViewSAM, WriteOut: ".bam",
+			OurArgs: []string{"depad", "--no-PG", "-S", "-1", "-o", phOut, phPaddedSAM}},
+
 		// consensus.
 		stdout(t, "samtools_consensus_fa", "consensus -f fasta", NeedBAM, "consensus", "-f", "fasta", phBAM),
 		stdout(t, "samtools_consensus_pileup", "consensus -f pileup", NeedBAM, "consensus", "-f", "pileup", phBAM),

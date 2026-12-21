@@ -169,6 +169,18 @@ func init() {
 	Register(mkSam("checksum", "checksum_fields", InputBAM, ByteExact, "-PCMOqvT", "-N", "1000", "-t", "*", "-F", "SUPPLEMENTARY", "{bam}"))
 	Register(mkSam("checksum", "checksum_all", InputCRAM, ByteExact, "--all", "--threads", "2", "--input-fmt-option", "reference={fasta}", "{cram}"))
 	Register(mkSam("checksum", "checksum_legacy", InputBAM, ByteExact, "-VB", "-M", "--flag-mask", "0xfff", "{bam}"))
+	depadHelp := mkSam("depad", "depad_help", InputNone, ByteExact, "-?")
+	depadHelp.ExpectedExit = 1
+	Register(depadHelp)
+	Register(mkSam("depad", "depad_uncompressed", InputSAM, BAMDecoded, "-S", "-u", "--no-PG", "-T", "{fasta}", "{sam}"))
+	Register(mkSam("depad", "depad_cram", InputBAM, BAMDecoded, "-C", "--no-PG", "--reference", "{fasta}", "--verbosity", "0", "{bam}"))
+	Register(mkSam("depad", "depad_filtered", InputCRAM, ByteExact, "--input-fmt-option", "filter=mapq>=20 && !flag.dup", "--input-fmt-option", "decode_md=0", "--input-fmt-option", "nthreads=2", "--output-fmt", "sam", "--no-PG", "-T", "{fasta}", "{cram}"))
+	Register(mkSam("depad", "depad_bgzf_sam", InputBAM, BGZFDecoded, "--no-PG", "-T", "{fasta}", "--output-fmt", "sam,level=1", "{bam}"))
+	Register(mkSam("depad", "depad_fastq", InputBAM, ByteExact, "--no-PG", "-T", "{fasta}", "--output-fmt", "fastq,fastq_rnum", "--output-fmt-option", "fastq_aux=RG", "{bam}"))
+	Register(mkSam("depad", "depad_fasta", InputBAM, ByteExact, "--no-PG", "--reference", "{fasta}", "--output-fmt", "fasta", "{bam}"))
+	depadFile := mkSam("depad", "depad_indexed", InputBAM, BAMDecoded, "--no-PG", "--write-index", "-o", "{out}.bam", "--output-fmt", "bam", "--output-fmt-option", "level=2", "-T", "{fasta}", "{bam}")
+	depadFile.OutputFiles = []string{".bam"}
+	Register(depadFile)
 	Register(mkSam("depad", "depad_bam", InputBAM, BAMDecoded, "--no-PG", "-1", "-T", "{fasta}", "{bam}"))
 	Register(mkSam("depad", "depad_text", InputBAM, ByteExact, "--no-PG", "-s", "--reference", "{fasta}", "{bam}"))
 	Register(mkSam("cram-size", "cram_size", InputCRAM, ByteExact, "{cram}"))
