@@ -81,6 +81,16 @@ contig preserves its slot. The port accepts additional references but
 rejects a shorter dictionary because it could leave invalid record IDs.
 Upstream permits shrinking the dictionary without inspecting the records.
 
+### `samtools cat`
+
+Concatenate BAM files or CRAM files without sorting. Paths from `-b FILE`
+precede positional paths. Use `-h FILE` to supply a replacement header.
+For indexed CRAM, `-q` prints the path, count and inclusive container bounds.
+Use `-r '#:0-2'` for the first three containers, or `-r chr20:61000-62000`
+for exact overlaps. Add `-f` to copy complete overlapping containers.
+Parts (`-p N/M`) are one-based and split on container boundaries, including
+when no region is provided (see [upstream bugs](../../docs/UPSTREAM_BUGS.md)).
+
 ### `samtools fixmate`
 
 Use `samtools fixmate -m names.bam fixed.bam` on name-grouped input.

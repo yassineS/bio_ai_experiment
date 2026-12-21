@@ -162,6 +162,8 @@ func samtoolsCells() []CellSpec {
 			OurArgs: []string{"reheader", "--no-PG", "--command", editHeader, phCRAM}},
 		{Tool: t, Name: "samtools_cat", Subcommand: "cat", Need: NeedBAM, Post: PostViewSAM,
 			OurArgs: []string{"cat", "-o", phOut, phBAM}, WriteOut: ".bam"},
+		stdout(t, "samtools_cat_counts", "cat CRAM containers", NeedCRAM, "cat", "-q", phCRAM),
+		{Tool: t, Name: "samtools_cat_range", Subcommand: "cat CRAM first container", Need: NeedCRAM | NeedRef, Post: PostViewSAM, NeedsCRAMEnv: true, OurArgs: []string{"cat", "--no-PG", "-r", "#:0", "-o", phOut, phCRAM}, WriteOut: ".cram"},
 		{Tool: t, Name: "samtools_merge", Subcommand: "merge", Need: NeedBAM, Post: PostViewSAM,
 			OurArgs: []string{"merge", "-f", phOut, phBAM}, WriteOut: ".bam"},
 

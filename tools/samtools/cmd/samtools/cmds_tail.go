@@ -244,97 +244,84 @@ func runDict(args []string) int {
 
 // ----- cat --------------------------------------------------------------
 
-const catUsage = `samtools cat - concatenate BAMs (no re-sort).
-
-Usage:
-  samtools cat [options] <in1.bam> [<in2.bam> ...]
-
-Options:
-  -h FILE             Header override (SAM text).
-  -o, --output PATH   Output BAM path (default stdout).
-  -b FILE-LIST        File of BAM paths, one per line.
-      --threads N     Accepted; ignored.
-      --help          Show this help.
-      --version       Show version.
+const catUsage = `Usage: samtools cat [options] <in1.bam> [...] or <in1.cram> [...]
+  -b FILE   Read input names from FILE before command-line files
+  -h FILE   Use the alignment header from FILE
+  -o FILE   Write concatenated alignments to FILE
+  -r REG    CRAM region or inclusive zero-based #:START-END container range
+  -p N/M    Select part N of M, numbered from one
+  -f        Copy overlapping containers without clipping to the region
+  -q        Report indexed CRAM container counts
+  --no-PG   Suppress the new program record
+  --output-fmt-option OPT
+  --verbosity INT
 `
 
 func runCat(args []string) int {
 	fs := flag.NewFlagSet("samtools cat", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	var (
-		hdrPath  string
-		outPath  string
-		fofn     string
-		threads  int
-		showHelp bool
-		showVer  bool
-	)
-	fs.StringVar(&hdrPath, "h", "", "")
+	fs.Usage = func() { fmt.Fprint(fs.Output(), catUsage) }
+	var o samtools.CatOptions
+	var outPath string
+	var lists multiString
+	fs.StringVar(&o.HeaderOverride, "h", "", "")
+	fs.Var(&lists, "b", "Input list")
 	cliflag.StringVar(fs, &outPath, "o", "output", "", "")
-	fs.StringVar(&fofn, "b", "", "")
-	cliflag.IntVar(fs, &threads, "@", "threads", 0, "")
-	// Upstream cat (bam_cat.c getopt "h:o:b:r:p:qf") accepts a few flags this
-	// port does not act on. Register them as accepted stubs so legacy command
-	// lines and bundled clusters parse:
-	//   -r REG    restrict output to a region (accepted no-op; v1 concatenates
-	//             whole files)
-	//   -p FILE   add a partial-cat @PG header (accepted no-op)
-	//   -q        suppress @PG-merge warnings (accepted no-op)
-	//   -f        fast mode: concatenate compressed blocks verbatim (accepted)
-	var (
-		catRegion string
-		catPart   string
-		catQuiet  bool
-		catFast   bool
-	)
-	fs.StringVar(&catRegion, "r", "", "")
-	fs.StringVar(&catPart, "p", "", "")
-	fs.BoolVar(&catQuiet, "q", false, "")
-	fs.BoolVar(&catFast, "f", false, "")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-
+	cliflag.IntVar(fs, &o.Threads, "@", "threads", 0, "")
+	fs.StringVar(&o.Region, "r", "", "")
+	fs.StringVar(&o.Part, "p", "", "")
+	fs.BoolVar(&o.Query, "q", false, "")
+	fs.BoolVar(&o.Fast, "f", false, "")
+	noPG := fs.Bool("no-PG", false, "")
+	fs.Int("verbosity", 3, "")
+	fs.Func("output-fmt-option", "Format option", func(s string) error {
+		key, value, err := parseCountFormat(s)
+		if err != nil {
+			return err
+		}
+		if key == "reference" {
+			o.Reference = value
+		}
+		return nil
+	})
+	help, ver := fs.Bool("help", false, ""), fs.Bool("version", false, "")
 	if err := cliflag.Parse(fs, args); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprint(os.Stderr, catUsage)
-		return 2
+		return 1
 	}
-	_ = catRegion
-	_ = catPart
-	_ = catQuiet
-	_ = catFast
-	if showHelp {
+	if *help || len(args) == 0 {
 		fmt.Print(catUsage)
 		return 0
 	}
-	if showVer {
+	if *ver {
 		fmt.Println(version)
 		return 0
 	}
-	paths := append([]string{}, fs.Args()...)
-	if fofn != "" {
-		extra, err := samtools.LoadFOFN(fofn)
+	var paths []string
+	for _, file := range lists {
+		files, err := samtools.LoadFOFN(file)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "samtools cat: %v\n", err)
+			fmt.Fprintln(os.Stderr, "samtools cat:", err)
 			return 1
 		}
-		paths = append(paths, extra...)
+		paths = append(paths, files...)
 	}
+	paths = append(paths, fs.Args()...)
 	if len(paths) == 0 {
-		fmt.Fprint(os.Stderr, catUsage)
-		return 2
-	}
-	out, err := openOut(outPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools cat: %v\n", err)
+		fs.Usage()
 		return 1
 	}
-	defer out.Close()
-	if err := samtools.CatFiles(paths, out, samtools.CatOptions{
-		HeaderOverride: hdrPath,
-		Threads:        threads,
-	}); err != nil {
-		fmt.Fprintf(os.Stderr, "samtools cat: %v\n", err)
+	if !*noPG {
+		o.Command = strings.Join(append([]string{os.Args[0], "cat"}, args...), " ")
+		o.Version = version
+	}
+	if o.Query && strings.HasSuffix(paths[0], ".cram") {
+		outPath = ""
+	}
+	out, err := openOut(outPath)
+	if err == nil {
+		err = errors.Join(samtools.CatFiles(paths, out, o), out.Close())
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "samtools cat:", err)
 		return 1
 	}
 	return 0

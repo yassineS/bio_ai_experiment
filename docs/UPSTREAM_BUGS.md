@@ -1866,3 +1866,16 @@ In 1.25, passing an aligned record with a query-consuming CIGAR and
 preceding record. The port projects aligned columns using the CIGAR alone
 and leaves the sequence absent. Embedded references still require actual
 bases. See `TestDepadMissingSequence` and `TestDepadClipsOnly`.
+
+## samtools cat ignores standalone CRAM part boundaries
+
+In 1.25, `cat -p 1/2` on a 209-container chr20 CRAM copied all 2,085,708
+records and `-p 2/2` copied none. In `bam_cat.c`, the initial offsets
+are both zero unless a region is supplied, and the end-offset check is
+guarded by the presence of a region. The port subdivides the full indexed
+container range when no region was given. See `TestCatCRAMPartitions`.
+
+## samtools fixmate advertises an unregistered long option
+
+In 1.25, `fixmate --sanitize off` fails even though the usage lists that
+spelling for `-z off`. The port registers both names for the same option.

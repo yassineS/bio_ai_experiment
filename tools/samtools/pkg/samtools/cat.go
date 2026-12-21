@@ -15,9 +15,10 @@ import (
 // All inputs must share the same @SQ table (we accept the union but
 // reject contradictions).
 type CatOptions struct {
+	Command, Version, Region, Part, Reference string
+	Query, Fast                               bool
 	// HeaderOverride, when non-empty, replaces the header parsed from
-	// the first input. The override file must be a SAM header text file
-	// (matches upstream's `-h FILE`).
+	// the first input. The override can be a SAM, BAM or CRAM header.
 	HeaderOverride string
 	// Threads is accepted for upstream-CLI compatibility; ignored.
 	Threads int
@@ -49,15 +50,17 @@ func Cat(inputs []io.Reader, out io.Writer, opts CatOptions) error {
 			return err
 		}
 		defer f.Close()
-		raw, err := io.ReadAll(f)
-		if err != nil {
-			return err
-		}
-		newHdr, err := sam.ParseHeaderText(string(raw))
+		newHdr, err := readReplacement(f)
 		if err != nil {
 			return err
 		}
 		hdr = newHdr
+	}
+	for _, br := range readers {
+		mergeCatGroups(hdr, br.Header())
+	}
+	if opts.Command != "" {
+		addAlignmentProgram(hdr, opts.Command, opts.Version)
 	}
 
 	// Cross-check that every input shares the @SQ table with the chosen
@@ -175,9 +178,58 @@ func sameRefTable(a, b []sam.Reference) bool {
 	return true
 }
 
+// mergeCatGroups extends the header by ID. CRAM stores read group numbers,
+// so a different ordinal requires transcoding rather than copying payloads.
+func mergeCatGroups(dst, src *sam.Header) bool {
+	ids := make(map[string]int, len(dst.ReadGroups))
+	for i, g := range dst.ReadGroups {
+		ids[g.ID] = i
+	}
+	moved := false
+	for i, g := range src.ReadGroups {
+		j, ok := ids[g.ID]
+		if !ok {
+			j = len(dst.ReadGroups)
+			ids[g.ID] = j
+			dst.ReadGroups = append(dst.ReadGroups, g)
+			fields := append([]sam.HeaderField{{Tag: "ID", Value: g.ID}}, g.Extra...)
+			dst.Lines = append(dst.Lines, sam.HeaderLine{Tag: "RG", Fields: fields})
+		}
+		moved = moved || j != i
+	}
+	return moved
+}
+
 // CatFiles is the high-level CLI entry point: opens each path, runs Cat,
 // and closes the inputs. The output writer is owned by the caller.
 func CatFiles(paths []string, out io.Writer, opts CatOptions) error {
+	// A pipe cannot be reopened for the header pass. Stage only stdin,
+	// leaving ordinary file inputs on the direct container-copy path.
+	for i, p := range paths {
+		if p != "-" {
+			continue
+		}
+		tmp, err := os.CreateTemp("", "samtools-cat-*")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(tmp.Name())
+		_, err = io.Copy(tmp, os.Stdin)
+		if err = errors.Join(err, tmp.Close()); err != nil {
+			return err
+		}
+		paths = append([]string(nil), paths...)
+		paths[i] = tmp.Name()
+	}
+	if len(paths) > 0 && paths[0] != "-" {
+		isCRAM, err := pathIsCRAM(paths[0])
+		if err != nil {
+			return err
+		}
+		if isCRAM {
+			return catCRAMFiles(paths, out, opts)
+		}
+	}
 	readers := make([]io.Reader, 0, len(paths))
 	closers := make([]io.Closer, 0, len(paths))
 	for _, p := range paths {
