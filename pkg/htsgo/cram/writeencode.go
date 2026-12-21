@@ -631,7 +631,7 @@ func (e *recordEncoder) encodeMate(rec *sam.Record) error {
 // from an htslib-written CRAM. To stay byte-exact with upstream's decoded
 // output, this pass reproduces htslib's decision:
 //
-//   - It considers only exactly-two-record groups sharing a QNAME within the
+//   - It considers the first attachable pair sharing a QNAME within the
 //     slice, both primary (not secondary/supplementary) and mapped, one READ1
 //     and one READ2, on the same reference, with matching mate flags and
 //     mate-position cross-references — the records htslib keeps attached.
@@ -648,26 +648,22 @@ func (e *recordEncoder) encodeMate(rec *sam.Record) error {
 // For a qualifying pair it assigns each record the value htslib's decoder
 // would reconstruct (see the tie-break at cram_decode.c ~2217-2238).
 func (e *recordEncoder) computeTLenOverrides(records []*sam.Record) {
-	// Group primary mapped records by read name, remembering slice order.
-	byName := make(map[string][]int)
-	for i, rec := range records {
-		if rec.Flag&(sam.FlagSecondary|sam.FlagSupplementary) != 0 {
+	// A duplicate end stays detached without displacing the first candidate.
+	// A nil entry means both ends were already attached.
+	byName := make(map[string]*sam.Record)
+	for _, cr := range records {
+		if cr.Flag&(sam.FlagSecondary|sam.FlagSupplementary) != 0 {
 			continue
 		}
-		if rec.Flag&sam.FlagUnmapped != 0 || rec.Pos <= 0 {
+		if cr.Flag&sam.FlagUnmapped != 0 || cr.Pos <= 0 {
 			continue
 		}
-		byName[rec.QName] = append(byName[rec.QName], i)
-	}
-	for _, idxs := range byName {
-		if len(idxs) != 2 {
-			continue // htslib detaches names with secondaries/odd multiplicity.
+		p, seen := byName[cr.QName]
+		if !seen {
+			byName[cr.QName] = cr
+			continue
 		}
-		// p is the earlier (lower-index) record — htslib's upstream mate, the
-		// one it marks MATE_DOWNSTREAM and processes first on decode — and cr
-		// the later record.
-		p, cr := records[idxs[0]], records[idxs[1]]
-		if !equalStartAttachedPair(p, cr) {
+		if p == nil || !equalStartAttachedPair(p, cr) {
 			continue
 		}
 		aleft := p.Pos // equal for both records.
@@ -687,6 +683,7 @@ func (e *recordEncoder) computeTLenOverrides(records []*sam.Record) {
 		if cr.TLen != sign*span || p.TLen != -sign*span {
 			continue
 		}
+		byName[cr.QName] = nil
 
 		// htslib's decode tie-break (cram_decode.c) applied to p, the record it
 		// starts the cross-reference walk from. left_cnt is 2 (both share the

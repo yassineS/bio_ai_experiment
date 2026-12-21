@@ -128,6 +128,17 @@ func TestEqualPosMateTLenOverrideAttachGate(t *testing.T) {
 	}
 }
 
+func TestDuplicateMateTLen(t *testing.T) {
+	a := mkMateRec("pair", "chr20", 89022, "2M", "AA", 163, 89022, -3)
+	b := mkMateRec("pair", "chr20", 89022, "3M", "AAA", 83, 89022, 3)
+	a2, b2 := *a, *b
+	e := recordEncoder{version: VersionV30}
+	e.computeTLenOverrides([]*sam.Record{a, &a2, b, &b2})
+	if len(e.tlenOverride) != 2 || e.tlenOverride[a] != 3 || e.tlenOverride[b] != -3 {
+		t.Fatalf("expected only first pair to be re-signed: %v", e.tlenOverride)
+	}
+}
+
 // TestEqualPosMateRoundTrip encodes a slice holding both a placed-unmapped read
 // below the mapped reads (BUG 1) and an equal-position mate pair (BUG 2), then
 // decodes it and checks every record survives and the pair's TLEN matches
