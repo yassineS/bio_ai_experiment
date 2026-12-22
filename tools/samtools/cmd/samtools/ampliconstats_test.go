@@ -70,6 +70,11 @@ pairB	147	toyB	15	60	12M	=	8	-19	AAAAAAAAAAAA	*	RG:Z:g
 			file: true,
 		},
 		{
+			name: "inline format and input expression", bed: singleBed,
+			sampleCoord: "FTCOORD\tinput0\t1\t15,32,1,0\n",
+			args:        []string{"--input-fmt", "sam,decode_md=0", "--input-fmt-option", "filter=flag.paired", "--pos-margin", "2", "--tcoord-min-count", "1"},
+		},
+		{
 			name: "single reference output", bed: singleBed,
 			sampleCoord: "FTCOORD\tinput0\t1\t15,32,1,0\n",
 			args:        []string{"-S", "-m2", "-c1", "-a1", "-l17"},
@@ -118,6 +123,15 @@ pairB	147	toyB	15	60	12M	=	8	-19	AAAAAAAAAAAA	*	RG:Z:g
 				return lines
 			}
 			want, got := run(upstream), run(ours)
+			// 1.25 advertises -I and --required-flag/--filter-flag but
+			// only accepts their alternative spellings. Test the documented
+			// forms against the corresponding supported upstream invocation.
+			if tt.name == "paired filters and file output" {
+				tt.args = []string{"-m2", "--required-flag", "PAIRED", "--filter-flag", "SECONDARY", "--filter-flag", "QCFAIL", "-c1", "-I", "SAM"}
+				if strings.Join(run(ours), "\n") != strings.Join(want, "\n") {
+					t.Fatal("documented aliases changed report")
+				}
+			}
 			for i := range min(len(got), len(want)) {
 				if got[i] != want[i] {
 					t.Fatalf("report line %d differs\ngot  %q\nwant %q", i+1, got[i], want[i])

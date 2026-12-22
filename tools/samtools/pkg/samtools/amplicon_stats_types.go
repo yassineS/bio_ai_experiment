@@ -2,6 +2,7 @@ package samtools
 
 // AmpliconStatsOptions controls the per-sample and combined coverage reports.
 type AmpliconStatsOptions struct {
+	Input                                                      AlignmentInput
 	Require, Filter                                            int
 	Margin, MaxAmp, MaxLen, TLENAdjust, MinCount, Bin, Threads int
 	Depths                                                     []int

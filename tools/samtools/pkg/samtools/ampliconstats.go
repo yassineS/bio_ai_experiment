@@ -177,15 +177,9 @@ func AmpliconStats(bed string, inputs []string, o AmpliconStatsOptions, w io.Wri
 	var refs []*ampRef
 	var local, combined []*ampStats
 	for i, path := range inputs {
-		rd, err := alnio.OpenReaderThreaded(path, o.Reference, o.Threads)
+		rd, err := o.Input.open(path, o.Reference, o.Threads)
 		if err != nil {
 			return err
-		}
-		if o.Reference == "" {
-			if err := attachLocalReference(rd); err != nil {
-				rd.Close()
-				return err
-			}
 		}
 		if i == 0 {
 			refs, err = statsReferences(rd.Header(), b, o)

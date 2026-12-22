@@ -254,7 +254,8 @@ func reportAmpStats(w io.Writer, o AmpliconStatsOptions, name string, combined b
 	heading("READS", "Absolute matching read counts per amplicon.")
 	reads := func(c ampColumn) float64 { return float64(c.reads) }
 	row("READS", name, 0, reads)
-	row("VDEPTH", name, 0, func(c ampColumn) float64 { return math.Trunc(c.full) })
+	// Convert through an integer like upstream so fractions in (-1, 0) print as 0.
+	row("VDEPTH", name, 0, func(c ampColumn) float64 { return float64(int(c.full)) })
 	moments("READS", 1, reads, func(c ampColumn) float64 { return c.reads2 })
 
 	heading("RPERC", "Read percentage of distribution between amplicons.")

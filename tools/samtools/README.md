@@ -225,6 +225,12 @@ and SAM, BAM or CRAM inputs. Group alternate forward entries before their
 reverse entries. Use `-d 1,10` to report multiple depth thresholds and
 `-s` to use read-group sample names.
 
+Use `--input-fmt cram,decode_md=0` for inline decoder settings or
+`--input-fmt-option 'filter=mapq>=50'` to filter before counting.
+For compatibility with samtools 1.25, use `--input-fmt`, `--flag-require`
+and `--flag-filter`. The Go CLI also accepts the advertised aliases
+`-I`, `--required-flag` and `--filter-flag` that 1.25 rejects.
+
 ### `samtools faidx` and `samtools fqidx`
 
 With no regions, `-o` names the input index. With regions, `-o` names

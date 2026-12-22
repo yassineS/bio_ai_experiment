@@ -89,16 +89,10 @@ func runAmpliconStats(args []string) int {
 	cliflag.Float64Var(fs, &o.DepthBin, "D", "depth-bin", 0.01, "Fractional tolerance for merging depth values")
 	cliflag.BoolVar(fs, &o.SampleName, "s", "use-sample-name", false, "Get sample name from the first read group")
 	cliflag.BoolVar(fs, &o.SingleRef, "S", "single-ref", false, "Use the single-reference report format")
-	cliflag.IntVar(fs, &o.Threads, "@", "threads", 0, "Additional input threads")
-	fs.StringVar(&o.Reference, "reference", "", "Reference FASTA")
-	inputOption := func(value string) error {
-		if name, path, ok := strings.Cut(value, "="); ok && name == "reference" {
-			o.Reference = path
-			return nil
-		}
-		return fmt.Errorf("unsupported input option %q", value)
-	}
-	fs.Func("input-fmt-option", "Input format option", inputOption)
+	var input samtools.AlignmentOutput
+	cliflag.IntVar(fs, &input.Threads, "@", "threads", 0, "Additional input threads")
+	fs.StringVar(&input.Reference, "reference", "", "Reference FASTA")
+	alignmentInputFlags(fs, &reportFlags{}, &o.Input, &input)
 	inputFormat := func(value string) error {
 		parts := strings.Split(value, ",")
 		switch strings.ToLower(parts[0]) {
@@ -107,7 +101,7 @@ func runAmpliconStats(args []string) int {
 			return fmt.Errorf("unknown input format %q", parts[0])
 		}
 		for _, option := range parts[1:] {
-			if err := inputOption(option); err != nil {
+			if err := fs.Set("input-fmt-option", option); err != nil {
 				return err
 			}
 		}
@@ -134,6 +128,7 @@ func runAmpliconStats(args []string) int {
 	for numDepths < len(depths) && depths[numDepths] != 0 {
 		numDepths++
 	}
+	o.Reference, o.Threads = input.Reference, input.Threads
 	o.Depths = depths[:numDepths]
 	o.Bin = max(1, o.Bin)
 	o.Invocation = strings.ReplaceAll(strings.Join(append([]string{"ampliconstats"}, args...), " "), "\t", " ")
