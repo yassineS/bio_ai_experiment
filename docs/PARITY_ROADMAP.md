@@ -3126,6 +3126,9 @@ strong in-package unit tests. No full upstream-test-suite run yet.
 requires a planned comparison for each command independently of the Go
 dispatch switch. The flag inventory now includes `faidx` and `fqidx`.
 The `flags` command accepts positional flag values.
+The legacy `rmdup` command is also implemented, although 1.25 does not
+list it in the main help. Its paired, single-end and forced single-end
+outputs are compared after decoding, not by compressed file bytes.
 
 Use `go run ./pipeline/cmd/flagcompat -matrix` to inspect remaining option
 spellings. This counts explicit tokens in templates and misses bundled
@@ -4023,27 +4026,13 @@ order — max-NM masking → write NM → write MD → DROP_TAG → BIN_QUAL):
   every matching M/=/X base (SEQ `->` `N`, quality `-> 0`); the
   emitted NM/MD are unaffected.
 
-**`import` deferred features**:
+**`import` FASTQ and output options.** The reader synchronises index files
+(`--i1` and `--i2`) with the read streams, supports CASAVA and UMI extraction,
+and allows custom barcode and quality tags. The CLI uses the shared
+SAM/BAM/CRAM writer, including threaded BAM compression. Standard output
+defaults to SAM. See `TestImportUpstreamOptions` for the live comparisons.
+There is no `--skipBamQ` option in samtools 1.25.
 
-- **`--i1` / `--i2`** index-read inputs (the index-as-aux BC/QT shape).
-  v1 wires `-0/-1/-2/-s` and the positional shapes; index files would
-  attach a BC:Z and QT:Z tag computed from a separate index FASTQ. The
-  parser scaffolding is in place; just needs a third walker.
-- **`-i` CASAVA** parsing (extract barcode from CASAVA-style headers).
-  We do parse the description tail for SAM aux fields directly, which
-  covers the common case where the FASTQ was produced by `samtools
-  fastq`; CASAVA-format input is a follow-up.
-- **`--barcode-tag` / `--quality-tag`** renaming of the BC/QT tag pair.
-  Not exposed in the v1 CLI (defaults to BC/QT).
-- **`-O` / `--output-fmt`** and **`-@` / `--threads`** —
-  CLI-accepted-and-ignored stubs. v1 picks output format from the
-  output-path extension (`.sam` vs `.bam`) and is single-threaded.
-
-**Note on `import --skipBamQ`.** There is no `--skipBamQ` flag in upstream
-`samtools import` (getopt string `1:2:s:0:bhiT:r:R:o:O:u@:N`, long options
-`--i1/--i2/--r1/--r2/--rg/--rg-line/--order/--barcode-tag/--quality-tag/
---name2/--no-PG`). The tool reads FASTQ, never BAM, so there is no "BAM
-pair-position recovery" path to port — nothing to do here.
 
 **Validation:** small hand-built fixtures live under
 `tools/samtools/testdata/parity/{calmd,import}/` covering the four

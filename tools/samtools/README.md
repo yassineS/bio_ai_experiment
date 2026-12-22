@@ -48,6 +48,7 @@ samtools depth    [options] <in1.bam> [<in2.bam> ...]
 samtools fastq    [options] <in.bam|in.sam|in.cram>
 samtools bam2fq   [options] <in.bam|in.sam|in.cram>   # alias for fastq
 samtools markdup  [options] <in.bam> <out.bam>
+samtools rmdup    [-sS] [options] <in.bam> <out.bam>
 samtools stats    [options] <in.bam|in.sam> [region ...]
 samtools depad    [options] <in.sam|in.bam|in.cram>
 samtools tview    [options] <in.bam|in.cram> [ref.fasta]
@@ -588,6 +589,18 @@ N + 0 with mate mapped to a different chr (mapQ>=5)
 ```
 
 Each counter is split QC-passed + QC-failed via the 0x200 flag bit.
+
+### `samtools rmdup`
+
+Use this legacy command to reproduce older duplicate-removal results on
+coordinate-sorted data. For new analyses prefer `markdup`. By default,
+`rmdup` compares paired templates within each library by start and positive
+template length. It retains the first read with the highest summed base
+quality and drops the other templates and their mates.
+
+Use `-s` to deduplicate only unpaired reads or `-S` to treat every mapped
+read independently. Forward reads compete by start and reverse reads by end.
+Standard output defaults to BAM. Use `--output-fmt sam` for plain text.
 
 ### `samtools markdup`
 

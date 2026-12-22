@@ -132,6 +132,10 @@ func samtoolsCells() []CellSpec {
 		{Tool: t, Name: "samtools_index", Subcommand: "index", Need: NeedBAM, Post: PostBAI, OurArgs: []string{"index", "-o", phOut, phBAM}, WriteOut: ".bai"},
 
 		// markdup / fixmate / calmd — record-rewriting filters (re-decoded).
+		{Tool: t, Name: "samtools_rmdup", Subcommand: "rmdup", Need: NeedBAM, Post: PostViewSAM,
+			OurArgs: []string{"rmdup", "--no-PG", phBAM, phOut}, WriteOut: ".bam"},
+		{Tool: t, Name: "samtools_rmdup_force", Subcommand: "rmdup forced single-end", Need: NeedBAM, Post: PostViewSAM,
+			OurArgs: []string{"rmdup", "-S", "--no-PG", phBAM, phOut}, WriteOut: ".bam"},
 		// fixmate requires name-collated input (upstream errors on coord-sorted);
 		// feed the derived name-collated BAM to both sides.
 		{Tool: t, Name: "samtools_fixmate", Subcommand: "fixmate", Need: NeedNameSortBAM, Post: PostViewSAM,

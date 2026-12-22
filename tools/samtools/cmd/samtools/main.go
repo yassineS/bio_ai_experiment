@@ -59,6 +59,7 @@ Subcommands:
   coverage      Per-region coverage summary table.
   split         Split a BAM by @RG ID into per-RG files.
   markdup       Mark or remove PCR duplicate records.
+  rmdup         Remove duplicates from coordinate-sorted reads (legacy).
   stats         Print exhaustive alignment statistics.
   calmd         Compute MD + NM aux tags by walking CIGAR vs reference.
   import        Convert FASTQ to SAM, BAM or CRAM.
@@ -165,6 +166,8 @@ func main() {
 		os.Exit(runSplit(args))
 	case "markdup":
 		os.Exit(runMarkdup(args))
+	case "rmdup":
+		os.Exit(runRmdup(args))
 	case "stats", "stat":
 		os.Exit(runStats(args))
 	case "calmd", "fillmd":

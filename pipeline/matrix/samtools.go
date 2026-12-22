@@ -468,6 +468,9 @@ func samtoolsBinaryOutputSkips() []Entry {
 	return []Entry{
 		// markdup: duplicate marking is byte-identical once decoded.
 		bamOut("markdup", "{bam}", "-"),
+		bamOut("rmdup", "--no-PG", "{bam}", "-"),
+		mkSam("rmdup", "rmdup_single", InputBAM, BAMDecoded, "-s", "--no-PG", "--output-fmt", "bam", "--output-fmt-option", "level=0", "--verbosity", "1", "{bam}", "-"),
+		mkSam("rmdup", "rmdup_force", InputCRAM, BAMDecoded, "-S", "--no-PG", "--reference", "{fasta}", "--input-fmt-option", "filter=mapq>=20", "{cram}", "-"),
 		// fixmate needs name-collated input; the {bam_namesorted} fixture is a
 		// `samtools sort -n` of the reads. Output BAM is decoded and compared.
 		bamOut("fixmate", "{bam_namesorted}", "-"),

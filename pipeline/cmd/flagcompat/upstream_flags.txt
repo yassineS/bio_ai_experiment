@@ -191,6 +191,7 @@ samtools/coverage A o l q Q h H w r b m d D rf ff incl-flags excl-flags bam-list
                region help depth min-depth threads input-fmt input-fmt-option reference write-index verbosity
 samtools/split v f h u d M p @ no-PG max-split zero-pad threads input-fmt input-fmt-option \
                output-fmt output-fmt-option reference write-index verbosity
+samtools/rmdup s S no-PG input-fmt-option output-fmt output-fmt-option reference verbosity
 samtools/markdup r s l S t T O @ f d c m u include-fails no-PG mode no-multi-dup read-coords \
                coords-order barcode-tag barcode-name barcode-rgx use-read-groups json duplicate-count \
                threads input-fmt input-fmt-option output-fmt output-fmt-option reference write-index verbosity
