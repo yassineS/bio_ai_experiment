@@ -713,6 +713,16 @@ key→action map and action→state machine are pure functions (`tview_interacti
 unit-tested without a TTY. **Piped `-d C` exits with a clear message** (use
 `-d T` / `-d H` in pipelines) rather than garbling the stream. Other platforms support text and HTML output.
 
+### `samtools targetcut`
+
+Reads coordinate-sorted SAM, BAM or CRAM and writes one headerless SAM alignment per inferred target. The caller processes pileup columns in tiles and retains the packed consensus track for one reference at a time.
+
+Use `-Q` for minimum base quality, `-i` for the entry penalty and `-0`, `-1`, `-2` for emission scores. Explicit zeros are honoured. Supply `-f` or `--reference` to apply BAQ. To decode CRAM without enabling BAQ, use `--input-fmt-option reference=ref.fa`.
+
+```bash
+samtools targetcut --reference ref.fa -Q20 -i8000 -0 -5 -1 0 -2 7 reads.cram
+```
+
 ### `samtools phase`
 
 Phases heterozygous SNPs from coordinate-sorted SAM, BAM or CRAM and emits the upstream

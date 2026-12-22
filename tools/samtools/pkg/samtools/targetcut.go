@@ -45,6 +45,7 @@ package samtools
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -82,6 +83,9 @@ const errModDepCorr = 1.0 - 0.83
 // TargetcutOptions configures the targetcut walker. The zero value
 // matches the upstream defaults exactly.
 type TargetcutOptions struct {
+	Input           AlignmentInput
+	DecodeReference string
+	Threads         int
 	// MinBaseQ drops bases with Phred quality strictly below this from
 	// per-position consensus calling (upstream `-Q`, default 13).
 	MinBaseQ uint8
@@ -133,119 +137,132 @@ func defaultedOptions(opts TargetcutOptions) TargetcutOptions {
 // or one FASTA entry per aligned read (SimpleMode). It returns the
 // number of records emitted and the first error encountered.
 func Targetcut(in io.Reader, out io.Writer, opts TargetcutOptions) (int, error) {
-	if opts.SimpleMode {
-		return targetcutSimple(in, out, opts)
-	}
-	return targetcutHMM(in, out, defaultedOptions(opts))
-}
-
-// ----------------------------------------------------------------------
-// HMM consensus path — the faithful port of cut_target.c.
-// ----------------------------------------------------------------------
-
-// targetcutHMM streams the input once, buckets records by chromosome,
-// then, in @SQ-header order, runs gencns + the 2-state Viterbi on each
-// per-chrom consensus track and emits one SAM record per region.
-func targetcutHMM(in io.Reader, out io.Writer, opts TargetcutOptions) (int, error) {
 	r, err := sam.NewReader(in)
 	if err != nil {
 		return 0, fmt.Errorf("samtools targetcut: open input: %w", err)
 	}
-	hdr := r.Header()
+	return targetcutRecords(r, out, defaultedOptions(opts))
+}
 
-	// Bucket records by chrom (upstream pileup is per-chrom; records on
-	// chroms not present in the header are silently dropped, matching
-	// upstream's `tid >= 0` guard).
-	type bucket struct {
-		chrom string
-		recs  []*sam.Record
+// TargetcutFile accepts resolved CLI options, including explicit zero scores.
+func TargetcutFile(path string, out io.Writer, opts TargetcutOptions) (int, error) {
+	r, err := opts.Input.open(path, opts.DecodeReference, ReadDecodeThreads(opts.Threads))
+	if err != nil {
+		return 0, err
 	}
-	chromIdx := map[string]int{}
-	buckets := make([]bucket, 0, len(hdr.Refs))
-	for _, ref := range hdr.Refs {
-		chromIdx[ref.Name] = len(buckets)
-		buckets = append(buckets, bucket{chrom: ref.Name})
-	}
-	for {
-		rec, err := r.Read()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return 0, fmt.Errorf("samtools targetcut: read: %w", err)
-		}
-		if skipForTargetcutHMM(rec) {
-			continue
-		}
-		idx, ok := chromIdx[rec.RName]
-		if !ok {
-			continue
-		}
-		buckets[idx].recs = append(buckets[idx].recs, rec)
-	}
+	defer r.Close()
+	return targetcutRecords(r, out, opts)
+}
 
+// Keep one packed consensus track for Viterbi, but only a tile of pileup
+// columns. Reads crossing the tile boundary retain their adjusted qualities.
+func targetcutRecords(r sam.Reader, out io.Writer, opts TargetcutOptions) (emitted int, err error) {
+	if opts.SimpleMode {
+		return targetcutSimple(r, out, opts)
+	}
 	bw := bufio.NewWriter(out)
-	defer bw.Flush()
-
-	em := errmod.Init(errModDepCorr)
-
-	// Optional reference FASTA: when -f is supplied we run BAQ
-	// realignment on every record before it enters the per-chrom
-	// pileup, matching upstream cut_target.c::read_aln. The reference
-	// is loaded lazily per chromosome (mirroring upstream's
-	// per-tid fai_fetch64 cache).
+	defer func() { err = errors.Join(err, bw.Flush()) }()
 	var ref *fasta.RandomAccess
 	if opts.FastaRef != "" {
 		ref, err = fasta.OpenRandomAccess(opts.FastaRef)
 		if err != nil {
-			return 0, fmt.Errorf("samtools targetcut: open reference %s: %w", opts.FastaRef, err)
+			return 0, err
 		}
 		defer ref.Close()
 	}
-
-	emitted := 0
-	for i, b := range buckets {
-		if len(b.recs) == 0 {
-			continue
-		}
-		refLen := int(hdr.Refs[i].Length)
-		if refLen <= 0 {
-			continue
-		}
-		if ref != nil {
-			refSeq, err := ref.Fetch(b.chrom, 0, int64(refLen))
-			if err != nil {
-				// Upstream tolerates a missing contig (fai_fetch64 may
-				// return NULL) and simply skips BAQ for that chrom; we
-				// do the same.
-				refSeq = nil
+	hdr := r.Header()
+	em := errmod.Init(errModDepCorr)
+	// htslib samples deep columns before errmod scoring. Keep one stream
+	// across tiles and contigs, restarting it for each invocation.
+	rng := newDrand48()
+	q := make([]float32, 16)
+	const width = 16384
+	cols := make([][]uint16, width)
+	var active []*sam.Record
+	var track []consensusCell
+	var seq []byte
+	tid, beg, last := -1, 0, 0
+	flush := func(until int) {
+		for beg < until && len(active) > 0 {
+			end := min(beg+width, len(track))
+			carry := active[:0]
+			for _, rec := range active {
+				appendTargetcutContribs(rec, cols[:end-beg], beg, opts.MinBaseQ)
+				if rec.EndPosition() > int64(end) {
+					carry = append(carry, rec)
+				}
 			}
-			if refSeq != nil {
-				applyTargetcutBAQ(b.recs, refSeq)
+			clear(active[len(carry):])
+			active = carry
+			for i, bases := range cols[:end-beg] {
+				if len(bases) > 0 {
+					if len(bases) > errmod.MaxObs {
+						for n := len(bases); n > 1; n-- {
+							j := int(rng.Float64() * float64(n))
+							bases[j], bases[n-1] = bases[n-1], bases[j]
+						}
+						bases = bases[:errmod.MaxObs]
+					}
+					track[beg+i] = gencns(em, bases, q)
+					cols[i] = bases[:0]
+				}
 			}
+			beg = end
 		}
-		cns := buildConsensusTrack(b.recs, refLen, em, opts.MinBaseQ)
-		n, err := emitTargetcutRegions(bw, b.chrom, cns, opts)
-		if err != nil {
+		if beg < until {
+			beg = until
+		}
+	}
+	finish := func() error {
+		if tid < 0 {
+			return nil
+		}
+		flush(len(track))
+		count, e := emitTargetcutRegions(bw, hdr.Refs[tid].Name, track, opts)
+		emitted += count
+		return e
+	}
+	for {
+		rec, e := r.Read()
+		if e == io.EOF {
+			err = finish()
 			return emitted, err
 		}
-		emitted += n
-	}
-	return emitted, nil
-}
-
-// applyTargetcutBAQ runs pkg/htsgo/baq.SamProbRealn on each record in
-// apply+extend mode, mirroring upstream cut_target.c::read_aln which
-// invokes `sam_prob_realn(b, g->ref, g->len, 1<<1|1)` once per record
-// when a `-f` reference is supplied. The call mutates rec.Qual and
-// adds a ZQ aux tag; we ignore SamProbRealn's return value because
-// "no work needed" results (-1, -3) are not errors for our purposes
-// — they leave the record's qualities untouched, exactly as upstream
-// does.
-func applyTargetcutBAQ(recs []*sam.Record, ref []byte) {
-	flag := baq.FlagApply | baq.FlagExtend
-	for _, rec := range recs {
-		_ = baq.SamProbRealn(rec, ref, flag)
+		if e != nil {
+			return emitted, e
+		}
+		if skipForTargetcutHMM(rec) {
+			continue
+		}
+		id := hdr.RefIndex(rec.RName)
+		if id < 0 {
+			continue
+		}
+		start := int(rec.Pos) - 1
+		if id < tid || id == tid && start < last {
+			return emitted, fmt.Errorf("input is not coordinate sorted at %s:%d", rec.RName, rec.Pos)
+		}
+		if id != tid {
+			if e := finish(); e != nil {
+				return emitted, e
+			}
+			tid, beg = id, 0
+			track = make([]consensusCell, int(hdr.Refs[id].Length))
+			if ref != nil {
+				seq, _ = ref.Fetch(rec.RName, 0, int64(len(track)))
+			}
+		}
+		if rec.EndPosition() > int64(len(track)) || start >= len(track) {
+			return emitted, fmt.Errorf("alignment extends beyond reference %s", rec.RName)
+		}
+		last = start
+		if start >= beg+width {
+			flush(start / width * width)
+		}
+		if seq != nil {
+			baq.SamProbRealn(rec, seq, baq.FlagApply|baq.FlagExtend)
+		}
+		active = append(active, rec)
 	}
 }
 
@@ -285,36 +302,6 @@ func (c consensusCell) cnsQual() byte { return byte((c >> 10) & 0x3f) }
 // upstream, preserved here.
 func (c consensusCell) hasCallableBase() bool { return (c >> 8) != 0 }
 
-// buildConsensusTrack walks every reference position 0..refLen and
-// calls gencns over the per-position pileup. Returns a refLen-length
-// vector of consensusCells.
-func buildConsensusTrack(recs []*sam.Record, refLen int, em *errmod.Errmod, minBQ uint8) []consensusCell {
-	// Build per-position contributions in a single CIGAR pass per read.
-	// Each contribution is the packed `(q<<5 | strand<<4 | base)` byte
-	// upstream feeds into errmod.
-	contribs := make([][]uint16, refLen)
-	for _, rec := range recs {
-		appendTargetcutContribs(rec, contribs, refLen, minBQ)
-	}
-
-	out := make([]consensusCell, refLen)
-	// Scratch buffers reused across positions; errmod takes a uint16
-	// vector + writes a 4x4 float likelihood matrix.
-	q := make([]float32, 16)
-	for pos := 0; pos < refLen; pos++ {
-		bases := contribs[pos]
-		if len(bases) == 0 {
-			continue
-		}
-		out[pos] = gencns(em, bases, q)
-		// Free the per-position slice eagerly; targetcut is memory-bound
-		// on large chroms and this keeps live working set close to one
-		// chrom's worth of cells + the current position's contributions.
-		contribs[pos] = nil
-	}
-	return out
-}
-
 // appendTargetcutContribs walks rec's CIGAR and appends one packed
 // uint16 (q<<5 | strand<<4 | base) to contribs[pos] for every
 // reference-aligned base that survives the upstream filters:
@@ -323,8 +310,8 @@ func buildConsensusTrack(recs []*sam.Record, refLen int, em *errmod.Errmod, minB
 //   - skip non-ACGT (`b > 3`)
 //
 // q is min(baseQ, mapQ) clamped to [4, 63].
-func appendTargetcutContribs(rec *sam.Record, contribs [][]uint16, refLen int, minBQ uint8) {
-	refPos := int(rec.Pos) - 1
+func appendTargetcutContribs(rec *sam.Record, contribs [][]uint16, offset int, minBQ uint8) {
+	refPos := int(rec.Pos) - 1 - offset
 	queryPos := 0
 	isReverse := rec.Flag&sam.FlagReverse != 0
 	hasQual := len(rec.Qual) == len(rec.Seq)
@@ -334,12 +321,9 @@ func appendTargetcutContribs(rec *sam.Record, contribs [][]uint16, refLen int, m
 		o := op.Op()
 		switch o {
 		case sam.CigarMatch, sam.CigarEqual, sam.CigarMismatch:
-			for k := 0; k < l; k++ {
+			for k := max(0, -refPos); k < min(l, len(contribs)-refPos); k++ {
 				p := refPos + k
 				q := queryPos + k
-				if p < 0 || p >= refLen {
-					continue
-				}
 				if q >= len(rec.Seq) {
 					continue
 				}
@@ -623,14 +607,7 @@ func writeTargetcutRegion(bw *bufio.Writer, chrom string, start0, end0 int, cns 
 // targetcutSimple is the original aligned-slice FASTA implementation,
 // preserved here for backward compatibility. See the package doc for
 // why the default switched to the HMM path.
-func targetcutSimple(in io.Reader, out io.Writer, opts TargetcutOptions) (int, error) {
-	if opts.MinBaseQ == 0 {
-		opts.MinBaseQ = DefaultTargetcutMinBaseQ
-	}
-	r, err := sam.NewReader(in)
-	if err != nil {
-		return 0, fmt.Errorf("samtools targetcut: open input: %w", err)
-	}
+func targetcutSimple(r sam.Reader, out io.Writer, opts TargetcutOptions) (int, error) {
 	bw := bufio.NewWriter(out)
 	defer bw.Flush()
 

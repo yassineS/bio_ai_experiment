@@ -17,7 +17,6 @@ import (
 
 	"github.com/yassineS/bio_ai_experiment/pkg/cliflag"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/cram"
-	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/iohelper"
 	"github.com/yassineS/bio_ai_experiment/tools/samtools/pkg/samtools"
 )
 
@@ -1671,10 +1670,10 @@ func runPhase(args []string) int {
 const targetcutUsage = `samtools targetcut - HMM consensus over a pileup.
 
 Usage:
-  samtools targetcut [options] <in.bam>
+  samtools targetcut [options] <in.sam|in.bam|in.cram>
 
 Faithful port of upstream samtools cut_target.c: builds a per-position
-consensus from the SAM/BAM pileup using the MAQ revised error model,
+consensus from coordinate-sorted alignments using the MAQ revised error model,
 runs a 2-state Viterbi over the per-chrom consensus track to segment
 "covered, callable" regions away from "no info or uninformative"
 regions, and emits one consensus SAM record per identified region.
@@ -1697,7 +1696,9 @@ Options:
                      callable base" positions (default 1).
   -2 INT             HMM emission score in state 1 for callable-base
                      positions (default 6).
-  -f FILE            Reference FASTA. When supplied, every per-record
+      --input-fmt-option OPT   Input decoding or filter option.
+      --verbosity INT          Diagnostic level.
+  -f, --reference FILE  Reference FASTA. When supplied, every per-record
                      SEQ is run through BAQ (sam_prob_realn, apply+
                      extend) before its bases enter the pileup,
                      matching upstream cut_target.c::read_aln. No
@@ -1731,7 +1732,13 @@ func runTargetcut(args []string) int {
 	fs.IntVar(&emNoInfo, "0", samtools.DefaultTargetcutEmissionNoInfo, "")
 	fs.IntVar(&emDepth, "1", samtools.DefaultTargetcutEmissionDepth, "")
 	fs.IntVar(&emCallable, "2", samtools.DefaultTargetcutEmissionCallable, "")
-	fs.StringVar(&fastaRef, "f", "", "")
+	cliflag.StringVar(fs, &fastaRef, "f", "reference", "", "Reference FASTA")
+	var input samtools.AlignmentInput
+	var ioOpts samtools.AlignmentOutput
+	flags := reportFlags{verbosity: 3}
+	alignmentInputFlags(fs, &flags, &input, &ioOpts)
+	fs.Func("verbosity", "Diagnostic level", flags.integer(&flags.verbosity, "verbosity"))
+	fs.BoolVar(&showVer, "v", false, "")
 	fs.BoolVar(&simpleMode, "simple", false, "")
 	cliflag.StringVar(fs, &outPath, "o", "output", "", "")
 	fs.BoolVar(&showHelp, "h", false, "")
@@ -1759,19 +1766,17 @@ func runTargetcut(args []string) int {
 	if fs.NArg() > 0 {
 		inPath = fs.Arg(0)
 	}
-	in, err := iohelper.OpenReader(inPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools targetcut: %v\n", err)
-		return 1
+	if ioOpts.Reference == "" {
+		ioOpts.Reference = fastaRef
 	}
-	defer in.Close()
 	out, err := openOut(outPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "samtools targetcut: %v\n", err)
 		return 1
 	}
 	defer out.Close()
-	if _, err := samtools.Targetcut(in, out, samtools.TargetcutOptions{
+	if _, err := samtools.TargetcutFile(inPath, out, samtools.TargetcutOptions{
+		Input: input, DecodeReference: ioOpts.Reference, Threads: ioOpts.Threads,
 		MinBaseQ:         uint8(minBaseQ),
 		EntryPenalty:     entryPenalty,
 		EmissionNoInfo:   emNoInfo,

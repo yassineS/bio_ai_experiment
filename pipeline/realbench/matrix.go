@@ -161,6 +161,9 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_phase", "phase default", NeedBAM, "phase", phBAM),
 		stdout(t, "samtools_phase_filtered", "phase filtered", NeedBAM, "phase", "-k9", "-q25", "-Q20", "-D100", "-FA", "--no-PG", phBAM),
 		stdout(t, "samtools_phase_cram", "phase CRAM", NeedCRAM|NeedRef, "phase", "--reference", phRef, "--min-BQ", "15", "-k10", "-q30", "-D200", phCRAM),
+		stdout(t, "samtools_targetcut", "targetcut default", NeedBAM, "targetcut", phBAM),
+		stdout(t, "samtools_targetcut_filtered", "targetcut filtered", NeedBAM, "targetcut", "-Q0", "-i500", "-0", "-6", "-1", "2", "-2", "8", "--input-fmt-option", "filter=mapq>=20", phBAM),
+		stdout(t, "samtools_targetcut_cram", "targetcut CRAM with BAQ", NeedCRAM|NeedRef, "targetcut", "--reference", phRef, "-Q20", "-i8000", "-0", "-5", "-1", "0", "-2", "7", phCRAM),
 
 		// consensus.
 		stdout(t, "samtools_consensus_fa", "consensus -f fasta", NeedBAM, "consensus", "-f", "fasta", phBAM),
