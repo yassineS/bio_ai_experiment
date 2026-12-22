@@ -10,7 +10,7 @@ import (
 	"github.com/yassineS/bio_ai_experiment/tools/samtools/pkg/samtools"
 )
 
-func runCollate(args []string) int {
+func collateCommand(args []string, help bool) int {
 	fs := flag.NewFlagSet("samtools collate", flag.ContinueOnError)
 	var o samtools.CollateOptions
 	stdout := fs.Bool("O", false, "Output to stdout")
@@ -29,6 +29,11 @@ func runCollate(args []string) int {
 	fs.Func("output-fmt-option", "Output option", func(s string) error { o.FormatOptions = append(o.FormatOptions, s); return nil })
 	alignmentInputFlags(fs, &reportFlags{}, &o.AlignmentInput, &o.AlignmentOutput)
 	// collate 1.25 treats help requests as usage errors.
+	if help {
+		fs.SetOutput(os.Stdout)
+		fs.Usage()
+		return 0
+	}
 	for _, name := range []string{"h", "?", "help"} {
 		fs.BoolFunc(name, "Show usage", func(string) error { return flag.ErrHelp })
 	}

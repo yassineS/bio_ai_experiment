@@ -74,7 +74,7 @@ func headArgs(fs *flag.FlagSet, args []string) []string {
 	return out
 }
 
-func runHead(args []string) int {
+func headCommand(args []string, help bool) int {
 	fs := flag.NewFlagSet("samtools head", flag.ContinueOnError)
 	opts := samtools.HeadOptions{Headers: ^uint64(0)}
 	for _, name := range []string{"h", "headers"} {
@@ -116,6 +116,11 @@ func runHead(args []string) int {
 		return nil
 	})
 	fs.Usage = func() { fmt.Fprintln(fs.Output(), "Usage: samtools head [options] [FILE]"); fs.PrintDefaults() }
+	if help {
+		fs.SetOutput(os.Stdout)
+		fs.Usage()
+		return 0
+	}
 	if err := cliflag.Parse(fs, headArgs(fs, args)); err != nil {
 		return 1
 	}

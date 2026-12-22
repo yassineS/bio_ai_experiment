@@ -61,13 +61,13 @@ Subcommands:
   markdup       Mark or remove PCR duplicate records.
   stats         Print exhaustive alignment statistics.
   calmd         Compute MD + NM aux tags by walking CIGAR vs reference.
-  import        Convert FASTQ to BAM (single / paired / interleaved).
+  import        Convert FASTQ to SAM, BAM or CRAM.
   phase         Phase haplotypes from heterozygous SNPs.
   targetcut     Emit FASTA slice of each aligned read.
   consensus     Call per-position consensus base (FASTA/FASTQ/pileup).
   tview         Interactive, text or HTML alignment viewer (-d C | T | H).
-  help          Show this help.
-  version       Show version.
+  help [CMD]    Show global or command-specific help.
+  version       Show version (--version-only for scripts).
 `
 
 func main() {
@@ -75,99 +75,122 @@ func main() {
 		fmt.Fprint(os.Stderr, rootUsage)
 		os.Exit(1)
 	}
-	switch os.Args[1] {
+	command, args := os.Args[1], os.Args[2:]
+	help := (command == "help" || command == "--help") && len(args) > 0
+	if help {
+		// Never process trailing filenames or read redirected stdin for help.
+		command, args = args[0], []string{"--help"}
+		switch command {
+		case "flags", "flag":
+			args = nil
+		case "bedcov":
+			fmt.Print(bedcovUsage)
+			return
+		case "ampliconclip":
+			fmt.Print(clipUsage)
+			return
+		case "dict":
+			fmt.Print(dictUsage)
+			return
+		}
+	}
+	switch command {
 	case "samples":
-		os.Exit(runSamples(os.Args[2:]))
+		os.Exit(runSamples(args))
 	case "head":
-		os.Exit(runHead(os.Args[2:]))
+		os.Exit(headCommand(args, help))
 	case "view":
-		os.Exit(runView(os.Args[2:]))
-	case "collate":
-		os.Exit(runCollate(os.Args[2:]))
+		os.Exit(runView(args))
+	case "collate", "bamshuf":
+		os.Exit(collateCommand(args, help))
 	case "sort":
-		os.Exit(runSort(os.Args[2:]))
+		os.Exit(runSort(args))
 	case "index":
-		os.Exit(runIndex(os.Args[2:]))
-	case "flags":
-		if err := samtools.Flags(os.Stdout, os.Args[2:]); err != nil {
+		os.Exit(runIndex(args))
+	case "flags", "flag":
+		if err := samtools.Flags(os.Stdout, args); err != nil {
 			fmt.Fprintln(os.Stderr, "samtools flags:", err)
 			samtools.Flags(os.Stderr, nil)
 			os.Exit(1)
 		}
-	case "flagstat":
-		os.Exit(runFlagstat(os.Args[2:]))
+	case "flagstat", "flagstats":
+		os.Exit(runFlagstat(args))
 	case "bedcov":
-		os.Exit(runBedcov(os.Args[2:]))
+		os.Exit(runBedcov(args))
 	case "reference":
-		os.Exit(runReference(os.Args[2:]))
+		os.Exit(runReference(args))
 	case "reset":
-		os.Exit(runReset(os.Args[2:]))
+		os.Exit(runReset(args))
 	case "cram-size":
-		os.Exit(runCRAMSize(os.Args[2:]))
-	case "depad":
-		os.Exit(runDepad(os.Args[2:]))
+		os.Exit(runCRAMSize(args))
+	case "depad", "pad2unpad":
+		os.Exit(runDepad(args))
 	case "checksum":
-		os.Exit(runChecksum(os.Args[2:]))
+		os.Exit(runChecksum(args))
 	case "ampliconclip":
-		os.Exit(runAmpliconClip(os.Args[2:]))
+		os.Exit(runAmpliconClip(args))
 	case "ampliconstats":
-		os.Exit(runAmpliconStats(os.Args[2:]))
+		os.Exit(runAmpliconStats(args))
 	case "depth":
-		os.Exit(runDepth(os.Args[2:]))
+		os.Exit(runDepth(args))
 	case "fasta":
-		os.Exit(runFasta(os.Args[2:]))
+		os.Exit(runFasta(args))
 	case "fastq", "bam2fq":
-		os.Exit(runFastq(os.Args[2:]))
+		os.Exit(runFastq(args))
 	case "mpileup":
-		os.Exit(runMpileup(os.Args[2:]))
-	case "idxstats":
-		os.Exit(runIdxstats(os.Args[2:]))
+		os.Exit(runMpileup(args))
+	case "idxstats", "idxstat":
+		os.Exit(runIdxstats(args))
 	case "quickcheck":
-		os.Exit(runQuickcheck(os.Args[2:]))
+		os.Exit(runQuickcheck(args))
 	case "dict":
-		os.Exit(runDict(os.Args[2:]))
+		os.Exit(runDict(args))
 	case "faidx":
-		os.Exit(runFaidx(os.Args[2:]))
+		os.Exit(runFaidx(args))
 	case "fqidx":
-		os.Exit(runFqidx(os.Args[2:]))
+		os.Exit(runFqidx(args))
 	case "cat":
-		os.Exit(runCat(os.Args[2:]))
+		os.Exit(runCat(args))
 	case "reheader":
-		os.Exit(runReheader(os.Args[2:]))
+		os.Exit(runReheader(args))
 	case "addreplacerg":
-		os.Exit(runAddReplaceRG(os.Args[2:]))
+		os.Exit(runAddReplaceRG(args))
 	case "fixmate":
-		os.Exit(runFixmate(os.Args[2:]))
+		os.Exit(runFixmate(args))
 	case "merge":
-		os.Exit(runMerge(os.Args[2:]))
+		os.Exit(runMerge(args))
 	case "coverage":
-		os.Exit(runCoverage(os.Args[2:]))
+		os.Exit(runCoverage(args))
 	case "split":
-		os.Exit(runSplit(os.Args[2:]))
+		os.Exit(runSplit(args))
 	case "markdup":
-		os.Exit(runMarkdup(os.Args[2:]))
-	case "stats":
-		os.Exit(runStats(os.Args[2:]))
-	case "calmd":
-		os.Exit(runCalmd(os.Args[2:]))
+		os.Exit(runMarkdup(args))
+	case "stats", "stat":
+		os.Exit(runStats(args))
+	case "calmd", "fillmd":
+		os.Exit(runCalmd(args))
 	case "import":
-		os.Exit(runImport(os.Args[2:]))
+		os.Exit(runImport(args))
 	case "phase":
-		os.Exit(runPhase(os.Args[2:]))
+		os.Exit(runPhase(args))
 	case "targetcut":
-		os.Exit(runTargetcut(os.Args[2:]))
+		os.Exit(runTargetcut(args))
 	case "consensus":
-		os.Exit(runConsensus(os.Args[2:]))
+		os.Exit(runConsensus(args))
 	case "tview":
-		os.Exit(runTview(os.Args[2:]))
+		os.Exit(runTview(args))
 	case "help", "-h", "--help":
 		fmt.Print(rootUsage)
 		return
-	case "version", "-v", "--version":
+	case "version", "--version-only", "-v", "--version":
 		fmt.Println(version)
 		return
 	default:
-		fmt.Fprintf(os.Stderr, "samtools: unknown subcommand %q\n", os.Args[1])
+		if command == "pileup" {
+			fmt.Fprintln(os.Stderr, "[main] The `pileup' command has been removed. Please use `mpileup' instead.")
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "samtools: unknown subcommand %q\n", command)
 		fmt.Fprint(os.Stderr, rootUsage)
 		os.Exit(1)
 	}
