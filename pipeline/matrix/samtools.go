@@ -10,6 +10,12 @@ func init() {
 		e.ExpectedExit = 1
 		Register(e)
 	}
+	// The 1.25 parser mistakes the documented --UMI for a prefix of
+	// --UMI-tag. Use the unambiguous short flag on the oracle side.
+	importUMI := mkSam("import", "import_uppercase_umi", InputFASTQ, ByteExact, "--no-PG", "--UMI", "{fastq}")
+	importUMI.UpstreamArgs = []string{"--no-PG", "-U", "{fastq}"}
+	Register(importUMI)
+
 	Register(mkSam("dict", "dict_alias", InputFASTA, ByteExact, "--alias", "--assembly", "sample", "--species", "human", "--uri", "urn:sample", "--alt", "{dict_alt}", "{fasta}"))
 	Register(mkSam("dict", "dict_fastq", InputFASTQ, ByteExact, "--alternative-name", "--no-header", "{fastq}"))
 	for _, tc := range []struct{ name, option string }{{"short", "-o"}, {"long", "--output"}} {
@@ -492,12 +498,13 @@ func samtoolsBinaryOutputSkips() []Entry {
 			Args:        []string{"-f", "{out}_%!.bam", "{bam}"},
 			OutputFiles: []string{"_rg1.bam"},
 		},
-		// import: FASTQ -> unaligned BAM. Decode both sides' BAM and compare.
-		{
-			Tool: "samtools", Subcommand: "import", UsesSubcommand: true,
-			Name: "samtools_import", Input: InputFASTQ, Compare: BAMDecoded,
-			Args: []string{"{fastq}"},
-		},
+		// Plain import writes SAM to stdout. Only decode explicit binary outputs.
+		mkSam("import", "import", InputFASTQ, ByteExact, "--no-PG", "{fastq}"),
+		mkSam("import", "import_indices", InputFASTQPaired, ByteExact, "--no-PG", "--r1", "{fastq1}", "--r2", "{fastq2}", "--i1", "{fastq1}", "--i2", "{fastq2}", "-b", "--barcode-tag", "XB", "--quality-tag", "XQ", "--rg-line", "ID:run", "-r", "SM:test", "--order", "XI:8"),
+		mkSam("import", "import_casava", InputFASTQ, ByteExact, "--no-PG", "-s", "{fastq}", "-i", "-U", "--UMI-tag", "ZU", "-E", "-T", "*", "--rg", "test", "-o", "-"),
+		mkSam("import", "import_bam", InputFASTQPaired, BAMDecoded, "--no-PG", "--allow-empty", "--umi", "-1", "{fastq1}", "-2", "{fastq2}", "-R", "sample", "-O", "bam", "-u", "-@", "2", "--write-index"),
+		mkSam("import", "import_name2", InputFASTQ, BAMDecoded, "--no-PG", "--name2", "--umi", "--verbosity", "1", "--threads", "2", "--input-fmt-option", "fastq_aux", "--output-fmt", "bam", "--output-fmt-option", "level=1", "-0", "{fastq}"),
+		mkSam("import", "import_sra", InputFASTQ, ByteExact, "--no-PG", "-N", "-T", "RG,NM", "{fastq}"),
 		// phase: the default (no -b) text report — the entire PS/M/FL/// phasing
 		// result AND the EV supporting-read lines — is byte-exact against upstream.
 		// Matching the EV-line order required reproducing two khash details that

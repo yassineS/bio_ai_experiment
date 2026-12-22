@@ -1461,6 +1461,9 @@ func runImport(args []string) int {
 	cliflag.IntVar(fs, &dst.Threads, "@", "threads", 0, "")
 	fs.BoolVar(&uncompressed, "u", false, "")
 	fs.BoolVar(&opts.NoPG, "no-PG", false, "")
+	// Upstream accepts these global options but does not index unmapped output.
+	fs.Bool("write-index", false, "Accepted for compatibility with unmapped output")
+	fs.Int("verbosity", 3, "Diagnostic level")
 	cliflag.BoolVar(fs, &help, "h", "help", false, "")
 	fs.BoolVar(&ver, "version", false, "")
 	if err := cliflag.Parse(fs, args); err != nil {

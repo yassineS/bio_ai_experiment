@@ -467,6 +467,8 @@ samtools depth -b regions.bed sample1.bam sample2.bam
 
 Convert FASTQ to unmapped alignments. Standard output defaults to SAM.
 Use `-O bam` for a BAM stream or `-o reads.cram` for a CRAM file.
+Use `-U` or `--umi` for portable UMI extraction. The Go CLI also accepts
+the advertised `--UMI`, which 1.25 mistakes for a prefix of `--UMI-tag`.
 
 ```bash
 samtools import -1 r1.fq.gz -2 r2.fq.gz -r ID:run1 -r SM:sample -o reads.bam

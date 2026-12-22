@@ -202,9 +202,9 @@ samtools/stats ? h d s X x p r c l i t m q f F g I S P @ help remove-dups sam cu
                write-index verbosity
 samtools/calmd E q Q r e u N h b S C n A d @ no-PG threads input-fmt input-fmt-option output-fmt \
                output-fmt-option reference write-index verbosity
-samtools/import 1 2 s 0 b h i T r R o O u @ N no-PG i1 i2 r1 r2 rg rg-line order barcode-tag \
-               quality-tag name2 threads input-fmt input-fmt-option output-fmt output-fmt-option \
-               reference write-index verbosity
+samtools/import 1 2 s 0 b h i T r R o O u @ N E U no-PG i1 i2 r1 r2 rg rg-line order barcode-tag \
+               quality-tag name2 threads input-fmt-option output-fmt output-fmt-option \
+               allow-empty umi UMI UMI-tag write-index verbosity
 samtools/phase Q e F q k b l D A min-BQ min-bq no-PG threads input-fmt input-fmt-option reference \
                write-index verbosity
 samtools/targetcut f Q i o 0 1 2 threads input-fmt input-fmt-option reference write-index verbosity

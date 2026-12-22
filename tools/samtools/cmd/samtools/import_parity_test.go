@@ -31,6 +31,13 @@ func TestImportUpstreamOptions(t *testing.T) {
 	idx := file("index", "@i\nTT\n+\nEF\n")
 	sra := file("sra", "@SRR.1 name/2 NM:i:3 XX:Z:other\nTG\n+\nII\n")
 	empty := file("empty", "")
+	t.Run("documented UMI alias", func(t *testing.T) {
+		want, _, wc := runSam(t, upstream, "import", "--no-PG", "-U", r1)
+		got, _, gc := runSam(t, ours, "import", "--no-PG", "--UMI", r1)
+		if wc != 0 || gc != 0 || !strings.Contains(want, "RX:Z:AC-GT") || got != want {
+			t.Fatalf("got %q want %q", got, want)
+		}
+	})
 	for _, c := range []struct {
 		name string
 		args []string
