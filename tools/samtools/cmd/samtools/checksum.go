@@ -4,7 +4,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/yassineS/bio_ai_experiment/pkg/cliflag"
 	"github.com/yassineS/bio_ai_experiment/tools/samtools/pkg/samtools"
@@ -41,17 +40,12 @@ func runChecksum(args []string) int {
 	cliflag.BoolVar(fs, &o.Compat, "B", "bamseqchksum", false, "Use bamseqchksum report layout")
 	cliflag.BoolVar(fs, &o.Merge, "m", "merge", false, "Merge checksum reports")
 	cliflag.BoolVar(fs, &o.Version1, "V", "version-1", false, "Use version 1 mate checksums")
-	cliflag.IntVar(fs, &o.Threads, "@", "threads", 0, "Decode workers")
+	var input samtools.AlignmentOutput
+	cliflag.IntVar(fs, &input.Threads, "@", "threads", 0, "Decode workers")
 	for _, k := range []string{"N", "count"} {
 		fs.Uint64Var(&o.Count, k, 0, "Limit matching records")
 	}
-	fs.Func("input-fmt-option", "Input option", func(s string) error {
-		if strings.HasPrefix(s, "reference=") {
-			o.Reference = strings.TrimPrefix(s, "reference=")
-			return nil
-		}
-		return fmt.Errorf("unsupported input option %q", s)
-	})
+	alignmentInputFlags(fs, &reportFlags{}, &o.Input, &input)
 	var dest string
 	cliflag.StringVar(fs, &dest, "o", "output", "", "Report path")
 	if err := cliflag.Parse(fs, args); err != nil {
@@ -60,6 +54,7 @@ func runChecksum(args []string) int {
 		}
 		return 1
 	}
+	o.Reference, o.Threads = input.Reference, input.Threads
 	out := os.Stdout
 	if dest != "" {
 		f, err := os.Create(dest)

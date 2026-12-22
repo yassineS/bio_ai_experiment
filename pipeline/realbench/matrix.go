@@ -70,6 +70,7 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_samples", "samples -h -i", NeedBAM, "samples", "-h", "-i", phBAM),
 		stdout(t, "samtools_samples_refs", "samples indexed BAM and CRAM", NeedBAM|NeedCRAM|NeedRef, "samples", "-hi", "-T", "ID", "-f", phRef, phBAM, phCRAM),
 		stdout(t, "samtools_checksum", "checksum -a", NeedBAM, "checksum", "-a", phBAM),
+		stdout(t, "samtools_checksum_filtered", "checksum filtered alignment and mate fields", NeedBAM, "checksum", "-PCMOcqTv", "-f", "PAIRED", "-F", "0x904", "-b", "0xfff", "-t", "NM,MD", "-z", "all,cigarx", "--input-fmt-option", "filter=mapq>=50", phBAM),
 		stdout(t, "samtools_cram_size_default", "cram-size", NeedCRAM, "cram-size", phCRAM),
 		stdout(t, "samtools_cram_size_encodings", "cram-size -e", NeedCRAM, "cram-size", "-e", phCRAM),
 		{Tool: t, Name: "samtools_cram_size_file", Subcommand: "cram-size -ve --output", Need: NeedCRAM, Post: PostFile, WriteOut: ".size",

@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/alnio"
 	"github.com/yassineS/bio_ai_experiment/pkg/htsgo/sam"
 )
 
@@ -73,16 +72,11 @@ func checksumRecord(r *sam.Record, h *sam.Header, tags checksumAuxTags, o Checks
 }
 
 func checksumFile(path string, out io.Writer, o ChecksumOptions, selection checksumAuxTags) error {
-	rd, err := alnio.OpenReaderThreaded(path, o.Reference, o.Threads)
+	rd, err := o.Input.open(path, o.Reference, o.Threads)
 	if err != nil {
 		return err
 	}
 	defer rd.Close()
-	if o.Reference == "" {
-		if err := attachLocalReference(rd); err != nil {
-			return err
-		}
-	}
 	sanitize, err := checksumSanitizer(o.Sanitize, rd.Header())
 	if err != nil {
 		return err

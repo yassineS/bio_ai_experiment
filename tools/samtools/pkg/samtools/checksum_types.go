@@ -8,6 +8,7 @@ import (
 
 // ChecksumOptions selects the record filters, checksum columns and report format.
 type ChecksumOptions struct {
+	Input                                                               AlignmentInput
 	Require, Exclude, Mask                                              int
 	NoRev, Pos, Cigar, Mate, QC, Verbose, Tabs, Compat, Version1, Merge bool
 	Tags, Sanitize                                                      string
