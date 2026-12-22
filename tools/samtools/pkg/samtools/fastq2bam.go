@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -39,6 +40,14 @@ import (
 
 // FastqImportOptions configures FastqImport.
 type FastqImportOptions struct {
+	// Index1 and Index2 supply barcode reads for each input cycle.
+	Index1, Index2                     string
+	IndexBoth, Casava, UMI, AllowEmpty bool
+	BarcodeTag, QualityTag, UMITag     string
+	InputOptions                       []string
+	pattern                            *regexp.Regexp
+	// Destination selects file-based alignment output instead of the supplied stream.
+	Destination *AlignmentOutput
 	// SinglePath is the `-s` positional shape: a single FASTQ that
 	// contains both R1 and R2 (interleaved by /1 /2 suffix) or singletons.
 	SinglePath string
@@ -80,8 +89,7 @@ type FastqImportOptions struct {
 	// over the Threads-driven level so -u output is level-0, and — because BGZF
 	// blocks are independent gzip members — byte-identical for any worker count.
 	Uncompressed bool
-	// NoPG suppresses @PG injection (we never inject @PG so this is a
-	// no-op).
+	// NoPG suppresses the command line in the output header.
 	NoPG bool
 	// Threads is upstream's -@/--threads worker count. When > 1 it spreads the
 	// compressed-BAM OUTPUT's BGZF deflate across that many goroutines. Only
@@ -96,6 +104,15 @@ type FastqImportOptions struct {
 // unmapped SAM/BAM records to out. The returned count is the number of
 // records emitted.
 func FastqImport(out io.Writer, opts FastqImportOptions) (int, error) {
+	if opts.BarcodeTag == "" {
+		opts.BarcodeTag = "BC"
+	}
+	if opts.QualityTag == "" {
+		opts.QualityTag = "QT"
+	}
+	if opts.UMITag == "" {
+		opts.UMITag = "RX"
+	}
 	// Resolve positional arguments first.
 	switch len(opts.Positional) {
 	case 0:
@@ -127,6 +144,12 @@ func FastqImport(out io.Writer, opts FastqImportOptions) (int, error) {
 		hdr.Lines = append(hdr.Lines, sam.HeaderLine{Tag: "CO", Fields: []sam.HeaderField{{Tag: "", Value: co}}})
 		hdr.Comments = append(hdr.Comments, co)
 	}
+	if opts.Destination != nil && !opts.NoPG {
+		opts.Destination.addProgram(hdr)
+	}
+	if err := opts.configureReader(); err != nil {
+		return 0, err
+	}
 	rgID, rgLineText, rgErr := resolveRG(opts.ReadGroup, opts.ReadGroupLine)
 	if rgErr != nil {
 		return 0, rgErr
@@ -148,6 +171,15 @@ func FastqImport(out io.Writer, opts FastqImportOptions) (int, error) {
 		hdr.ReadGroups = append(hdr.ReadGroups, rg)
 	}
 
+	if opts.Destination != nil {
+		count := 0
+		err := opts.Destination.write(hdr, func(w sam.Writer) error {
+			var err error
+			count, err = importReads(w, opts, rgID)
+			return err
+		})
+		return count, err
+	}
 	var w sam.Writer
 	if opts.OutputBAM || opts.Uncompressed {
 		bw, err := sam.NewBAMWriterOptions(out, sam.BAMWriterOptions{Uncompressed: opts.Uncompressed, Threads: opts.Threads})
@@ -162,56 +194,12 @@ func FastqImport(out io.Writer, opts FastqImportOptions) (int, error) {
 		return 0, err
 	}
 
-	// Decide which reader path to walk.
-	count := 0
-	emitter := &recordEmitter{
-		w:       w,
-		opts:    &opts,
-		rgID:    rgID,
-		auxAll:  opts.AuxTags == "*",
-		auxList: parseAuxTagList(opts.AuxTags),
-		strip:   opts.StripPairSuffix,
-	}
-	switch {
-	case opts.Read1Path != "" && opts.Read2Path != "":
-		n, err := walkPaired(opts.Read1Path, opts.Read2Path, emitter)
-		if err != nil {
-			return n, err
-		}
-		count += n
-	case opts.Read1Path != "" && opts.Read2Path == "":
-		// Just R1 — treat as singletons that pre-claim FREAD1.
-		n, err := walkSingle(opts.Read1Path, emitter, fqSingleR1)
-		if err != nil {
-			return n, err
-		}
-		count += n
-	case opts.Read2Path != "":
-		// Just R2 — pre-claim FREAD2.
-		n, err := walkSingle(opts.Read2Path, emitter, fqSingleR2)
-		if err != nil {
-			return n, err
-		}
-		count += n
-	case opts.UnpairedPath != "":
-		n, err := walkSingle(opts.UnpairedPath, emitter, fqSingleR0)
-		if err != nil {
-			return n, err
-		}
-		count += n
-	case opts.SinglePath != "":
-		n, err := walkSingle(opts.SinglePath, emitter, fqSingleAuto)
-		if err != nil {
-			return n, err
-		}
-		count += n
-	default:
-		return 0, fmt.Errorf("samtools import: no input fastq files")
-	}
-	if err := w.Close(); err != nil {
+	count, err := importReads(w, opts, rgID)
+	closeErr := w.Close()
+	if err != nil {
 		return count, err
 	}
-	return count, nil
+	return count, closeErr
 }
 
 // FastqImportFiles is the path-based entry point used by the CLI driver.
@@ -222,173 +210,226 @@ func FastqImportFiles(positional []string, out io.Writer, opts FastqImportOption
 	return FastqImport(out, opts)
 }
 
-// fqSingleMode encodes how walkSingle should label a record from a
-// single-file input.
-type fqSingleMode int
-
-const (
-	fqSingleAuto fqSingleMode = iota // honour /1 /2 suffix in QNAME
-	fqSingleR0                       // unpaired, just FUNMAP
-	fqSingleR1                       // pre-claim FREAD1 (no mate-unmapped)
-	fqSingleR2                       // pre-claim FREAD2 (no mate-unmapped)
-)
-
-// recordEmitter wraps a writer with the per-record decoration logic.
-type recordEmitter struct {
-	w       sam.Writer
-	opts    *FastqImportOptions
-	rgID    string
-	auxAll  bool
-	auxList map[string]struct{}
-	strip   bool
-	orderN  uint64
-}
-
-// emit writes one record after applying flag, name-suffix, aux-parsing, RG,
-// and --order policies. The mate set is applied by the caller (paired vs
-// singleton flag flips happen there).
-func (e *recordEmitter) emit(name, desc string, seq, qual []byte, flag uint16) error {
-	qname := name
-	if e.opts.Name2 {
-		if fields := strings.Fields(desc); len(fields) > 0 {
-			qname = fields[0]
-			desc = strings.TrimSpace(strings.TrimSpace(desc)[len(qname):])
-		}
-	}
-	if e.strip {
-		qname = stripPairSuffix(qname)
-	}
-	rec := &sam.Record{
-		QName: qname,
-		Flag:  flag,
-		RName: "",
-		Pos:   0,
-		MapQ:  0,
-		Cigar: nil,
-		RNext: "",
-		PNext: 0,
-		TLen:  0,
-		Seq:   string(seq),
-		// SAM quality is stored as raw Phred; FASTQ uses ASCII+33.
-		Qual: rawQualityFromFastq(qual),
-	}
-	if e.auxAll || len(e.auxList) > 0 {
-		auxes := parseFastqAux(desc, e.auxAll, e.auxList)
-		rec.Aux = append(rec.Aux, auxes...)
-	}
-	if e.rgID != "" {
-		rec.Aux = append(rec.Aux, sam.Aux{Tag: "RG", Type: 'Z', Value: e.rgID})
-	}
-	if e.opts.OrderTag != "" {
-		tag, width := parseOrderTag(e.opts.OrderTag)
-		if width > 0 {
-			val := fmt.Sprintf("%0*d", width, e.orderN)
-			rec.Aux = append(rec.Aux, sam.Aux{Tag: tag, Type: 'Z', Value: val})
-		} else {
-			rec.Aux = append(rec.Aux, sam.Aux{Tag: tag, Type: 'i', Value: int64(e.orderN)})
-		}
-		e.orderN++
-	}
-	return e.w.Write(rec)
-}
-
-// walkSingle reads every FASTQ record from path and emits it via e according
-// to the requested mode.
-func walkSingle(path string, e *recordEmitter, mode fqSingleMode) (int, error) {
-	rc, err := iohelper.OpenReader(path)
-	if err != nil {
-		return 0, fmt.Errorf("samtools import: open %s: %w", path, err)
-	}
-	defer rc.Close()
-	rd := newFastqLineReader(rc)
-	n := 0
-	for {
-		rec, ferr := rd.next()
-		if ferr == io.EOF {
-			break
-		}
-		if ferr != nil {
-			return n, fmt.Errorf("samtools import: read %s: %w", path, ferr)
-		}
-		// Layer 1 — the htslib FASTQ reader flags (htslib sam.c
-		// fastq_parse1): a read name ending in `/<digit>` is treated as
-		// mate-of-a-pair, so it gets FUNMAP|FMUNMAP|FPAIRED plus FREAD1
-		// (`/1`), FREAD2 (`/2`), or both (any other digit). A name without
-		// the suffix is just FUNMAP. These flags are applied uniformly for
-		// every input shape because upstream funnels all of -0/-s/-1/-2
-		// through the same reader; the suffix is then stripped (see emit).
-		flag := pairSuffixFlag(rec.name)
-		// Layer 2 — the bam_import.c per-file-role flags
-		// (bam_import.c:349). FQ_R0 (-0) and FQ_SINGLE (-s) add nothing
-		// beyond the reader's suffix flags. FQ_R1 (-1) force-claims FREAD1
-		// (when neither read bit is set yet) and FPAIRED; FQ_R2 (-2)
-		// force-claims FREAD2 and FPAIRED. The neighbour-driven FMUNMAP that
-		// upstream sets when an R1 is immediately followed by an R2 only
-		// applies when both files are present, which is handled by
-		// walkPaired; a lone -1/-2 here never gains it.
-		switch mode {
-		case fqSingleR0, fqSingleAuto:
-			// reader flags only.
-		case fqSingleR1:
-			if flag&(sam.FlagRead1|sam.FlagRead2) == 0 {
-				flag |= sam.FlagRead1
+func (o *FastqImportOptions) configureReader() error {
+	// Use one capture so a user-provided POSIX expression follows the same rule.
+	pattern := "^" + strings.Repeat("[^:]+:", 7) + "([^:#/]+)"
+	for _, option := range o.InputOptions {
+		key, value, _ := strings.Cut(option, "=")
+		switch strings.ToLower(key) {
+		case "fastq_aux":
+			// HTS takes a literal tag list here, unlike import -T '*'.
+			if value == "*" {
+				continue
 			}
-			flag |= sam.FlagPaired
-		case fqSingleR2:
-			flag |= sam.FlagPaired | sam.FlagRead2
+			if value == "" {
+				value = "*"
+			}
+			if o.AuxTags == "" {
+				o.AuxTags = value
+			}
+		case "fastq_name2":
+			o.Name2 = true
+		case "fastq_casava":
+			o.Casava = true
+		case "fastq_umi":
+			if !o.UMI && value != "" {
+				o.UMI = true
+				o.UMITag = value
+			}
+		case "fastq_umi_regex":
+			pattern = value
+		case "fastq_rnum", "fastq_barcode": // Reader defaults are overridden by import.
+		default:
+			return fmt.Errorf("unknown input format option %q", key)
 		}
-		if err := e.emit(rec.name, rec.desc, rec.seq, rec.qual, flag); err != nil {
-			return n, err
-		}
-		n++
 	}
-	return n, nil
+	if len(o.BarcodeTag) != 2 || len(o.QualityTag) != 2 || o.UMI && len(o.UMITag) < 2 {
+		return fmt.Errorf("expected two-character tags")
+	}
+	if o.UMI {
+		var err error
+		o.pattern, err = regexp.CompilePOSIX(pattern)
+		return err
+	}
+	return nil
 }
 
-// walkPaired reads two FASTQs in lock-step and emits R1 then R2 per pair.
-// Both records get FPAIRED | FUNMAP | FMUNMAP (mate is unmapped too) plus
-// FREAD1 or FREAD2 as appropriate.
-func walkPaired(r1Path, r2Path string, e *recordEmitter) (int, error) {
-	r1, err := iohelper.OpenReader(r1Path)
-	if err != nil {
-		return 0, fmt.Errorf("samtools import: open %s: %w", r1Path, err)
+// Read index streams first, then emit a complete cycle of read streams.
+// EOF must coincide across all inputs, including both barcode files.
+func importReads(w sam.Writer, o FastqImportOptions, rg string) (int, error) {
+	const (
+		i1 = iota
+		i2
+		r0
+		r1
+		r2
+		single
+	)
+	paths := [...]string{o.Index1, o.Index2, o.UnpairedPath, o.Read1Path, o.Read2Path, o.SinglePath}
+	var readers [len(paths)]*fastqLineReader
+	active := 0
+	for i, path := range paths {
+		if path == "" {
+			continue
+		}
+		f, err := iohelper.OpenReader(path)
+		if err != nil {
+			return 0, err
+		}
+		defer f.Close()
+		readers[i] = newFastqLineReader(f)
+		active++
 	}
-	defer r1.Close()
-	r2, err := iohelper.OpenReader(r2Path)
-	if err != nil {
-		return 0, fmt.Errorf("samtools import: open %s: %w", r2Path, err)
+	if active == 0 {
+		return 0, fmt.Errorf("no input files")
 	}
-	defer r2.Close()
-	rd1 := newFastqLineReader(r1)
-	rd2 := newFastqLineReader(r2)
+	tag, width := parseOrderTag(o.OrderTag)
+	if width > 1024 {
+		return 0, fmt.Errorf("order tag width too large")
+	}
+	all, list := o.AuxTags == "*", parseAuxTagList(o.AuxTags)
 	n := 0
-	for {
-		rec1, err1 := rd1.next()
-		rec2, err2 := rd2.next()
-		if err1 == io.EOF && err2 == io.EOF {
-			break
+	for cycle := 0; ; cycle++ {
+		var bc, qt string
+		eof := 0
+		for i, rd := range readers {
+			if rd == nil {
+				continue
+			}
+			rec, err := rd.next()
+			if err == io.EOF {
+				eof++
+				continue
+			}
+			if err != nil {
+				return n, fmt.Errorf("%s: %w", paths[i], err)
+			}
+			if i == i1 || i == i2 {
+				if bc != "" {
+					bc += "-"
+					qt += " "
+				}
+				bc += strings.ToUpper(string(rec.seq))
+				qt += string(rec.qual)
+				continue
+			}
+			b, err := o.importRecord(rec, all, list)
+			if err != nil {
+				return n, err
+			}
+			flag := b.Flag
+			add := func(key, value string) { b.Aux = append(b.Aux, sam.Aux{Tag: key, Type: 'Z', Value: value}) }
+			if bc != "" && (i != r2 || o.IndexBoth) {
+				add(o.BarcodeTag, bc)
+				add(o.QualityTag, qt)
+			}
+			switch i {
+			case r1:
+				if flag&(sam.FlagRead1|sam.FlagRead2) == 0 {
+					flag |= sam.FlagRead1
+				}
+				flag |= sam.FlagPaired
+				if readers[r2] != nil {
+					flag |= sam.FlagMateUnmapped
+				}
+			case r2:
+				flag |= sam.FlagPaired | sam.FlagRead2
+				if readers[r1] != nil {
+					flag |= sam.FlagMateUnmapped
+				}
+			}
+			b.Flag = flag
+			if rg != "" {
+				add("RG", rg)
+			}
+
+			if o.OrderTag != "" {
+				setImportOrder(b, tag, width, n)
+			}
+			if err := w.Write(b); err != nil {
+				return n, err
+			}
+			n++
 		}
-		if err1 != nil && err1 != io.EOF {
-			return n, fmt.Errorf("samtools import: read %s: %w", r1Path, err1)
+		if eof == active {
+			if cycle == 0 && !o.AllowEmpty {
+				return n, fmt.Errorf("empty input (use -E to allow)")
+			}
+			return n, nil
 		}
-		if err2 != nil && err2 != io.EOF {
-			return n, fmt.Errorf("samtools import: read %s: %w", r2Path, err2)
+		if eof != 0 {
+			return n, fmt.Errorf("input files with differing number of records: %v", paths)
 		}
-		if err1 != err2 {
-			return n, fmt.Errorf("samtools import: input files with differing number of records (%s vs %s)", r1Path, r2Path)
-		}
-		flag1 := uint16(sam.FlagPaired | sam.FlagUnmapped | sam.FlagMateUnmapped | sam.FlagRead1)
-		flag2 := uint16(sam.FlagPaired | sam.FlagUnmapped | sam.FlagMateUnmapped | sam.FlagRead2)
-		if err := e.emit(rec1.name, rec1.desc, rec1.seq, rec1.qual, flag1); err != nil {
-			return n, err
-		}
-		n++
-		if err := e.emit(rec2.name, rec2.desc, rec2.seq, rec2.qual, flag2); err != nil {
-			return n, err
-		}
-		n++
 	}
-	return n, nil
+}
+
+func (o *FastqImportOptions) importRecord(rec *fastqRecord, all bool, list map[string]struct{}) (*sam.Record, error) {
+	name, desc := rec.name, strings.TrimSpace(rec.desc)
+	if o.Name2 {
+		if j := strings.IndexAny(desc, " \t"); j >= 0 {
+			name, desc = desc[:j], strings.TrimSpace(desc[j:])
+		} else if desc != "" {
+			name, desc = desc, ""
+		}
+	}
+	flag := pairSuffixFlag(name)
+	if o.StripPairSuffix {
+		name = stripPairSuffix(name)
+	}
+	b := &sam.Record{QName: name, Seq: strings.ToUpper(string(rec.seq)), Qual: rawQualityFromFastq(rec.qual)}
+	add := func(key, value string) { b.Aux = append(b.Aux, sam.Aux{Tag: key, Type: 'Z', Value: value}) }
+	if o.UMI {
+		if m := o.pattern.FindStringSubmatchIndex(name); len(m) >= 4 && m[2] >= 0 && m[3] > m[2] {
+			if m[3]-m[2] > 255 {
+				return nil, fmt.Errorf("UMI too long")
+			}
+			add(o.UMITag[:2], strings.Map(func(r rune) rune {
+				if r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' {
+					return r
+				}
+				return '-'
+			}, name[m[2]:m[3]]))
+			b.QName = strings.TrimSuffix(name[:m[2]], ":") + name[m[3]:]
+		}
+	}
+	if o.Casava && len(desc) > 6 && desc[1] == ':' && desc[3] == ':' && desc[0] >= '0' && desc[0] <= '9' {
+		control, barcode, found := strings.Cut(desc[4:], ":")
+		if v, err := strconv.Atoi(control); found && err == nil && v >= 0 {
+			flag |= pairSuffixFlag("x/" + desc[:1])
+			if desc[2] == 'Y' {
+				flag |= sam.FlagQCFail
+			}
+			if len(barcode) > 0 && (barcode[0] < '0' || barcode[0] > '9') {
+				if j := strings.IndexAny(barcode, " \t"); j >= 0 {
+					barcode = barcode[:j]
+				}
+				add(o.BarcodeTag, barcode)
+				desc = ""
+			}
+		}
+	}
+	if all || len(list) > 0 {
+		b.Aux = append(b.Aux, parseFastqAux(desc, all, list)...)
+	}
+
+	b.Flag = flag
+	return b, nil
+}
+
+func setImportOrder(b *sam.Record, tag string, width, n int) {
+	a := sam.Aux{Tag: tag, Type: 'i', Value: int64(n)}
+	if width > 0 {
+		a.Type = 'Z'
+		a.Value = fmt.Sprintf("%0*d", width, n)
+	}
+
+	for j := range b.Aux {
+		if b.Aux[j].Tag == tag {
+			b.Aux[j] = a
+			return
+		}
+	}
+	b.Aux = append(b.Aux, a)
 }
 
 // fastqRecord is a lightweight FASTQ record. We don't use pkg/htsgo/fastq
@@ -549,32 +590,24 @@ func parseAuxTagList(s string) map[string]struct{} {
 	return set
 }
 
-// parseFastqAux extracts SAM aux fields from a FASTQ description string. The
-// description tail upstream allows is `TAG:TYPE:VALUE` records separated by
-// whitespace (tab preferred, space tolerated). If allowAll is true every
-// parseable field is kept; otherwise only those in allowList are.
-func parseFastqAux(desc string, allowAll bool, allowList map[string]struct{}) []sam.Aux {
-	if desc == "" {
-		return nil
-	}
+// parseFastqAux skips leading comment text, then reads tab-delimited SAM
+// fields. Spaces inside string values belong to the value.
+func parseFastqAux(desc string, all bool, list map[string]struct{}) []sam.Aux {
 	var out []sam.Aux
-	// Tokenise on any run of whitespace; tab is the common separator but
-	// space is also legal. We avoid strings.Fields because the upstream
-	// parser also tolerates a multi-tab run.
-	start := 0
-	for i := 0; i <= len(desc); i++ {
-		if i == len(desc) || desc[i] == '\t' || desc[i] == ' ' {
-			if i > start {
-				tok := desc[start:i]
-				if a, ok := tryParseAuxField(tok); ok {
-					if allowAll {
-						out = append(out, a)
-					} else if _, kept := allowList[a.Tag]; kept {
+	for field := range strings.SplitSeq(desc, "\t") {
+		for len(field) > 0 {
+			if len(field) >= 5 && field[2] == ':' && field[4] == ':' {
+				if field[3] != 'Z' && field[3] != 'H' {
+					field, _, _ = strings.Cut(field, " ")
+				}
+				if a, ok := tryParseAuxField(field); ok {
+					if _, keep := list[a.Tag]; all || keep {
 						out = append(out, a)
 					}
 				}
+				break
 			}
-			start = i + 1
+			_, field, _ = strings.Cut(field, " ")
 		}
 	}
 	return out
@@ -599,6 +632,15 @@ func tryParseAuxField(token string) (sam.Aux, bool) {
 // d-trip can paste it into a `samtools fastq` command.
 func buildReverseComment(opts FastqImportOptions) string {
 	parts := []string{}
+	index := ""
+	if opts.Index1 != "" {
+		parts = append(parts, "--i1 I1.fastq")
+		index += "i*"
+	}
+	if opts.Index2 != "" {
+		parts = append(parts, "--i2 I2.fastq")
+		index += "i*"
+	}
 	if opts.UnpairedPath != "" {
 		parts = append(parts, "-0 unpaired.fastq")
 	}
@@ -608,7 +650,7 @@ func buildReverseComment(opts FastqImportOptions) string {
 	if opts.Read2Path != "" {
 		parts = append(parts, "-2 R2.fastq")
 	}
-	if opts.SinglePath != "" && opts.Read1Path == "" && opts.Read2Path == "" && opts.UnpairedPath == "" {
+	if opts.SinglePath != "" {
 		parts = append(parts, "-n -o paired.fastq")
 	}
 	if len(opts.Positional) == 2 && opts.Read1Path == "" && opts.Read2Path == "" {
@@ -619,6 +661,18 @@ func buildReverseComment(opts FastqImportOptions) string {
 	}
 	if len(parts) == 0 {
 		return ""
+	}
+	if opts.Casava {
+		parts = append(parts, "-i")
+		if index == "" {
+			parts = append(parts, "--index-format 'i*i*'")
+		}
+	}
+	if opts.UMI {
+		parts = append(parts, "-U --UMI-tag "+opts.UMITag)
+	}
+	if index != "" {
+		parts = append(parts, "--index-format=\""+index+"\"")
 	}
 	return "Reverse with: samtools fastq " + strings.Join(parts, " ")
 

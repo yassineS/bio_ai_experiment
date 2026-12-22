@@ -456,6 +456,22 @@ samtools depth -a -r chr1:1000-2000 sorted.bam
 samtools depth -b regions.bed sample1.bam sample2.bam
 ```
 
+### `samtools import`
+
+Convert FASTQ to unmapped alignments. Standard output defaults to SAM.
+Use `-O bam` for a BAM stream or `-o reads.cram` for a CRAM file.
+
+```bash
+samtools import -1 r1.fq.gz -2 r2.fq.gz -r ID:run1 -r SM:sample -o reads.bam
+samtools import -iU --order XI:8 -s pairs.fq.gz --no-PG
+```
+
+Use `-0` for unpaired reads, `-N` for SRA names and `-T '*'` to copy SAM tags.
+Index reads (`--i1`, `--i2`) must stay in step with the corresponding reads.
+They populate BC and QT on read 1 by default. Add `-b` for both mates.
+Override the tags with `--barcode-tag`, `--quality-tag` and `--UMI-tag`.
+Use `-E` to allow empty inputs.
+
 ### `samtools fastq` (alias `bam2fq`)
 
 Converts SAM, BAM or CRAM to FASTQ. Collate by query name first for paired output.

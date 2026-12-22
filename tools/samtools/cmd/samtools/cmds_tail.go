@@ -1401,11 +1401,21 @@ Options:
   -T TAGS             Aux-tag list. "*" = all, "" = none, "BC,QT" = explicit.
   --order TAG         Per-record counter aux. "TAG" = int, "TAG:N" = zero-pad N.
   -o FILE             Output path (default stdout).
-  -u                  Uncompressed BAM out.
-  -b                  Force BAM output (default; SAM only when -o ends in .sam).
+  -O, --output-fmt    SAM (stdout default), BAM or CRAM.
+  --input-fmt-option OPT    FASTQ reader option (repeatable).
+  --output-fmt-option OPT   Alignment writer option (repeatable).
+  -u                  Uncompressed BAM blocks.
+  --i1 FILE, --i2 FILE  Index FASTQs in read order.
+  -b                  Include index tags on read 2 too.
+  -i                  Decode CASAVA read numbers, QC and barcodes.
+  -U, --umi           Extract an Illumina UMI from the name.
+  --UMI-tag TAG       UMI sequence tag (RX).
+  --barcode-tag TAG   Barcode sequence tag (BC).
+  --quality-tag TAG   Barcode quality tag (QT).
+  -E, --allow-empty   Allow empty input.
   -@, --threads INT   Worker threads for BGZF deflate of the output BAM.
                       Default 0 (single-threaded). No effect on SAM output.
-      --no-PG         Accepted; v1 never injects @PG.
+      --no-PG         Suppress the import program header.
   -h, --help          Show this help.
       --version       Show version.
 `
@@ -1413,110 +1423,64 @@ Options:
 func runImport(args []string) int {
 	fs := flag.NewFlagSet("samtools import", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var (
-		r0Path   string
-		r1Path   string
-		r2Path   string
-		sPath    string
-		rgID     string
-		rgLine   string
-		auxTags  string
-		orderTag string
-		outPath  string
-		name2    bool
-		outBAM   bool
-		uncomp   bool
-		noPG     bool
-		showHelp bool
-		showVer  bool
-	)
-	fs.StringVar(&r0Path, "0", "", "")
-	fs.StringVar(&r1Path, "1", "", "")
-	fs.StringVar(&r2Path, "2", "", "")
-	fs.StringVar(&sPath, "s", "", "")
-	fs.StringVar(&rgLine, "r", "", "")
-	fs.StringVar(&rgID, "R", "", "")
-	fs.StringVar(&auxTags, "T", "", "")
-	fs.StringVar(&orderTag, "order", "", "")
-	cliflag.StringVar(fs, &outPath, "o", "output", "", "")
-	cliflag.BoolVar(fs, &name2, "N", "name2", false, "")
-	fs.BoolVar(&outBAM, "b", true, "")
-	fs.BoolVar(&uncomp, "u", false, "")
-	fs.BoolVar(&noPG, "no-PG", false, "")
-	// Accept-and-ignore stubs for upstream parity (see
-	// docs/PARITY_ROADMAP.md#samtools-import-deferred).
-	var (
-		i1Path     string
-		i2Path     string
-		casavaForm bool
-		barcodeTag string
-		qualityTag string
-		outputFmt  string
-		threads    int
-	)
-	fs.StringVar(&i1Path, "i1", "", "")
-	fs.StringVar(&i2Path, "i2", "", "")
-	fs.BoolVar(&casavaForm, "i", false, "")
-	fs.StringVar(&barcodeTag, "barcode-tag", "", "")
-	fs.StringVar(&qualityTag, "quality-tag", "", "")
-	cliflag.StringVar(fs, &outputFmt, "O", "output-fmt", "", "")
-	cliflag.IntVar(fs, &threads, "@", "threads", 0, "")
-	fs.BoolVar(&showHelp, "h", false, "")
-	fs.BoolVar(&showHelp, "help", false, "")
-	fs.BoolVar(&showVer, "version", false, "")
-	// Route through cliflag.Parse so POSIX getopt-style short-flag bundling
-	// works the way upstream import's getopt parser (bam_import.c getopt
-	// "1:2:s:0:bhiT:r:R:o:O:u@:N") accepts it. Upstream's --i1/--i2 index
-	// inputs are long-only options; cliflag.Parse therefore reads a single
-	// dash "-i1 FILE" as the getopt cluster "-i -1 FILE" (casava + read1),
-	// exactly as upstream does, while "--i1 FILE" still names the index input.
+	opts := samtools.FastqImportOptions{StripPairSuffix: true}
+	dst := samtools.AlignmentOutput{Version: version}
+	opts.Destination = &dst
+	var help, ver, uncompressed bool
+	fs.StringVar(&opts.UnpairedPath, "0", "", "")
+	cliflag.StringVar(fs, &opts.Read1Path, "1", "r1", "", "")
+	cliflag.StringVar(fs, &opts.Read2Path, "2", "r2", "", "")
+	fs.StringVar(&opts.SinglePath, "s", "", "")
+	fs.StringVar(&opts.Index1, "i1", "", "")
+	fs.StringVar(&opts.Index2, "i2", "", "")
+	fs.BoolVar(&opts.IndexBoth, "b", false, "")
+	fs.BoolVar(&opts.Casava, "i", false, "")
+	cliflag.BoolVar(fs, &opts.UMI, "U", "umi", false, "")
+	fs.BoolVar(&opts.UMI, "UMI", false, "")
+	fs.StringVar(&opts.UMITag, "UMI-tag", "RX", "")
+	fs.StringVar(&opts.BarcodeTag, "barcode-tag", "BC", "")
+	fs.StringVar(&opts.QualityTag, "quality-tag", "QT", "")
+	cliflag.BoolVar(fs, &opts.Name2, "N", "name2", false, "")
+	cliflag.BoolVar(fs, &opts.AllowEmpty, "E", "allow-empty", false, "")
+	for _, key := range []string{"r", "rg-line"} {
+		fs.Func(key, "", func(s string) error {
+			if opts.ReadGroupLine != "" {
+				opts.ReadGroupLine += "\t"
+			}
+			opts.ReadGroupLine += s
+			return nil
+		})
+	}
+	cliflag.StringVar(fs, &opts.ReadGroup, "R", "rg", "", "")
+	fs.StringVar(&opts.AuxTags, "T", "", "")
+	fs.StringVar(&opts.OrderTag, "order", "", "")
+	cliflag.StringVar(fs, &dst.Path, "o", "output", "", "")
+	cliflag.StringVar(fs, &dst.Format, "O", "output-fmt", "", "")
+	fs.Func("input-fmt-option", "", func(s string) error { opts.InputOptions = append(opts.InputOptions, s); return nil })
+	fs.Func("output-fmt-option", "", func(s string) error { dst.FormatOptions = append(dst.FormatOptions, s); return nil })
+	cliflag.IntVar(fs, &dst.Threads, "@", "threads", 0, "")
+	fs.BoolVar(&uncompressed, "u", false, "")
+	fs.BoolVar(&opts.NoPG, "no-PG", false, "")
+	cliflag.BoolVar(fs, &help, "h", "help", false, "")
+	fs.BoolVar(&ver, "version", false, "")
 	if err := cliflag.Parse(fs, args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		fmt.Fprint(os.Stderr, importUsage)
-		return 2
+		return 1
 	}
-	if showHelp {
-		fmt.Print(importUsage)
-		return 0
-	}
-	if showVer {
+	if ver {
 		fmt.Println(version)
 		return 0
 	}
-	out, err := openOut(outPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "samtools import: %v\n", err)
-		return 1
+	if help || fs.NArg() == 0 && opts.Read1Path == "" && opts.Read2Path == "" && opts.UnpairedPath == "" && opts.SinglePath == "" && opts.Index1 == "" && opts.Index2 == "" {
+		fmt.Print(importUsage)
+		return 0
 	}
-	defer out.Close()
-	// outBAM defaults to true so plain `samtools import` produces BAM
-	// (upstream behaviour). A `.sam` filename override flips us back to
-	// text SAM, matching upstream's mode autodetection.
-	if strings.HasSuffix(strings.ToLower(outPath), ".sam") {
-		outBAM = false
+	if uncompressed {
+		dst.BAMLevel = new(int)
 	}
-	opts := samtools.FastqImportOptions{
-		SinglePath:      sPath,
-		UnpairedPath:    r0Path,
-		Read1Path:       r1Path,
-		Read2Path:       r2Path,
-		ReadGroup:       rgID,
-		ReadGroupLine:   rgLine,
-		AuxTags:         auxTags,
-		OrderTag:        orderTag,
-		StripPairSuffix: true, Name2: name2,
-		OutputBAM:    outBAM,
-		Uncompressed: uncomp,
-		NoPG:         noPG,
-		Threads:      threads,
-	}
-	_ = i1Path
-	_ = i2Path
-	_ = casavaForm
-	_ = barcodeTag
-	_ = qualityTag
-	_ = outputFmt
-	if _, err := samtools.FastqImportFiles(fs.Args(), out, opts); err != nil {
+	dst.Command = strings.Join(append([]string{os.Args[0], "import"}, args...), " ")
+	if _, err := samtools.FastqImportFiles(fs.Args(), nil, opts); err != nil {
 		fmt.Fprintf(os.Stderr, "samtools import: %v\n", err)
 		return 1
 	}

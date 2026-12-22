@@ -171,6 +171,8 @@ func samtoolsCells() []CellSpec {
 		stdout(t, "samtools_consensus_cram", "consensus HiSeq calibration", NeedCRAM|NeedRef|NeedVCF, "consensus", "--reference", phRef, "-@2", "-X", "hiseq", "-C5", "-p", "-f", "pileup", "-r", phVCFRegion, phCRAM),
 		stdout(t, "samtools_consensus_pileup", "consensus -f pileup", NeedBAM, "consensus", "-f", "pileup", phBAM),
 
+		stdout(t, "samtools_import_single", "import unpaired", NeedFastq1, "import", "--no-PG", "-0", phFastq1),
+		stdout(t, "samtools_import_paired", "import paired and annotated", NeedFastq1|NeedFastq2, "import", "--no-PG", "-R", "chr20", "-T", "NM,MD", "--order", "XI", "-1", phFastq1, "-2", phFastq2),
 		// metadata / index-like commands.
 		// The first tab-delimited column supplies the set of names for AH.
 		stdout(t, "samtools_dict_tags", "dict aliases and alternate loci", NeedRef|NeedBED, "dict", "--alternative-name", "--no-header", "--alt", phBED, "--assembly", "GRCh38", "--species", "Homo sapiens", "--uri", "urn:reference", phRef),
